@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
-import { matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
+import { matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { nullablePrice } from '../miniprogram/core/orders';
 import { emptyTrip, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
@@ -136,9 +136,10 @@ export class DraftStore {
   }
 
   async save(accountId: string, input: SaveDraftInput): Promise<TripDraft> {
-    const { draft, requestId, repriceLineIds } = input;
+    const { draft, requestId, repriceLineIds, repriceVariants } = input;
     return writeAccount(this.pool, accountId, requestId,
-      { action: 'save-draft', draft, ...(repriceLineIds?.length ? { repriceLineIds } : {}) }, async (client, current) => {
+      { action: 'save-draft', draft, ...(repriceLineIds?.length ? { repriceLineIds } : {}),
+        ...(repriceVariants && Object.keys(repriceVariants).length ? { repriceVariants } : {}) }, async (client, current) => {
       if (current.id !== draft.id) throw missingDraft();
       if (current.currentTripId === draft.id) {
         throw new HttpError(409, 'draft_confirmed', '本趟已确认，请开始下一趟');
@@ -180,7 +181,16 @@ export class DraftStore {
           const sales = catalog.length ? await readHistoricalSales(client, accountId, partyIds) : [];
           for (const { customer, index } of requery) {
             const item = customer.items[index];
-            customer.items[index] = resolveCatalogAutoPrice(item, matchCatalogItem(item, catalog), customer.partyId, sales, customerPrices);
+            const prior = oldLines.get(item.id);
+            const match = matchCatalogItem(item, catalog);
+            // 撤销恢复时客户端可提名手选过的规格，但只能在服务端当前候选中核验后使用。
+            const requested = !prior && repriceVariants ? repriceVariants[item.id] : undefined;
+            const selected = requested ? catalog.find(variant => variant.variantId === requested) : undefined;
+            const allowed = Boolean(selected) && (('variant' in match && match.variant.variantId === selected!.variantId)
+              || (match.status === 'ambiguous' && match.candidates.some(candidate => candidate.variantId === selected!.variantId)));
+            customer.items[index] = resolveCatalogAutoPrice(item,
+              allowed && selected ? matchCatalogChoice(item, selected) : match,
+              customer.partyId, sales, customerPrices);
           }
         }
       }

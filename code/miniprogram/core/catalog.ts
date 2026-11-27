@@ -548,7 +548,8 @@ function lookupCustomerPrice(customerPrices: readonly CustomerPriceRecord[], cus
     if (exact) return exact;
   }
   if (!key.normalizedUnit) return;
-  return customerPrices.find(record => record.customerId === customerId && (variantId !== null || record.catalogVariantId === null)
+  // 四字段回退只允许借用未绑定任何规格的库外/无绑定熟客价，绝不跨规格 ID 盗用。
+  return customerPrices.find(record => record.customerId === customerId && record.catalogVariantId === null
     && record.normalizedProduct === key.normalizedProduct && record.normalizedBrand === key.normalizedBrand
     && record.normalizedSpec === key.normalizedSpec && record.normalizedUnit === key.normalizedUnit);
 }

@@ -1172,11 +1172,15 @@ test('7.1 P0 revalidates vendor unit changes and restores auto-priced lines thro
       intentModel: async () => ({ draft: true, query: false, preview: false, answering: false }),
       agentModel: async messages => {
         const { text } = JSON.parse(messages.at(-1).content);
+        if (text.includes('改成') && text.includes('每件')) {
+          return toolReply('edit_draft', { operations: [{ action: 'update', target: 1, unit: '箱', price: '120' }] });
+        }
         if (text.includes('每箱') && text.includes('120')) {
           return toolReply('edit_draft', { operations: [add('记价店', '虾丸', { unit: '件', quantity: '2', price: '120' })] });
         }
-        const unit = text.includes('袋') ? '袋' : '箱';
-        return toolReply('edit_draft', { operations: [add('记价店', '虾丸', { unit, quantity: '1' })] });
+        const unit = text.includes('袋') ? '袋' : text.includes('件') ? '件' : '箱';
+        const quantity = text.includes('2') ? '2' : '1';
+        return toolReply('edit_draft', { operations: [add('记价店', '虾丸', { unit, quantity })] });
       },
     }, Number(process.env.DISPATCH_API_PORT || 0));
     const app = new Pool({ connectionString: db.appUrl });
@@ -1213,6 +1217,15 @@ test('7.1 P0 revalidates vendor unit changes and restores auto-priced lines thro
       for (const repriceLineIds of ['line-1', [123], Array.from({ length: 65 }, (_, index) => `line-${index}`)]) {
         const rejected = await api.request(`/v1/drafts/${draft.id}`, { method: 'PUT', token: a, body: {
           requestId: randomUUID(), revision: draft.revision, customers: draft.customers, repriceLineIds,
+        } });
+        assert.equal(rejected.status, 400, JSON.stringify(rejected.data));
+        assert.equal(rejected.data.error, 'invalid_draft');
+      }
+      for (const repriceVariants of ['line-1', { '': randomUUID() },
+        { 'line-1': 'not-a-uuid' }, Object.fromEntries(Array.from({ length: 65 }, (_, index) => [`line-${index}`, randomUUID()]))]) {
+        const rejected = await api.request(`/v1/drafts/${draft.id}`, { method: 'PUT', token: a, body: {
+          requestId: randomUUID(), revision: draft.revision, customers: draft.customers,
+          repriceLineIds: ['line-1'], repriceVariants,
         } });
         assert.equal(rejected.status, 400, JSON.stringify(rejected.data));
         assert.equal(rejected.data.error, 'invalid_draft');
@@ -1260,6 +1273,21 @@ test('7.1 P0 revalidates vendor unit changes and restores auto-priced lines thro
       assert.deepEqual([changedLine.unit, changedLine.price, changedLine.priceSource], ['袋', null, null],
         '改单位后不得残留旧的 ¥99 熟客价');
 
+      // 已归一到「箱」的明细，下一轮按原报单位「件」改价时仍算原话报价。
+      draft = await clear(await read(api, a));
+      await runTurn(api, a, draft, '记价店虾丸 2 件');
+      draft = await read(api, a);
+      [customer] = draft.customers;
+      [line] = customer.items;
+      assert.deepEqual([line.unit, line.price, line.priceSource, line.catalogVariantId],
+        ['箱', '99.00', 'customer_price', variantId], '首轮件→箱归一后带出熟客价');
+      assert.match(line.priceHint, /原报「件」已按「箱」匹配/);
+      await runTurn(api, a, await read(api, a), '虾丸单价改成每件 120 元');
+      draft = await read(api, a);
+      [line] = state(draft);
+      assert.deepEqual([line.unit, line.price, line.priceSource], ['箱', '120', 'spoken'],
+        '后续按原报单位「每件」改价必须识别为原话报价');
+
       const updated = original.map(row => {
         const copy = [...row];
         if (copy[0] === 'P1') {
@@ -1274,6 +1302,103 @@ test('7.1 P0 revalidates vendor unit changes and restores auto-priced lines thro
       const bagLine = state(await read(api, a))[0];
       assert.deepEqual([bagLine.unit, bagLine.price, bagLine.priceSource, bagLine.catalogVariantId],
         ['袋', '13.00', 'catalog', variantId], '同规格改按袋卖后回退库内价，绝不沿用 ¥99/箱');
+
+      // 旧草稿保留箱价与旧规格编号时，后台改袋后记熟客价必须按草稿行「箱」保存，不能写成 ¥99/袋。
+      const staleBase = await read(api, a);
+      const staleLineId = randomUUID();
+      const staleCustomers = [{ id: customerId, customer: '记价店', partyId, items: [{
+        id: staleLineId, product: '虾丸', brand: '北禾', specification: '1kg', unit: '箱', quantity: '1',
+        price: null, catalogVariantId: variantId, catalogStatus: 'active',
+      }] }];
+      await db.owner.query(`UPDATE dispatch.workspaces SET draft_revision = $3, draft_customers = $4
+        WHERE account_id = $1 AND draft_id = $2`,
+      [accountA, staleBase.id, staleBase.revision + 1, JSON.stringify(staleCustomers)]);
+      const staleDraft = await read(api, a);
+      const staleRemembered = await post(api, a, '/v1/agent/customer-price', {
+        requestId: randomUUID(), draftId: staleDraft.id, revision: staleDraft.revision,
+        draftCustomerId: customerId, lineId: staleLineId, unitPriceCents: 9900, rememberRegular: true,
+      });
+      assert.equal(staleRemembered.status, 200, JSON.stringify(staleRemembered.data));
+      const { rows: stalePrices } = await db.owner.query(`SELECT normalized_unit, catalog_variant_id, price_cents
+        FROM dispatch.customer_prices WHERE account_id = $1 AND customer_id = $2 AND catalog_variant_id IS NULL`,
+      [accountA, partyId]);
+      assert.deepEqual(stalePrices.map(row => [row.normalized_unit, row.catalog_variant_id, Number(row.price_cents)]),
+        [['箱', null, 9900]], '后台改单位后旧箱价只能存成未绑定规格的箱价');
+      const staleClear = await clear(await read(api, a));
+      await runTurn(api, a, staleClear, '记价店虾丸1袋');
+      const [staleBagLine] = state(await read(api, a));
+      assert.deepEqual([staleBagLine.unit, staleBagLine.price, staleBagLine.priceSource],
+        ['袋', '13.00', 'catalog'], '下趟报 1 袋不得套用旧箱价 ¥99');
+    } finally {
+      await Promise.all([api.stop(), app.end()]);
+    }
+  });
+
+test('7.1 P0 restores a hand-picked variant through repriceVariants after delete', { timeout: 120_000 },
+  async t => {
+    const db = await isolatedDatabase(t);
+    const api = await start(db, {
+      intentModel: async () => ({ draft: true, query: false, preview: false, answering: false }),
+      agentModel: async messages => {
+        const { text } = JSON.parse(messages.at(-1).content);
+        return toolReply('edit_draft', { operations: [add('选款店', text.includes('春蔬') ? '春蔬饺' : '虾丸',
+          { quantity: '1' })] });
+      },
+    }, Number(process.env.DISPATCH_API_PORT || 0));
+    const app = new Pool({ connectionString: db.appUrl });
+    try {
+      const a = await login(api, 'a');
+      const { rows: accounts } = await db.owner.query('SELECT id, identity_subject FROM dispatch.accounts');
+      const accountA = accounts.find(row => row.identity_subject === 'a').id;
+      const catalogStore = new CatalogStore(db.owner);
+      await catalogStore.importCsv(accountA, csv(original));
+      await runTurn(api, a, await read(api, a), '选款店春蔬饺1箱');
+      let draft = await read(api, a);
+      let [customer] = draft.customers;
+      let [line] = customer.items;
+      assert.deepEqual([line.catalogStatus, line.price, line.catalogVariantId], ['ambiguous', null, null],
+        '同名同单位两款货品先留给配送员手选');
+      const catalog = await readAccount(db.owner, accountA, client => loadCatalog(client, accountA));
+      const chosen = catalog.find(variant => variant.productCode === 'P5' && variant.variantCode === '2');
+      const otherVariant = catalog.find(variant => variant.productCode === 'P1');
+      assert.ok(chosen && otherVariant);
+
+      const choice = await post(api, a, '/v1/agent/catalog-choice', {
+        requestId: randomUUID(), draftId: draft.id, revision: draft.revision,
+        draftCustomerId: customer.id, lineId: line.id, choice: 'variant', variantId: chosen.variantId,
+      });
+      assert.equal(choice.status, 200, JSON.stringify(choice.data));
+      assert.deepEqual([choice.data.item.unit, choice.data.item.price, choice.data.item.priceSource,
+        choice.data.item.catalogVariantId], ['箱', '60.00', 'catalog', chosen.variantId]);
+
+      draft = await read(api, a);
+      const customerId = draft.customers[0].id;
+      const lineId = draft.customers[0].items[0].id;
+      const partyId = draft.customers[0].partyId ?? null;
+      const deleted = await saveCustomers(api, a, draft, [{ id: randomUUID(), customer: '',
+        items: [item('', { unit: '', quantity: '' })] }]);
+      const restoreBody = variantId => ({
+        requestId: randomUUID(), revision: deleted.revision, repriceLineIds: [lineId],
+        ...(variantId ? { repriceVariants: { [lineId]: variantId } } : {}),
+        customers: [{ id: customerId, customer: '选款店', partyId, items: [{ id: lineId, product: '春蔬饺',
+          brand: '北禾', specification: '500g', unit: '箱', quantity: '1', price: null }] }],
+      });
+      const wrong = await api.request(`/v1/drafts/${deleted.id}`, { method: 'PUT', token: a,
+        body: restoreBody(otherVariant.variantId) });
+      assert.equal(wrong.status, 200, JSON.stringify(wrong.data));
+      const wrongLine = wrong.data.draft.customers.find(entry => entry.id === customerId).items[0];
+      assert.deepEqual([wrongLine.catalogVariantId, wrongLine.price, wrongLine.catalogStatus], [null, null, 'ambiguous'],
+        '不属于当前候选的规格编号绝不能乱绑');
+
+      const deletedAgain = await saveCustomers(api, a, wrong.data.draft, [{ id: randomUUID(), customer: '',
+        items: [item('', { unit: '', quantity: '' })] }]);
+      const restored = await api.request(`/v1/drafts/${deletedAgain.id}`, { method: 'PUT', token: a, body: {
+        ...restoreBody(chosen.variantId), revision: deletedAgain.revision,
+      } });
+      assert.equal(restored.status, 200, JSON.stringify(restored.data));
+      const restoredLine = restored.data.draft.customers.find(entry => entry.id === customerId).items[0];
+      assert.deepEqual([restoredLine.catalogVariantId, restoredLine.price, restoredLine.priceSource],
+        [chosen.variantId, '60.00', 'catalog'], '撤销恢复必须由服务端核验并重新带出所选规格与单价');
     } finally {
       await Promise.all([api.stop(), app.end()]);
     }

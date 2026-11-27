@@ -540,6 +540,22 @@ test('a reused catalog variant does not carry a remembered price across a unit o
   assert.deepEqual([sized.price, sized.priceSource], ['9.25', 'catalog']);
 });
 
+test('a saved price bound to one variant never falls back across another variant with identical fields', () => {
+  const rows = variants([record(), record({ code: 'P2' })]);
+  const [a, b] = rows;
+  assert.notEqual(a.variantId, b.variantId);
+  assert.deepEqual([a.product, a.brand, a.specification, a.unit],
+    [b.product, b.brand, b.specification, b.unit], '两款规格四字段完全相同，只能靠规格编号区分');
+  const savedForA = {
+    id: 'saved-a', customerId: 'one', catalogVariantId: a.variantId,
+    ...customerPriceKey(a), priceCents: 9900, updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const targetB = line({ product: b.product, brand: b.brand, specification: b.specification, unit: b.unit });
+  const priced = priceFor(targetB, [b], 'one', [], [savedForA]);
+  assert.deepEqual([priced.price, priced.priceSource, priced.catalogVariantId],
+    ['6.01', 'catalog', b.variantId], '绝不跨规格 ID 借用 A 的 ¥99 熟客价');
+});
+
 test('quoted price evidence belongs to the specified item, customer and unit', () => {
   const carrot = { products: ['香菇丸'], customers: ['甲店'], unit: '箱' };
   const duplicate = { ...carrot, customers: ['乙店'] };

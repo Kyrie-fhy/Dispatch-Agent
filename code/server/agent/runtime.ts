@@ -260,7 +260,11 @@ export class AgentRuntime {
           } catch (error) {
             if (error instanceof HttpError && ['duplicate_order_image', 'unsupported_order_image'].includes(error.code)) {
               imageQuestions[index].push({ customer: '', text: error.message, options: [] });
-              await step(stepId, 'needs_input', error.message);
+              try {
+                await step(stepId, 'needs_input', error.message);
+              } catch (stepError) {
+                failImages(stepError);
+              }
             } else {
               failImages(error);
             }

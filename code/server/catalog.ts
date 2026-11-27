@@ -190,6 +190,11 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   const normalizedSource = sourceText === undefined ? undefined : catalogKey(normalizeCatalogSpec(sourceText));
   const mention = normalizedSource === undefined ? undefined : pinyinMentions(normalizedSource);
   const changedItems = new Set(changed.map(row => row.item));
+  const unitSynonymUnits = (hint: string | null | undefined) => {
+    const units: string[] = [];
+    for (const match of hint?.matchAll(/原报「([^」]+)」已按「([^」]+)」匹配/g) ?? []) units.push(match[1], match[2]);
+    return units;
+  };
   const targets = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim() || changedItems.has(item)).map(item => {
     const previous = previously.get(item.id);
     const aliases = directory?.aliases.filter(alias => alias.customerId === customer.partyId) ?? [];
@@ -205,13 +210,18 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         hint: '原话未提到该计价单位，请核对单位后再配价' }
       : rawMatch;
     const matchedVariants = 'variant' in match ? [match.variant] : match.candidates;
+    // 已归一到「箱」的明细下一轮仍可能按原报单位「件」改价，旧 priceHint 里的归一记录也算原话单位。
+    const quoteUnits = [...new Set([
+      ...('unitSynonym' in match && match.unitSynonym ? [input.unit, match.unitSynonym.to] : []),
+      ...unitSynonymUnits(item.priceHint), ...unitSynonymUnits(previous?.item.priceHint),
+    ].map(unit => unit.trim()).filter(Boolean))];
     return { item, input, strippedDetail, match, unitGrounded: grounded.unitGrounded,
       spokenProduct: grounded.spokenProduct, spokenBrandProduct: grounded.spokenBrandProduct, quote: {
       products: [input.product, grounded.spokenProduct ?? '', previous?.item.product ?? '', ...matchedVariants.flatMap(variant => variant.aliases)],
       customers: [customer.customer, previous?.customer ?? '', ...aliases.map(alias => alias.alias)],
       specifications: [input.specification, input.brand,
         ...('variant' in match && match.variant.flavorOrGrade ? [match.variant.flavorOrGrade] : [])], unit: input.unit,
-      ...('unitSynonym' in match && match.unitSynonym ? { units: [input.unit, match.unitSynonym.to] } : {}),
+      ...(quoteUnits.length ? { units: quoteUnits } : {}),
       requireProductMention: !previous?.item.product.trim(),
     } };
   }));

@@ -166,12 +166,28 @@ function spokenPriceText(value: number | null): string | null {
   return validTextPrice(price) && yuanToCents(price) === cents ? price : null;
 }
 
+const spokenMeasures = '[箱袋盒包板卷件桶瓶个支提盘条只组份斤]|公斤|千克';
+const spokenClauseBreak = /[，,。;；!！?？\r\n、]+/;
+
+function spokenPriceClue(text: string, token: { start: number; end: number }): boolean {
+  const quoted = text.slice(token.start, token.end);
+  if (/[元块¥￥]/.test(quoted)) return true;
+  const local = text.slice(0, token.start).split(spokenClauseBreak).pop() ?? '';
+  return new RegExp(`(?:每|单价|价格|[\\/／¥￥])\\s*(?:${spokenMeasures})?\\s*$`).test(local);
+}
+
+function spokenQuantityToken(text: string, token: { start: number; end: number }): boolean {
+  if (spokenPriceClue(text, token)) return false;
+  return new RegExp(`^\\s*(?:${spokenMeasures})`).test(text.slice(token.end));
+}
+
+// 「两箱，每箱 120 元」取价不能把前面的数量 2 当成单价；明确标价的数字优先。
 export function parseSingleSpokenPrice(text: string): string | null {
-  for (const token of spokenNumbers(text)) {
-    const price = spokenPriceText(token.value);
-    if (price) return price;
-  }
-  return null;
+  const normalized = text.normalize('NFKC');
+  const tokens = spokenNumbers(normalized).filter(token => spokenPriceText(token.value));
+  const chosen = tokens.find(token => spokenPriceClue(normalized, token))
+    ?? tokens.find(token => !spokenQuantityToken(normalized, token));
+  return chosen ? spokenPriceText(chosen.value) : null;
 }
 
 function normalizedSpokenText(value: string): string {
@@ -191,7 +207,24 @@ function hanFragments(value: string): string[] {
 
 type SpokenRowMatch = { rowIndex: number; index: number; length: number };
 
-// 连报单价：按品名在文本中的出现顺序切区间，只读取每个品名之后的金额，绝不跨行张冠李戴。
+// 下一分句只有在直接以数字或价格引导词开头时才允许续读，先出现两个无关汉字（如「鸡块」）就截断。
+function clauseStartsPrice(value: string): boolean {
+  const clause = value.trim();
+  if (!clause) return false;
+  if (/^[¥￥]/.test(clause)) return true;
+  const first = spokenNumbers(clause)[0];
+  if (first && first.start === 0 && spokenPriceText(first.value)) return true;
+  let unrelated = 0;
+  for (const char of clause) {
+    if (!/\p{Script=Han}/u.test(char)) break;
+    if ('每单价价格是算定改为'.includes(char)) return true;
+    unrelated += 1;
+    if (unrelated >= 2) return false;
+  }
+  return false;
+}
+
+// 连报单价：按品名在文本中的出现顺序切区间，只读取每个品名之后的分句，绝不跨行张冠李戴。
 export function parseBatchSpokenPrices(text: string,
   rows: readonly { lineId: string; productName: string }[]): { lineId: string; price: string }[] {
   if (!rows.length) return [];
@@ -220,9 +253,7 @@ export function parseBatchSpokenPrices(text: string,
 
   if (!found.length) {
     if (rows.length !== 1) return [];
-    const tokens = spokenNumbers(normalized).filter(token => spokenPriceText(token.value));
-    if (tokens.length !== 1) return [];
-    const price = spokenPriceText(tokens[0].value);
+    const price = parseSingleSpokenPrice(text);
     return price ? [{ lineId: rows[0].lineId, price }] : [];
   }
 
@@ -244,7 +275,14 @@ export function parseBatchSpokenPrices(text: string,
       if (other.index >= current.index + current.length && other.index < end) end = other.index;
     }
     const segment = normalized.slice(current.index + current.length, Math.max(current.index + current.length, end));
-    const price = parseSingleSpokenPrice(segment);
+    // 只认紧接品名的第一分句；没有价格时最多再读一个以数字/价格引导词开头的分句。
+    const clauses = segment.split(spokenClauseBreak);
+    let pricedSegment = clauses[0] ?? '';
+    if (!parseSingleSpokenPrice(pricedSegment)) {
+      const next = clauses.slice(1).find(clause => clause.trim());
+      pricedSegment = next && clauseStartsPrice(next) ? next : '';
+    }
+    const price = pricedSegment ? parseSingleSpokenPrice(pricedSegment) : null;
     if (price) prices.set(current.rowIndex, price);
   }
   return [...prices.entries()].map(([rowIndex, price]) => ({ lineId: rows[rowIndex].lineId, price }));

@@ -9,6 +9,16 @@ const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
   'base64');
 const imageBytes = index => Buffer.concat([png, Buffer.from(`#${index}`)]);
 const jpegBytes = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from('jpeg-body')]);
+const heicBytes = (() => {
+  const buffer = Buffer.alloc(24);
+  buffer.writeUInt32BE(24, 0);
+  buffer.write('ftyp', 4, 'ascii');
+  buffer.write('heic', 8, 'ascii');
+  buffer.writeUInt32BE(0, 12);
+  buffer.write('mif1', 16, 'ascii');
+  buffer.write('heic', 20, 'ascii');
+  return buffer;
+})();
 
 function materialBody(draft, bytes, name = '材料.png', requestId = randomUUID()) {
   return { draftId: draft.id, revision: draft.revision, requestId, name, size: bytes.length,
@@ -153,9 +163,16 @@ test('7.1-2 serves authenticated original image bytes with safe headers and acco
         { headers: { authorization: `Bearer ${a}` } });
       assert.equal(pngResponse.status, 200);
       assert.equal(pngResponse.headers.get('content-type'), 'image/png');
-      assert.equal(pngResponse.headers.get('cache-control'), 'private, max-age=300');
+      assert.equal(pngResponse.headers.get('cache-control'), 'private, no-store');
       assert.equal(pngResponse.headers.get('x-content-type-options'), 'nosniff');
       assert.deepEqual(Buffer.from(await pngResponse.arrayBuffer()), imageBytes(7));
+
+      const heicId = await upload(api, a, draft, heicBytes, '材料.heic');
+      const heicResponse = await fetch(`${api.origin}/v1/materials/${heicId}/content`,
+        { headers: { authorization: `Bearer ${a}` } });
+      assert.equal(heicResponse.status, 200);
+      assert.equal(heicResponse.headers.get('content-type'), 'image/heic', '按 ftyp 魔数识别，不只靠后缀');
+      assert.deepEqual(Buffer.from(await heicResponse.arrayBuffer()), heicBytes);
 
       const jpgId = await upload(api, a, draft, jpegBytes, '材料.jpg');
       const jpgResponse = await fetch(`${api.origin}/v1/materials/${jpgId}/content`,

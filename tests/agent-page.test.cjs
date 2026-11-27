@@ -3492,6 +3492,51 @@ test('7.1-3 selects up to nine images and uploads them with a bounded queue that
   assert.ok(requests.some(request => request.path === '/materials'));
 });
 
+test('7.1 P1 keeps multi-image selection order and blocks sending while uploading', async t => {
+  const draft = order();
+  draft.id = '1bc26b68-32b6-48d5-b4fc-e82bed6aaea8';
+  const { page, handle } = setup(t, draft);
+  const toasts = [];
+  global.wx.showToast = spec => toasts.push(spec);
+  let manifest = [];
+  Object.assign(global.wx, {
+    env: { USER_DATA_PATH: '/tmp/miniprogram-user-data' },
+    chooseMedia: ({ count, success }) => success({ tempFiles: [
+      { tempFilePath: '/tmp/a.jpg' }, { tempFilePath: '/tmp/b.jpg' },
+    ].slice(0, count) }),
+    getStorageSync: () => manifest,
+    setStorageSync: (key, value) => { manifest = value; },
+    getFileSystemManager: () => ({
+      getFileInfo: ({ success }) => success({ size: 2048, digest: 'a'.repeat(64) }),
+      copyFile: ({ success }) => success(),
+      unlink: () => {},
+    }),
+  });
+  const sent = [];
+  handle(request => {
+    if (request.method === 'POST' && request.path === '/materials') {
+      sent.push(request.data.name);
+      const slow = request.data.name === '相册图片1.jpg';
+      setTimeout(() => request.ok({ material: { ...request.data, id: `mat-${request.data.name}`,
+        received: request.data.size, status: 'ready', draftCurrent: true, organized: false } }, 201), slow ? 30 : 1);
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  await page.pickImages(true);
+  assert.equal(page.data.uploadQueue.length, 2);
+  page.setData({ text: '老王两箱水饺' });
+  const submitted = page.send();
+  assert.equal(submitted, undefined, '上传中不得发出残缺批次');
+  assert.match(toasts.at(-1).title, /2 张图正在上传/);
+  await until(() => page.data.attachments.length === 2);
+  assert.deepEqual(page.data.attachments.map(item => item.thumbPath), ['/tmp/a.jpg', '/tmp/b.jpg'],
+    '先选的慢图完成晚也排在后选快图之前');
+  assert.deepEqual(sent.sort(), ['相册图片1.jpg', '相册图片2.jpg']);
+});
+
 test('7.1-3 clamps chooseMaterials at nine and keeps cancellation quiet', async () => {
   const materials = require('../code/dist/services/materials');
   const calls = [];
@@ -3773,6 +3818,36 @@ test('7.1-4 never offers to remember a regular price for an unlinked customer', 
   assert.ok(wxml.includes('先关联熟客或出单建档后，即可记住该店熟客价'));
 });
 
+test('7.1 P0 locks the price sheet to the revision it was opened on', async t => {
+  const draft = order();
+  draft.revision = 2;
+  const customer = draft.customers[0];
+  const lineId = customer.items[0].id;
+  const { page, handle, setDraft } = setup(t, draft);
+  const posts = [];
+  handle(request => {
+    if (request.path === '/agent/customer-price') {
+      posts.push(request.data);
+      request.ok({ error: 'draft_changed', message: '草稿已更新，请核对最新版本后再保存' }, 409);
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  page.openPriceEditSheet(tap({ line: lineId, customer: customer.id }));
+  assert.equal(page.data.priceEditSheet.openedRevision, 2);
+  page.editPriceModalInput({ detail: { value: '175' } });
+
+  setDraft({ ...structuredClone(draft), revision: 3 });
+  await page.reload();
+  assert.equal(page.draft.revision, 3, '页面已刷新到其他设备写入的新版本');
+  await page.savePriceEditSheet();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].revision, 2, '保存必须仍用打开弹窗时的版本，由服务端 409 拦住覆盖');
+  assert.match(page.data.priceEditSheet.error, /草稿已更新/);
+});
+
 test('7.1-4 keeps the cold-chain v2.0 baseline and removes the old long todo text wall', () => {
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const agentWxml = read('pages/agent/index.wxml');
@@ -3806,6 +3881,9 @@ test('7.1-5 parses a single spoken price and multi-row prices without cross-fill
   assert.equal(parseSingleSpokenPrice('一百八十五'), '185');
   assert.equal(parseSingleSpokenPrice('九块八'), '9.8');
   assert.equal(parseSingleSpokenPrice('12.50元'), '12.5');
+  assert.equal(parseSingleSpokenPrice('两箱，每箱 120 元'), '120', '前面两箱是数量，不是单价');
+  assert.equal(parseSingleSpokenPrice('两箱'), null, '只有数量时不得当成单价');
+  assert.equal(parseSingleSpokenPrice('每箱一百二'), '120');
   assert.equal(parseSingleSpokenPrice('没听清'), null);
   assert.equal(parseSingleSpokenPrice('零元'), null);
 
@@ -3827,6 +3905,15 @@ test('7.1-5 parses a single spoken price and multi-row prices without cross-fill
     { lineId: 'l-a-shrimp', productName: '虾丸' },
     { lineId: 'l-b-shrimp', productName: '虾丸' },
   ]), [], '被重名歧义剔除的虾丸也必须截断水饺的取价区间');
+  assert.deepEqual(parseBatchSpokenPrices('水饺还没定，鸡块 180 元，鱼豆腐 80 元', [
+    { lineId: 'l-dumpling', productName: '水饺' },
+    { lineId: 'l-tofu', productName: '鱼豆腐' },
+  ]), [{ lineId: 'l-tofu', price: '80' }], '水饺不得跨分句抢走鸡块的 180 元');
+  assert.deepEqual(parseBatchSpokenPrices('水饺还没定，每箱 180 元，鱼豆腐 80 元', [
+    { lineId: 'l-dumpling', productName: '水饺' },
+    { lineId: 'l-tofu', productName: '鱼豆腐' },
+  ]), [{ lineId: 'l-dumpling', price: '180' }, { lineId: 'l-tofu', price: '80' }],
+  '下一分句以价格引导词开头时才允许续读');
   assert.deepEqual(parseBatchSpokenPrices('今天天气不错', rows), []);
 });
 
@@ -3926,6 +4013,64 @@ test('7.1-5 drawer voice fills local inputs only and still waits for save', asyn
   assert.equal(page.data.drawerVoiceTarget, '');
   assert.equal(page.data.drawerVoicePhase, '');
   assert.deepEqual(page.data.priceFlash, {});
+});
+
+test('7.1 P0 ignores a stale drawer voice run after cancel and restart', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  const base = customer.items[0];
+  customer.items[0] = { ...base, product: '水饺', quantity: '2', unit: '袋', price: null };
+  customer.items.push({ ...base, id: 'line-tofu', product: '鱼豆腐', quantity: '3', unit: '袋', price: null });
+  const { page, handle } = setup(t, draft);
+  global.wx.showToast = () => {};
+  const callbacks = {};
+  Object.assign(global.wx, {
+    authorize({ success }) { success(); },
+    getRecorderManager: () => ({
+      onStart(callback) { callbacks.start = callback; }, onStop(callback) { callbacks.stop = callback; },
+      onError() {}, onInterruptionBegin() {}, start() { callbacks.start(); },
+      stop() { callbacks.stop({ tempFilePath: 'voice.pcm', duration: 1200 }); },
+    }),
+    getFileSystemManager: () => ({ readFile: ({ success }) => success({ data: new ArrayBuffer(32000) }) }),
+    arrayBufferToBase64: bytes => Buffer.from(bytes).toString('base64'),
+  });
+  const transcriptions = [];
+  handle(request => {
+    if (request.path === '/agent/transcription') {
+      transcriptions.push(request);
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  page.openPriceDrawer(tap({}));
+  const lineIds = page.data.priceDrawerRows.map(row => row.lineId);
+  page.toggleRowVoicePrice(tap({ line: lineIds[0] }));
+  page.toggleRowVoicePrice(tap({ line: lineIds[0] }));
+  await settle();
+  assert.equal(transcriptions.length, 1, '水饺录音已发出转写并挂起');
+
+  page.onHide();
+  await page.onShow();
+  page.openPriceDrawer(tap({}));
+  const rows = page.data.priceDrawerRows.map(row => row.lineId);
+  assert.deepEqual(rows, [lineIds[0], 'line-tofu']);
+  page.toggleRowVoicePrice(tap({ line: 'line-tofu' }));
+  assert.equal(page.data.drawerVoiceTarget, 'row');
+  assert.equal(page.data.drawerVoiceLineId, 'line-tofu');
+  assert.equal(page.data.drawerVoicePhase, '录音中');
+
+  transcriptions[0].ok({ draftId: draft.id, revision: draft.revision, text: '九块八' });
+  await settle();
+  assert.equal(page.data.priceDrawerRows.find(row => row.lineId === lineIds[0]).price, '',
+    '取消前的水饺转写绝不回填旧行');
+  assert.equal(page.data.priceDrawerRows.find(row => row.lineId === 'line-tofu').price, '',
+    '旧回调也不得给新行填价');
+  assert.equal(page.data.drawerVoiceTarget, 'row', '旧 finally 不得清空新的录音状态');
+  assert.equal(page.data.drawerVoiceLineId, 'line-tofu');
+  assert.equal(page.data.drawerVoicePhase, '录音中');
+  page.resetDrawerVoice();
 });
 
 test('7.1-5 clears the whole draft after a four-character confirmation', async t => {
@@ -4159,12 +4304,57 @@ test('7.1 P0 keeps the undo snapshot after a failed restore and reprices auto-pr
   assert.equal(page.deletedLine.line.id, line.id, '失败后快照仍可重试');
   assert.equal(puts.at(-1).customers[0].items[0].price, null, '自动配价行撤销时单价交给服务端重查');
   assert.deepEqual(puts.at(-1).repriceLineIds, [line.id]);
+  assert.deepEqual(puts.at(-1).repriceVariants, { [line.id]: 'variant-1' },
+    '手选规格随撤销一起交服务端核验恢复');
 
   await page.undoDeleteLine();
   assert.equal(puts.length, 3, '允许在倒计时内重试撤销');
   assert.equal(page.data.undoDeleteBar, null);
   assert.equal(page.deletedLine, null);
   assert.equal(toasts.at(-1).title, '已撤销删除');
+});
+
+test('7.1 P0 keeps the undo entry when the refresh after a successful delete fails', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  const lineId = customer.items[0].id;
+  const { page, handle, setDraft } = setup(t, draft);
+  global.wx.showToast = () => {};
+  let current = draft;
+  let failConversation = false;
+  const puts = [];
+  handle(request => {
+    if (request.path === '/agent/conversation' && failConversation) {
+      request.fail();
+      return true;
+    }
+    if (request.path === `/drafts/${draft.id}` && request.method === 'PUT') {
+      puts.push(request.data);
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  failConversation = true;
+  page.openOrderSheet(tap({ tab: 'all' }));
+  await page.deleteDraftLine(tap({ customer: customer.id, line: lineId }));
+  assert.equal(puts.length, 1);
+  assert.ok(page.data.undoDeleteBar, 'PUT 成功但刷新失败仍保留撤销条');
+  assert.ok(page.deletedLine, '已删除快照不得被刷新失败清掉');
+  assert.equal(page.deletedLine.line.id, lineId);
+  assert.equal(page.draft.revision, puts[0].revision + 1, '本地草稿已吃下 PUT 返回的新版本');
+  assert.match(page.data.error, /刷新失败|重试/);
+
+  failConversation = false;
+  await page.undoDeleteLine();
+  assert.equal(puts.length, 2, '紧接着点撤销可直接用新版本提交');
+  assert.equal(puts[1].revision, puts[0].revision + 1);
+  assert.equal(page.data.undoDeleteBar, null);
+  assert.equal(page.draft?.customers[0].items.some(item => item.id === lineId), true);
 });
 
 test('7.1 P0 keeps parallel staged material manifests when copies finish out of order', async () => {

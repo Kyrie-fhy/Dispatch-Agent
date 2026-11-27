@@ -442,9 +442,17 @@ export class MemoryStore {
           [accountId, customer.partyId])).rowCount)) {
         throw new HttpError(409, 'customer_not_linked', '请先将这位客户关联为熟客，再记住熟客价');
       }
-      const variant = (rememberRegular || forgetRegular) && item.catalogVariantId
+      const loadedVariant = (rememberRegular || forgetRegular) && item.catalogVariantId
         ? (await loadCatalog(client, accountId)).find(entry => entry.variantId === item.catalogVariantId) : undefined;
-      const key = customerPriceKey(variant ? { ...variant, unit: variant.unit ?? '' } : item);
+      const itemKey = customerPriceKey(item);
+      // 后台可能沿用规格编号却改了单位或规格；只有草稿行与当前规格完全一致时才能把熟客价绑到该规格。
+      const variantKey = loadedVariant ? customerPriceKey({ ...loadedVariant, unit: loadedVariant.unit ?? '' }) : undefined;
+      const variant = loadedVariant && variantKey
+        && itemKey.normalizedUnit === variantKey.normalizedUnit
+        && itemKey.normalizedSpec === variantKey.normalizedSpec
+        && itemKey.normalizedProduct === variantKey.normalizedProduct
+        && itemKey.normalizedBrand === variantKey.normalizedBrand ? loadedVariant : undefined;
+      const key = variant && variantKey ? variantKey : itemKey;
       const identity = [key.normalizedProduct, key.normalizedBrand, key.normalizedSpec, key.normalizedUnit];
       let forgotten = false;
       if (rememberRegular) {
@@ -467,7 +475,7 @@ export class MemoryStore {
           DELETE FROM dispatch.customer_prices WHERE account_id = $1 AND customer_id = $2
             AND (catalog_variant_id = $3 OR (catalog_variant_id IS NULL AND normalized_product = $4
               AND normalized_brand = $5 AND normalized_spec = $6 AND normalized_unit = $7))
-        `, [accountId, customer.partyId, item.catalogVariantId ?? null, ...identity]);
+        `, [accountId, customer.partyId, variant?.variantId ?? null, ...identity]);
         forgotten = Boolean(result.rowCount);
       }
 

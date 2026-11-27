@@ -269,7 +269,7 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
       response.writeHead(200, {
         'Content-Type': image.mime,
         'Content-Length': String(image.content.length),
-        'Cache-Control': 'private, max-age=300',
+        'Cache-Control': 'private, no-store',
         'X-Content-Type-Options': 'nosniff',
       });
       response.end(image.content);

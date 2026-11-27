@@ -17,9 +17,9 @@ import { errorMessage, catalogHintText, catalogReferencePrices, lineMetaLabel, l
 
 type Conversation = { draft: TripDraft; draftConfirmed: boolean; confirmedPreviewId?: string | null; turns: AgentTurn[]; delivery?: DeliveryProgress | null };
 type PollResult = { status: AgentStatus; events: AgentEvent[] };
-type Attachment = { id: string; name: string; thumbPath?: string };
+type Attachment = { id: string; name: string; thumbPath?: string; order?: number };
 type UploadQueueItem = { localId: string; name: string; localPath: string; progress: number;
-  status: 'uploading' | 'failed'; error?: string; source?: MaterialSource; materialId?: string };
+  status: 'uploading' | 'failed'; error?: string; source?: MaterialSource; materialId?: string; order: number };
 type PictureView = { id: string; label: string; thumbPath: string };
 type VoiceFile = { draft: TripDraft; path: string };
 type CatalogPrice = { draftCustomerId: string; lineId: string; variantId: string; priceCents: number;
@@ -65,7 +65,8 @@ type DrawerVoiceTarget = '' | 'row' | 'batch';
 type DrawerVoicePhase = '' | '准备录音' | '录音中' | '正在识别';
 type PriceEditSheet = { draftCustomerId: string; lineId: string; customerName: string; productName: string;
   quantity: string; unit: string; price: string; catalogPriceCents: number | null; catalogPriceText: string;
-  partyId: string | null; originalPriceSource: string; remember: boolean; forgetRegular: boolean; error: string };
+  partyId: string | null; originalPriceSource: string; remember: boolean; forgetRegular: boolean; error: string;
+  openedRevision: number };
 type SheetPreviewCustomer = ReturnType<typeof tripView>['customers'][number] & {
   pendingPrices: number; allPending: boolean; displayTotal: string };
 type SheetPreview = Omit<ReturnType<typeof tripView>, 'customers'> & {
@@ -426,6 +427,8 @@ Page({
   draft: null as TripDraft | null,
   turns: [] as AgentTurn[],
   generation: 0,
+  drawerVoiceRunId: 0,
+  imageOrder: 0,
   visible: false,
   timer: null as ReturnType<typeof setTimeout> | null,
   orderSheetTimer: null as ReturnType<typeof setTimeout> | null,
@@ -488,6 +491,7 @@ Page({
   },
 
   resetDrawerVoice() {
+    this.drawerVoiceRunId += 1;
     const capture = this.drawerVoiceCapture;
     this.drawerVoiceCapture = null;
     if (capture) capture.cancel();
@@ -931,6 +935,11 @@ Page({
 
   send(): Promise<void> | undefined {
     const text = this.data.text.trim();
+    const uploading = this.data.uploadQueue.filter(item => item.status === 'uploading').length;
+    if (uploading) {
+      this.notify(`还有 ${uploading} 张图正在上传，请稍等传完再发`);
+      return;
+    }
     if (this.data.confirmed && this.delivery?.shops.some(shop => text === `${shop.customer}：`)) return;
     return this.submit(text, this.data.confirmed ? [] : this.data.attachments.map(item => item.id));
   },
@@ -1218,6 +1227,7 @@ Page({
       catalogPriceText: catalog ? `¥${money(catalog.priceCents)}` : '',
       partyId: typeof customer.partyId === 'string' ? customer.partyId : null,
       originalPriceSource: source, remember: source === 'customer_price', forgetRegular: false, error: '',
+      openedRevision: this.draft.revision,
     };
     if (this.priceSheetTimer !== null) {
       clearTimeout(this.priceSheetTimer);
@@ -1276,7 +1286,7 @@ Page({
     this.setData({ priceEditSheet: { ...sheet, error: '' } });
     return this.run(async () => {
       try {
-        await this.request('/agent/customer-price', { draftId: draft.id, revision: draft.revision,
+        await this.request('/agent/customer-price', { draftId: draft.id, revision: sheet.openedRevision,
           draftCustomerId: sheet.draftCustomerId, lineId: sheet.lineId, unitPriceCents, rememberRegular, forgetRegular });
         this.closePriceEditSheet();
         await this.reload();
@@ -1710,16 +1720,25 @@ Page({
       .filter(entry => entry.items.length > 0);
     if (!customers.length) customers.push(emptyCustomer(newId));
     return this.run(async () => {
+      let saved: { draft: TripDraft };
       try {
-        await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
-        await this.reload();
-        this.syncPriceDrawerRows();
-        this.setData({ swipedLineId: '',
-          undoDeleteBar: { text: `已删除「${lineNameOnly(line)}」`, lineId } });
-        this.armUndoDelete();
+        saved = await this.putRequest<{ draft: TripDraft }>(`/drafts/${draft.id}`, { revision: draft.revision, customers });
       } catch (error) {
         this.deletedLine = null;
         await this.reloadAfterConflict(error, draftConflicts);
+        throw error;
+      }
+      // 删除已成功：先吃下服务端新草稿与版本号，撤销即使随后刷新失败也能用新版本重放。
+      if (saved?.draft) this.draft = saved.draft;
+      this.setData({ swipedLineId: '',
+        undoDeleteBar: { text: `已删除「${lineNameOnly(line)}」`, lineId } });
+      this.armUndoDelete();
+      this.render();
+      try {
+        await this.reload();
+        this.syncPriceDrawerRows();
+      } catch (error) {
+        // 刷新失败不得回滚已删除结果；保留撤销条，由外层统一提示重试。
         throw error;
       }
     });
@@ -1760,7 +1779,8 @@ Page({
             partyId: snapshot.partyId, items: [{ ...restoredLine }] }];
         }
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers,
-          ...(autoPriced ? { repriceLineIds: [snapshot.line.id] } : {}) });
+          ...(autoPriced ? { repriceLineIds: [snapshot.line.id],
+            ...(snapshot.line.catalogVariantId ? { repriceVariants: { [snapshot.line.id]: snapshot.line.catalogVariantId } } : {}) } : {}) });
         this.deletedLine = null;
         this.setData({ undoDeleteBar: null });
         await this.reload();
@@ -1844,31 +1864,35 @@ Page({
     const draft = this.draft;
     if (!draft || this.data.drawerVoicePhase) return;
     this.resetDrawerVoice();
+    const runId = ++this.drawerVoiceRunId;
+    const generation = this.generation;
+    const current = () => runId === this.drawerVoiceRunId && generation === this.generation;
     this.setData({ drawerVoiceTarget: target, drawerVoiceLineId: target === 'row' ? lineId : '',
       drawerVoicePhase: '准备录音', priceDrawerError: '' });
     try {
       const capture = startVoiceRecording(() => {
-        if (this.data.drawerVoiceTarget === target) this.setData({ drawerVoicePhase: '录音中' });
+        if (current() && this.data.drawerVoiceTarget === target) this.setData({ drawerVoicePhase: '录音中' });
       });
       this.drawerVoiceCapture = capture;
       const path = await capture.done;
-      if (this.data.drawerVoiceTarget !== target) return;
+      if (!current()) return;
       this.setData({ drawerVoicePhase: '正在识别' });
       const bytes = await readVoiceFile(path);
+      if (!current()) return;
       const result = await transcribeVoice(draft, bytes, agentSession.token, true);
-      if (this.data.drawerVoiceTarget !== target) return;
+      if (!current()) return;
       if (result.draftId !== this.draft?.id || result.revision !== this.draft.revision) {
         this.notify('草稿已更新，请重新说一次单价');
         return;
       }
       this.applyDrawerSpokenPrices(target, lineId, result.text || '');
     } catch (error) {
-      if (this.data.drawerVoiceTarget !== target) return;
+      if (!current()) return;
       if (error instanceof VoicePermissionError || error instanceof VoiceFileError ||
         (error instanceof WorkspaceError && error.status < 500)) this.notify(error.message);
       else this.notify('语音没听清，请重新说一次单价');
     } finally {
-      if (this.data.drawerVoiceTarget === target) {
+      if (current()) {
         this.drawerVoiceCapture = null;
         this.setData({ drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '' });
       }
@@ -2332,6 +2356,7 @@ Page({
       const items: UploadQueueItem[] = images.map((file, index) => ({
         localId: `upload-${Date.now()}-${this.uploadSequence++}-${index}`,
         name: file.name, localPath: file.path, progress: 0, status: 'uploading' as const,
+        order: ++this.imageOrder,
       }));
       this.setData({ uploadQueue: [...this.data.uploadQueue, ...items].slice(0, imageLimit) });
       void this.drainUploads();
@@ -2379,7 +2404,7 @@ Page({
       try { forgetStaged([material]); } catch { /* 本机清理失败不影响上传结果 */ }
       this.setData({ materialThumbs: { ...this.data.materialThumbs, [material.id]: item.localPath } });
       this.removeQueueItem(localId);
-      this.attach({ id: material.id, name: material.name, thumbPath: item.localPath });
+      this.attach({ id: material.id, name: material.name, thumbPath: item.localPath, order: item.order });
     } catch (error) {
       if (generation !== this.generation) return;
       this.updateQueueItem(localId, { status: 'failed', error: errorMessage(error) });
@@ -2567,7 +2592,14 @@ Page({
 
   attach(image: Attachment) {
     if (this.data.attachments.some(item => item.id === image.id) || this.data.attachments.length >= imageLimit) return;
-    this.setData({ attachments: [...this.data.attachments, { id: image.id, name: image.name, thumbPath: image.thumbPath }],
+    const attachment: Attachment = { id: image.id, name: image.name, thumbPath: image.thumbPath,
+      ...(image.order === undefined ? {} : { order: image.order }) };
+    const attachments = [...this.data.attachments];
+    // 同批选图按原始选图序号插入，先选的大图慢传完也不排到后选图片后面。
+    const at = attachment.order === undefined ? attachments.length
+      : attachments.findIndex(entry => entry.order !== undefined && entry.order > attachment.order!);
+    attachments.splice(at < 0 ? attachments.length : at, 0, attachment);
+    this.setData({ attachments,
       readyImages: this.data.readyImages.filter(item => item.id !== image.id) });
     if (!image.thumbPath) void this.ensureThumb(image.id);
   },

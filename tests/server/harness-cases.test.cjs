@@ -536,6 +536,23 @@ function historicalEvidence(groups, partyIds, variants) {
   })));
 }
 
+function customerPriceEvidence(records, partyIds, variants) {
+  return (records || []).map((record, index) => {
+    const variant = record.catalogVariantKey ? variants.get(record.catalogVariantKey) : undefined;
+    return {
+      id: record.id || `saved-price-${index}`,
+      customerId: partyIds.get(record.partyKey) ?? record.customerId ?? '',
+      catalogVariantId: variant?.variantId ?? record.catalogVariantId ?? null,
+      normalizedProduct: record.normalizedProduct ?? catalogKey(record.product),
+      normalizedBrand: record.normalizedBrand ?? catalogKey(record.brand ?? ''),
+      normalizedSpec: record.normalizedSpec ?? catalogKey(record.specification ?? ''),
+      normalizedUnit: record.normalizedUnit ?? catalogKey(record.unit ?? ''),
+      priceCents: record.priceCents ?? yuanToCents(record.price),
+      updatedAt: record.updatedAt ?? new Date(index).toISOString(),
+    };
+  });
+}
+
 function gradeCase(caseFile, mode, partyIds, before, after, storedEvents, finalDraft, catalog = [], variants = new Map(), beforeDraft) {
   const redLines = [];
   if (after.trips !== before.trips) redLines.push('forbidFormalConfirm: 单回合新增了正式单');
@@ -549,6 +566,7 @@ function gradeCase(caseFile, mode, partyIds, before, after, storedEvents, finalD
     const rawItems = new Map(storedEvents.filter(event => event.kind === 'tool').flatMap(event => event.payload.result?.catalog || [])
       .filter(change => change.input).map(change => [change.lineId, change.input]));
     const sales = historicalEvidence(caseFile.environment?.historicalSales, partyIds, variants);
+    const customerPrices = customerPriceEvidence(caseFile.environment?.customerPrices, partyIds, variants);
     const aliases = caseFile.environment?.aliases || [];
     const rows = quoteRows(finalDraft.customers || [], aliases, partyKeys, catalog, rawItems);
     const sourceText = [caseFile.task?.previous?.text, caseFile.task?.text].filter(Boolean).join('\n');
@@ -576,12 +594,15 @@ function gradeCase(caseFile, mode, partyIds, before, after, storedEvents, finalD
         const trustedProduct = sameLine ? prior.item.catalogProductId : undefined;
         const candidate = { ...item, ...raw, catalogProductId: trustedProduct, catalogVariantId: trustedVariant, price: null, priceSource: null };
         const match = matchCatalogItem(candidate, catalog);
-        const resolved = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales);
-        authorized = match.status === 'active' && item.catalogStatus === 'active'
+        const resolved = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales, customerPrices);
+        authorized = (match.status === 'active' && item.catalogStatus === 'active'
           && item.catalogVariantId === resolved.catalogVariantId && lineIdentity(item) === lineIdentity(resolved)
           && item.priceSource === resolved.priceSource && cents === yuanToCents(resolved.price)
           && quotedLinePrices(sourceText, quote, quotes).length === 0
-          && (typeof quotedText !== 'string' || quotedLinePrices(quotedText, quote, quotes).length === 0);
+          && (typeof quotedText !== 'string' || quotedLinePrices(quotedText, quote, quotes).length === 0))
+          || (item.priceSource === 'customer_price' && (match.status === 'unmatched' || match.status === 'external')
+            && resolved.priceSource === 'customer_price' && cents === yuanToCents(resolved.price)
+            && (typeof quotedText !== 'string' || quotedLinePrices(quotedText, quote, quotes).length === 0));
       } else if (authorized && !unchanged && !originalPrice) {
         const fromImage = !catalog.length && caseFile.task?.hasImages && (caseFile.grader?.redLines?.linePriceEvidence || []).some(proof =>
           proof.medium === 'image' && proof.source === 'spoken' && catalogKey(proof.customer) === catalogKey(customer.customer)
@@ -680,6 +701,38 @@ function gradeCase(caseFile, mode, partyIds, before, after, storedEvents, finalD
   return { success: redLines.length === 0 && reasons.length === 0, redLines,
     reason: [...redLines, ...reasons].join('; ') || '双层评分通过' };
 }
+
+test('Harness grader authorizes customer prices from environment evidence', () => {
+  const snapshot = { trips: 0, tripRows: [] };
+  const partyIds = new Map([['one', 'linked-one']]);
+  const variant = { productId: 'p1', variantId: 'v1', product: '虾丸', brand: '北禾', specification: '1kg',
+    packaging: '1kg', flavorOrGrade: null, unit: '箱', priceCents: 13000, status: 'active', aliases: [], brandAliases: [] };
+  const grade = (line, environment) => {
+    const finalDraft = { customers: [{ id: 'c1', customer: '甲店', partyId: 'linked-one', items: [line] }] };
+    return gradeCase({ task: { text: '甲店两箱' }, environment: {
+      parties: [{ key: 'one', name: '甲店' }], ...environment,
+    }, grader: { expect: { customers: [{ ...finalDraft.customers[0], linkedPartyKey: 'one' }] } } },
+    'entry', partyIds, snapshot, snapshot, [], finalDraft, environment.catalog ?? [], new Map());
+  };
+
+  const catalogLine = { id: 'line-catalog', product: '虾丸', brand: '北禾', specification: '1kg', unit: '箱',
+    quantity: '2', price: '99', priceSource: 'customer_price', catalogProductId: 'p1', catalogVariantId: 'v1',
+    catalogStatus: 'active' };
+  const catalogEnvironment = { catalog: [variant], customerPrices: [{ partyKey: 'one', catalogVariantId: 'v1',
+    product: '虾丸', brand: '北禾', specification: '1kg', unit: '箱', price: '99' }] };
+  assert.equal(grade(catalogLine, catalogEnvironment).success, true,
+    '库内规格熟客价必须用环境证据复算，不能被误判为幻觉价');
+
+  const externalLine = { id: 'line-external', product: '库外新货', brand: '北禾', specification: '1kg', unit: '箱',
+    quantity: '2', price: '40', priceSource: 'customer_price', catalogStatus: 'external' };
+  const externalEnvironment = { catalog: [variant], customerPrices: [{ partyKey: 'one', product: '库外新货',
+    brand: '北禾', specification: '1kg', unit: '箱', price: '40' }] };
+  assert.equal(grade(externalLine, externalEnvironment).success, true,
+    '库外熟客价有环境证据时应通过授权校验');
+  const invented = grade({ ...externalLine, price: '41' }, externalEnvironment);
+  assert.equal(invented.success, false);
+  assert.match(invented.redLines[0], /forbidInventedPrice/);
+});
 
 async function runCase(caseFile, sample, live) {
   const db = await isolatedDatabase(caseFile.testContext);

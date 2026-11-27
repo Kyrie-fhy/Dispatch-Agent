@@ -69,6 +69,8 @@ export interface SaveDraftInput {
   requestId: string;
   // 撤销删除时由服务端重新查价的安全清单；客户端元数据一律不直接采信。
   repriceLineIds?: string[];
+  // 恢复已删除行时，客户端只能提名原规格 ID；服务端仍须核验它属于当前候选。
+  repriceVariants?: Record<string, string>;
 }
 
 export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
@@ -88,6 +90,17 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     repriceLineIds = [...new Set(body.repriceLineIds as string[])];
     if (repriceLineIds.length > 64) throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
   }
+  let repriceVariants: Record<string, string> | undefined;
+  if (body.repriceVariants !== undefined) {
+    const value = body.repriceVariants;
+    const entries = isObject(value) && !Array.isArray(value) ? Object.entries(value) : [];
+    if (!isObject(value) || Array.isArray(value) || entries.length > 64
+      || entries.some(([lineId, variantId]) => !validSheetKey(lineId)
+        || typeof variantId !== 'string' || !uuidPattern.test(variantId))) {
+      throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
+    }
+    if (entries.length) repriceVariants = Object.fromEntries(entries) as Record<string, string>;
+  }
 
   const customers = draft.customers.map(customer => {
     if (typeof customer.partyId === 'string' && !uuidPattern.test(customer.partyId)) {
@@ -102,7 +115,8 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }) };
   });
   return { draft: { id, revision: draft.revision, customers }, requestId: body.requestId,
-    ...(repriceLineIds?.length ? { repriceLineIds } : {}) };
+    ...(repriceLineIds?.length ? { repriceLineIds } : {}),
+    ...(repriceVariants ? { repriceVariants } : {}) };
 }
 
 export function readAmendmentInput(value: unknown) {

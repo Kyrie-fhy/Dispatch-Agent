@@ -49,16 +49,29 @@ export async function readOrderImage(client: PoolClient, accountId: string, draf
   `, [accountId, id]);
   const content = Buffer.concat(rows.map(row => row.content));
   const mime = imageMime(content);
-  if (!mime) {
+  if (!mime || mime === 'image/heic') {
     throw new HttpError(422, 'unsupported_order_image', '请选择 JPG、PNG 或 WebP 图片。HEIC 可以转存为 JPG 后重新上传，也可以手动录入。');
   }
   return { content, mime, digest: material.digest };
+}
+
+const heicBrands = new Set(['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1']);
+
+function heicMime(content: Buffer): string | undefined {
+  // ISO BMFF: 偏移 4~8 为 ftyp，8~12 为主品牌，其后为兼容品牌列表。
+  if (content.length < 12 || content.toString('ascii', 4, 8) !== 'ftyp') return undefined;
+  const boxSize = content.readUInt32BE(0);
+  if (boxSize < 16 || boxSize > content.length) return undefined;
+  const brands = [content.toString('ascii', 8, 12)];
+  for (let offset = 16; offset + 4 <= boxSize; offset += 4) brands.push(content.toString('ascii', offset, offset + 4));
+  return brands.some(brand => heicBrands.has(brand)) ? 'image/heic' : undefined;
 }
 
 export function imageMime(content: Buffer): string | undefined {
   if (content.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return 'image/jpeg';
   if (content.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
   if (content.toString('ascii', 0, 4) === 'RIFF' && content.toString('ascii', 8, 12) === 'WEBP') return 'image/webp';
+  return heicMime(content);
 }
 
 export class MaterialStore {

@@ -34,7 +34,7 @@ export function amountLabel(cents: number, pendingPrices: number, label: string)
 }
 
 export function priceSourceLabel(source: ItemInput['priceSource']): string {
-  if (source === 'customer_history') return '熟客价';
+  if (source === 'customer_history' || source === 'customer_price') return '熟客价';
   if (source === 'catalog') return '库内价';
   return '';
 }

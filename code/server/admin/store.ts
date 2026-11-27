@@ -732,7 +732,8 @@ export async function readEvalCaseSnapshot(client: PoolClient, accountId: string
   const beforePriceById = new Map(beforeCustomers.flatMap(customer => customer.items)
     .map(item => [item.id, nonEmptyPrice(item.price)]));
   const introducedPrices = delivery ? [] : endCustomers.flatMap(customer => customer.items).flatMap(item => {
-    if (item.priceSource === 'catalog' || item.priceSource === 'customer_history' || item.priceSource === 'manual') return [];
+    if (item.priceSource === 'catalog' || item.priceSource === 'customer_history'
+      || item.priceSource === 'customer_price' || item.priceSource === 'manual') return [];
     const price = nonEmptyPrice(item.price);
     return price && price !== beforePriceById.get(item.id) ? [price] : [];
   });

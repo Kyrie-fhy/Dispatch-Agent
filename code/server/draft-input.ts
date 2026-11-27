@@ -54,7 +54,7 @@ export function reconcileManualItem(item: ItemInput, previous?: ItemInput, sameC
   const price = nullablePrice(item.price);
   if (price !== nullablePrice(previous?.price ?? null)) {
     next.priceSource = price === null ? null : 'manual';
-  } else if (previous?.priceSource === 'customer_history' && (!sameIdentity || !sameCustomer)
+  } else if ((previous?.priceSource === 'customer_history' || previous?.priceSource === 'customer_price') && (!sameIdentity || !sameCustomer)
     || previous?.priceSource === 'catalog' && !sameIdentity) {
     next.price = null;
     next.priceSource = null;

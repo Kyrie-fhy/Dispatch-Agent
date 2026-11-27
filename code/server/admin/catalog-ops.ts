@@ -7,7 +7,7 @@ import { readAccount, readAccountResult, readWorkspace } from '../account-worksp
 import { brandAliasPrefix, bumpCatalogRevision, catalogImportAnchor, loadCatalog, lockCatalog, saveCatalogRows, summarizeCatalog } from '../catalog';
 import { setAccount, transaction } from '../database';
 import { HttpError } from '../http-error';
-import { readHistoricalSales } from '../memory';
+import { readCustomerPrices, readHistoricalSales } from '../memory';
 import { validRevision } from '../request-input';
 import { type Input, inputText, invalidInput, requireId } from './http';
 import { requireAccount } from './store';
@@ -279,8 +279,9 @@ export function testCatalogQuery(pool: Pool, accountId: string, body: Input) {
       throw new HttpError(404, 'customer_not_found', '未找到本账号的客户');
     }
     const match = matchCatalogItem(item, catalog);
-    const line = resolveCatalogAutoPrice(item, match, customerId,
-      customerId ? await readHistoricalSales(client, accountId, [customerId]) : []);
+    const partyIds = customerId ? [customerId] : [];
+    const line = resolveCatalogAutoPrice(item, match, customerId, await readHistoricalSales(client, accountId, partyIds),
+      await readCustomerPrices(client, accountId, partyIds));
     return { fields, status: line.catalogStatus, matchMethod: match.matchMethod ?? null,
       item: 'variant' in match ? match.variant : null, candidates: 'variant' in match ? [match.variant] : match.candidates,
       priceCents: line.price === null ? null : yuanToCents(line.price), priceSource: line.priceSource,

@@ -1,5 +1,5 @@
 export const catalogStatuses = ['active', 'discontinued', 'unmatched', 'ambiguous', 'unit_mismatch', 'external'] as const;
-export const itemPriceSources = ['spoken', 'manual', 'customer_history', 'catalog'] as const;
+export const itemPriceSources = ['spoken', 'manual', 'customer_price', 'customer_history', 'catalog'] as const;
 
 export interface ItemInput {
   id: string; product: string; brand: string; specification: string;

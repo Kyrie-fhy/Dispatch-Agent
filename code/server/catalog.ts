@@ -13,7 +13,7 @@ import { checkDraft } from './agent/store';
 import { setAccount, transaction } from './database';
 import { itemIdentityChanged } from './draft-input';
 import { HttpError } from './http-error';
-import { readDirectory, readHistoricalSales } from './memory';
+import { readCustomerPrices, readDirectory, readHistoricalSales } from './memory';
 import { readId, readPreviewInput, uuidPattern, validSheetKey } from './request-input';
 
 export type CatalogPriceUpdate = {
@@ -29,7 +29,7 @@ export type CatalogPriceUpdate = {
 
 export function catalogPriceUpdate(customer: CustomerDraft, before: ItemInput, item: ItemInput): CatalogPriceUpdate | null {
   if (nullablePrice(before.price) === item.price && (before.priceSource ?? null) === item.priceSource) return null;
-  const labels = { catalog: '库内价', customer_history: '熟客价', spoken: '原话价', manual: '手改价' };
+  const labels = { catalog: '库内价', customer_history: '熟客价', customer_price: '熟客价', spoken: '原话价', manual: '手改价' };
   const describe = (line: ItemInput) => line.price ? `${line.priceSource ? labels[line.priceSource] + ' ' : ''}¥${line.price}` : '待补价';
   return {
     draftCustomerId: customer.id, lineId: item.id, product: item.product,
@@ -182,9 +182,10 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   }));
   if (!changed.length) return { lines, changes };
   const variants = catalog ?? await loadCatalog(client, accountId);
-  if (!variants.length) return { lines, changes };
-  const sales = await readHistoricalSales(client, accountId, [...new Set(changed.flatMap(({ customer }) =>
-    customer.partyId ? [customer.partyId] : []))]);
+  const partyIds = [...new Set(changed.flatMap(({ customer }) => customer.partyId ? [customer.partyId] : []))];
+  const customerPrices = await readCustomerPrices(client, accountId, partyIds);
+  if (!variants.length && !customerPrices.length) return { lines, changes };
+  const sales = variants.length ? await readHistoricalSales(client, accountId, partyIds) : [];
   const directory = sourceText ? await readDirectory(client, accountId) : undefined;
   const normalizedSource = sourceText === undefined ? undefined : catalogKey(normalizeCatalogSpec(sourceText));
   const mention = normalizedSource === undefined ? undefined : pinyinMentions(normalizedSource);
@@ -204,7 +205,8 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         hint: '原话未提到该计价单位，请核对单位后再配价' }
       : rawMatch;
     const matchedVariants = 'variant' in match ? [match.variant] : match.candidates;
-    return { item, input, strippedDetail, match, spokenProduct: grounded.spokenProduct, spokenBrandProduct: grounded.spokenBrandProduct, quote: {
+    return { item, input, strippedDetail, match, unitGrounded: grounded.unitGrounded,
+      spokenProduct: grounded.spokenProduct, spokenBrandProduct: grounded.spokenBrandProduct, quote: {
       products: [input.product, grounded.spokenProduct ?? '', previous?.item.product ?? '', ...matchedVariants.flatMap(variant => variant.aliases)],
       customers: [customer.customer, previous?.customer ?? '', ...aliases.map(alias => alias.alias)],
       specifications: [input.specification, input.brand,
@@ -215,7 +217,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   const quotes = targets.map(row => row.quote);
   const byItem = new Map(targets.map(row => [row.item, row]));
   for (const { customer, item, index } of changed) {
-    const { input, strippedDetail, match, quote, spokenProduct, spokenBrandProduct } = byItem.get(item)!;
+    const { input, strippedDetail, match, unitGrounded, quote, spokenProduct, spokenBrandProduct } = byItem.get(item)!;
     const previous = previously.get(item.id)?.item;
     if (strippedDetail) {
       decisions.push({
@@ -227,9 +229,11 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       });
     }
     const incomingPrice = nullablePrice(input.price);
-    const freshPrice = incomingPrice !== null && (input.priceSource == null || input.priceSource === 'spoken')
-      && (nullablePrice(previous?.price ?? null) !== incomingPrice || previous?.unit !== input.unit
-        || (input.priceSource === 'spoken' && previous?.priceSource !== 'spoken'));
+    const priceChanged = nullablePrice(previous?.price ?? null) !== incomingPrice;
+    // 无货品库时，文字改价可能仍带着旧的熟客价来源，须按原话重新核价。
+    const freshPrice = incomingPrice !== null && ((input.priceSource === 'customer_price' && priceChanged)
+      || (input.priceSource == null || input.priceSource === 'spoken')
+        && (priceChanged || previous?.unit !== input.unit || (input.priceSource === 'spoken' && previous?.priceSource !== 'spoken')));
     const quoted = sourceText ? quotedLinePrices(sourceText, quote, quotes) : [];
     const imagePrice = sourceText === undefined && freshPrice;
     let candidate = input;
@@ -243,7 +247,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       candidate = { ...input, price: protectPrevious ? previous.price : null,
         priceSource: protectPrevious ? previous.priceSource : null };
     }
-    const next = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales);
+    const next = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales, unitGrounded ? customerPrices : []);
     const lineTarget = `${customer.customer} ${next.product || item.product}`.trim();
     if (match.status === 'unit_mismatch' && next.price === null) {
       decisions.push({
@@ -272,10 +276,11 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         ...(lineTarget ? { target: lineTarget } : {}),
       });
     }
-    if (quoted.length > 1 && (next.priceSource === 'catalog' || next.priceSource === 'customer_history')) {
+    if (quoted.length > 1 && (next.priceSource === 'catalog' || next.priceSource === 'customer_history'
+      || next.priceSource === 'customer_price')) {
       next.price = null;
       next.priceSource = null;
-      next.priceHint = '原话有多个单价，请核对';
+      next.priceHint = [next.priceHint, '原话有多个单价，请核对'].filter(Boolean).join(' · ');
       decisions.push({
         ruleId: 'catalog.multi_quote_price_cleared',
         decision: 'block',
@@ -451,8 +456,11 @@ export class CatalogStore {
           if (!variant) throw new HttpError(409, 'catalog_choice_changed', '候选规格已更新，请刷新后重新选择');
           match = matchCatalogChoice(item, variant);
         }
-        const sales = match.status === 'active' && customer.partyId ? await readHistoricalSales(client, accountId, [customer.partyId]) : [];
-        const next = { ...resolveCatalogAutoPrice(item, match, customer.partyId, sales), unit: item.unit };
+        const partyIds = customer.partyId ? [customer.partyId] : [];
+        const sales = match.status === 'active' ? await readHistoricalSales(client, accountId, partyIds) : [];
+        const customerPrices = await readCustomerPrices(client, accountId, partyIds);
+        const next = resolveCatalogAutoPrice(item, match, customer.partyId, sales, customerPrices);
+        if (match.status !== 'active' || !match.unitSynonym) next.unit = item.unit;
         customer.items[index] = next;
         const revision = basis.revision + 1;
         const update = catalogPriceUpdate(customer, item, next);

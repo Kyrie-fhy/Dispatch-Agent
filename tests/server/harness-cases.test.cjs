@@ -564,7 +564,7 @@ function gradeCase(caseFile, mode, partyIds, before, after, storedEvents, finalD
       const prior = priorLines.get(item.id);
       const sameLine = prior && prior.customer.id === customer.id && prior.customer.partyId === customer.partyId
         && lineIdentity(prior.item) === lineIdentity(item);
-      const automatic = item.priceSource === 'catalog' || item.priceSource === 'customer_history';
+      const automatic = item.priceSource === 'catalog' || item.priceSource === 'customer_history' || item.priceSource === 'customer_price';
       const unchanged = sameLine && yuanToCents(prior.item.price) === cents && prior.item.priceSource === item.priceSource;
       const originalPrice = prior && prior.customer.id === customer.id && ['spoken', 'manual'].includes(prior.item.priceSource)
         && lineIdentity(prior.item) === lineIdentity(rawItems.get(item.id) ?? item)

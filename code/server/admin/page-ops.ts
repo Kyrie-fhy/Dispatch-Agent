@@ -376,7 +376,7 @@ export const adminOpsScript = `
   var sheetsHtml = function (document) {
     if (document.stale) return notice('这是一份已经离开当前工作区的旧草稿，只剩对话可查，单据明细已不在。');
     if (!(document.customers || []).length) return notice('这趟还没有门店单。');
-    var priceSourceLabel = { spoken: '原话价', customer_history: '熟客价', catalog: '库内价', manual: '手改价' };
+    var priceSourceLabel = { spoken: '原话价', customer_price: '熟客价', customer_history: '熟客价', catalog: '库内价', manual: '手改价' };
     var lineStatusLabel = { delivered: '已送达', pending: '待送', unrecorded: '未记录', draft: '录单中' };
     return document.customers.map(function (customer) {
       var isTrip = document.type === 'trip';

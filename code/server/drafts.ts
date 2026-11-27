@@ -9,7 +9,7 @@ import { setAccount, transaction } from './database';
 import { itemIdentityChanged, reconcileManualItem, SaveDraftInput } from './draft-input';
 import { businessSession, disabledAccount, lockAccountActivity, missingDraft, readAccount, readParties, readWorkspace, workspaceDraft, writeAccount } from './account-workspace';
 import { HttpError } from './http-error';
-import { readHistoricalSales } from './memory';
+import { readCustomerPrices, readHistoricalSales } from './memory';
 
 const developmentAccounts = new Set(['a', 'b']);
 const sessionLifetimeSeconds = 60 * 60 * 8;
@@ -155,7 +155,7 @@ export class DraftStore {
         const prior = oldLines.get(item.id);
         return reconcileManualItem(item, prior?.item, prior?.partyId === customer.partyId && prior?.customerId === customer.id);
       }) }));
-      // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库与熟客成交价，
+      // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库、熟客价与成交价，
       // 唯一对上规格就自动带价；仍对不上则刷新最新的参考价提示。
       const requery = customers.flatMap(customer => customer.items.flatMap((item, index) => {
         const prior = oldLines.get(item.id);
@@ -164,12 +164,13 @@ export class DraftStore {
       }));
       if (requery.length) {
         const catalog = await loadCatalog(client, accountId);
-        if (catalog.length) {
-          const partyIds = [...new Set(requery.flatMap(({ customer }) => customer.partyId ? [customer.partyId] : []))];
-          const sales = partyIds.length ? await readHistoricalSales(client, accountId, partyIds) : [];
+        const partyIds = [...new Set(requery.flatMap(({ customer }) => customer.partyId ? [customer.partyId] : []))];
+        const customerPrices = await readCustomerPrices(client, accountId, partyIds);
+        if (catalog.length || customerPrices.length) {
+          const sales = catalog.length ? await readHistoricalSales(client, accountId, partyIds) : [];
           for (const { customer, index } of requery) {
             const item = customer.items[index];
-            customer.items[index] = resolveCatalogAutoPrice(item, matchCatalogItem(item, catalog), customer.partyId, sales);
+            customer.items[index] = resolveCatalogAutoPrice(item, matchCatalogItem(item, catalog), customer.partyId, sales, customerPrices);
           }
         }
       }

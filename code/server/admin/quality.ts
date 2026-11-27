@@ -112,9 +112,9 @@ export function dashboard(pool: Pool, accountId: string, rates: CostRates) {
           WHERE kind = 'model' AND jsonb_typeof(payload->'inputTokens') = 'number') AS "inputTokens",
         (SELECT coalesce(sum((payload->>'outputTokens')::float8), 0) FROM events
           WHERE kind = 'model' AND jsonb_typeof(payload->'outputTokens') = 'number') AS "outputTokens",
-        (SELECT count(*)::int FROM priced_lines WHERE line->>'priceSource' IN ('catalog', 'customer_history')) AS matched,
+        (SELECT count(*)::int FROM priced_lines WHERE line->>'priceSource' IN ('catalog', 'customer_history', 'customer_price')) AS matched,
         (SELECT count(*)::int FROM priced_lines
-          WHERE line->>'priceSource' IS NULL OR line->>'priceSource' IN ('catalog', 'customer_history')) AS attempts
+          WHERE line->>'priceSource' IS NULL OR line->>'priceSource' IN ('catalog', 'customer_history', 'customer_price')) AS attempts
     `, [accountId, 7]);
     const { attentionTurnCount7d, missingUnitCount, openMistakeCount, turnCount, avgElapsedMs,
       inputTokens, outputTokens, matched, attempts } = totals;

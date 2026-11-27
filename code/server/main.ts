@@ -257,14 +257,25 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
       return;
     }
   }
-  const materialRoute = /^\/v1\/materials\/([^/]+)(?:\/(chunks))?$/.exec(path);
+  const materialRoute = /^\/v1\/materials\/([^/]+)(?:\/(chunks|content))?$/.exec(path);
   if (materialRoute && uuidPattern.test(materialRoute[1])) {
-    const [, id, chunks] = materialRoute;
-    if (method === 'GET' && !chunks) {
+    const [, id, sub] = materialRoute;
+    if (method === 'GET' && !sub) {
       sendJson(response, 200, { material: await materials.read(account, id) });
       return;
     }
-    if (method === 'PUT' && chunks) {
+    if (method === 'GET' && sub === 'content') {
+      const image = await materials.readContent(account, id);
+      response.writeHead(200, {
+        'Content-Type': image.mime,
+        'Content-Length': String(image.content.length),
+        'Cache-Control': 'private, max-age=300',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      response.end(image.content);
+      return;
+    }
+    if (method === 'PUT' && sub === 'chunks') {
       if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/octet-stream') {
         throw new HttpError(415, 'invalid_content_type', '请发送文件分块');
       }
@@ -277,6 +288,11 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
       sendJson(response, 200, { material: await materials.append(account, id, Number(offset), content) });
       return;
     }
+  }
+  const clearRoute = /^\/v1\/drafts\/([^/]+)\/clear$/.exec(path);
+  if (method === 'POST' && clearRoute && uuidPattern.test(clearRoute[1])) {
+    sendJson(response, 200, { draft: await store.clear(account, clearRoute[1], await readJson(request, response)) });
+    return;
   }
   if (method === 'GET' && draftId) {
     sendJson(response, 200, { draft: await store.draft(account, draftId) });

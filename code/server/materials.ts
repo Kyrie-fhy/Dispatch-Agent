@@ -94,6 +94,19 @@ export class MaterialStore {
       details(await findMaterial(client, accountId, id), await readWorkspace(client, accountId)));
   }
 
+  readContent(accountId: string, id: string) {
+    return readAccount(this.pool, accountId, async client => {
+      const material = await findMaterial(client, accountId, id);
+      if (material.received !== material.size) throw new HttpError(409, 'material_incomplete', '请先完成图片上传');
+      const { rows } = await client.query<{ content: Buffer }>(`
+        SELECT content FROM dispatch.material_chunks WHERE account_id = $1 AND material_id = $2 ORDER BY byte_offset
+      `, [accountId, id]);
+      const content = Buffer.concat(rows.map(row => row.content));
+      const mime = imageMime(content) ?? (/\.(?:heic|heif)$/i.test(material.name) ? 'image/heic' : 'application/octet-stream');
+      return { content, mime, name: material.name, digest: material.digest };
+    });
+  }
+
   append(accountId: string, id: string, offset: number, content: Buffer) {
     return transaction(this.pool, async client => {
       await setAccount(client, accountId);

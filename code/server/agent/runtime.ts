@@ -29,6 +29,12 @@ type Run = { key: TurnKey; input: Input; revision: number; signal: AbortSignal; 
 
 const emptyIntent: Intent = { draft: false, query: false, preview: false, answering: false };
 const draftTools = ['edit_draft', 'ask_user'] as const;
+const imageConcurrency = 3;
+
+// 图片越多，识别越久；2 张以内保持 60 秒，之后每多一张加 10 秒，最多 120 秒。
+export function turnTimeoutMs(imageCount: number) {
+  return Math.min(120_000, 60_000 + Math.max(0, imageCount - 2) * 10_000);
+}
 
 function customerOption(number: number, name: string) {
   return `客户 ${number}（${name}）`;
@@ -142,7 +148,7 @@ export class AgentRuntime {
       if (reserved) {
         const key = { id: result.turnId, account, draftId: input.draftId };
         setImmediate(() => {
-          void this.run({ key, input, revision: input.revision, signal: AbortSignal.timeout(60_000),
+          void this.run({ key, input, revision: input.revision, signal: AbortSignal.timeout(turnTimeoutMs(input.materialIds.length)),
             checkSession, used: 0, lines: [], questions: [], customerLinks: [] })
             .catch(() => console.error('录单助手无法写入回合状态'))
             .finally(() => this.running.delete(account));
@@ -160,13 +166,13 @@ export class AgentRuntime {
     const title = input.direct ? '已收到你的选择' : '看懂你的意思';
     let steps = [{ id: 'intent', text: title }];
     let planned = false;
-    let active = 'intent';
+    const runningSteps = new Set<string>(['intent']);
     const terminal = new Set<string>();
     const step = async (id: string, state: StepState, result?: string) => {
-      if (state === 'running') active = id;
+      if (state === 'running') runningSteps.add(id);
       else {
         terminal.add(id);
-        if (active === id) active = '';
+        runningSteps.delete(id);
       }
       await this.store.append(key, 'step', { id, state, result });
     };
@@ -222,25 +228,56 @@ export class AgentRuntime {
         await step('read', 'done', `${draft.customers.reduce((sum, customer) => sum + customer.items.length, 0)} 行明细`);
       }
 
-      const images: { id: string; recognized: RecognizedImage }[] = [];
-      for (const [index, id] of input.materialIds.entries()) {
-        const stepId = `image-${index}`;
-        await begin(stepId);
-        const image = readImageOrder({ draftId: key.draftId, revision: run.revision, materialId: id, requestId: randomUUID() });
-        const traces: ModelTrace[] = [];
-        try {
-          const recognized = await withDeadline(this.orders.recognizeImage(key.account, image,
-            { signal, trace: value => traces.push(value) }), signal);
-          images.push({ id, recognized });
-          await step(stepId, 'done');
-        } catch (error) {
-          if (!(error instanceof HttpError) || !['duplicate_order_image', 'unsupported_order_image'].includes(error.code)) throw error;
-          run.questions.push({ customer: '', text: error.message, options: [] });
-          await step(stepId, 'needs_input', error.message);
-        } finally {
-          for (const trace of traces) await this.store.append(key, 'model', trace);
+      const materialCount = input.materialIds.length;
+      const outcomes: ({ id: string; recognized: RecognizedImage } | undefined)[] = new Array(materialCount);
+      const imageQuestions: Question[][] = input.materialIds.map(() => []);
+      const controller = new AbortController();
+      const abortImages = () => controller.abort();
+      signal.addEventListener('abort', abortImages, { once: true });
+      if (signal.aborted) controller.abort();
+      let fatal: unknown;
+      const failImages = (error: unknown) => {
+        if (fatal === undefined) fatal = error;
+        controller.abort();
+      };
+      // 有界并发池：最多 3 路同时识别，结果仍按原始图片顺序回填。
+      let cursor = 0;
+      const recognize = async () => {
+        for (;;) {
+          if (controller.signal.aborted) return;
+          const index = cursor++;
+          if (index >= materialCount) return;
+          const id = input.materialIds[index];
+          const stepId = `image-${index}`;
+          const traces: ModelTrace[] = [];
+          try {
+            await begin(stepId);
+            const image = readImageOrder({ draftId: key.draftId, revision: run.revision, materialId: id, requestId: randomUUID() });
+            const recognized = await withDeadline(this.orders.recognizeImage(key.account, image,
+              { signal: controller.signal, trace: value => traces.push(value) }), controller.signal);
+            outcomes[index] = { id, recognized };
+            await step(stepId, 'done');
+          } catch (error) {
+            if (error instanceof HttpError && ['duplicate_order_image', 'unsupported_order_image'].includes(error.code)) {
+              imageQuestions[index].push({ customer: '', text: error.message, options: [] });
+              await step(stepId, 'needs_input', error.message);
+            } else {
+              failImages(error);
+            }
+          } finally {
+            // 并发取消后已启动的识别仍要把 trace 落库，再结束 worker。
+            for (const trace of traces) await this.store.append(key, 'model', trace);
+          }
         }
+      };
+      try {
+        await Promise.all(Array.from({ length: Math.min(imageConcurrency, materialCount) }, recognize));
+      } finally {
+        signal.removeEventListener('abort', abortImages);
       }
+      if (fatal !== undefined) throw fatal;
+      for (const questions of imageQuestions) run.questions.push(...questions);
+      const images = outcomes.filter((image): image is { id: string; recognized: RecognizedImage } => image !== undefined);
       if (input.materialIds.length) {
         await begin('merge');
         for (const image of images) {
@@ -342,7 +379,7 @@ export class AgentRuntime {
       const message = signal.aborted ? '这轮处理超时，可以重试。' :
         error instanceof HttpError ? error.message : '这一轮没有处理完，可以重试。';
       if (!planned) await this.store.append(key, 'plan', { steps });
-      if (active) await step(active, 'failed', message);
+      for (const id of [...runningSteps]) await step(id, 'failed', message);
       for (const item of steps) if (!terminal.has(item.id)) await step(item.id, 'skipped');
       await this.store.finish(key, 'failed', message, code);
     }

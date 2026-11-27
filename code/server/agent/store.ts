@@ -41,8 +41,8 @@ export function readTurnInput(value: unknown) {
     } else throw invalidIntent();
   }
   if (direct && Array.isArray(materialIds) && materialIds.length) throw invalidIntent();
-  if (!readable(text, textOrderLimit) || !Array.isArray(materialIds) || materialIds.length > 4 || (!direct && !text.trim() && !materialIds.length)) {
-    throw new HttpError(400, 'invalid_agent_message', '请输入文字或选择最多 4 张已上传的图片');
+  if (!readable(text, textOrderLimit) || !Array.isArray(materialIds) || materialIds.length > 9 || (!direct && !text.trim() && !materialIds.length)) {
+    throw new HttpError(400, 'invalid_agent_message', '请输入文字或选择最多 9 张已上传的图片');
   }
   const images = materialIds.map(id => readId(id, '图片编号'));
   if (new Set(images).size !== images.length) throw new HttpError(400, 'invalid_agent_message', '请移除重复图片');

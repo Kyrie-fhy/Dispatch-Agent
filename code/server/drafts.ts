@@ -8,8 +8,11 @@ import { loadCatalog } from './catalog';
 import { setAccount, transaction } from './database';
 import { itemIdentityChanged, reconcileManualItem, SaveDraftInput } from './draft-input';
 import { businessSession, disabledAccount, lockAccountActivity, missingDraft, readAccount, readParties, readWorkspace, workspaceDraft, writeAccount } from './account-workspace';
+import { checkDraft } from './agent/store';
 import { HttpError } from './http-error';
 import { readCustomerPrices, readHistoricalSales } from './memory';
+import { readCommand, validRevision } from './request-input';
+import { isPlaceholder } from './text-orders';
 
 const developmentAccounts = new Set(['a', 'b']);
 const sessionLifetimeSeconds = 60 * 60 * 8;
@@ -178,6 +181,32 @@ export class DraftStore {
       await client.query(`UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3
         WHERE account_id = $1`, [accountId, saved.revision, JSON.stringify(saved.customers)]);
       return saved;
+    });
+  }
+
+  async clear(accountId: string, draftId: string, value: unknown): Promise<TripDraft> {
+    const body = readCommand(value);
+    const { requestId, revision } = body;
+    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
+    return writeAccount(this.pool, accountId, requestId, { action: 'clear-draft', draftId, revision }, async (client, current) => {
+      checkDraft(current, draftId, revision, true);
+      const { rowCount } = await client.query(
+        "SELECT 1 FROM dispatch.agent_turns WHERE account_id = $1 AND status = 'running'", [accountId]);
+      if (rowCount) throw new HttpError(429, 'agent_busy', '助手正在处理上一条消息，请稍后再清空。');
+      const clearedCustomers = current.customers.filter(customer => customer.customer.trim()
+        || customer.items.some(item => !isPlaceholder(item))).length;
+      const clearedItems = current.customers.reduce((sum, customer) =>
+        sum + customer.items.filter(item => !isPlaceholder(item)).length, 0);
+      const customers = emptyTrip(randomUUID).customers;
+      await client.query('UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3 WHERE account_id = $1',
+        [accountId, revision + 1, JSON.stringify(customers)]);
+      // 只释放本账号本趟的去重记录，清空后同一张图、同一段文字可以重新录入。
+      await client.query('DELETE FROM dispatch.image_order_inputs WHERE account_id = $1 AND draft_id = $2', [accountId, draftId]);
+      await client.query('DELETE FROM dispatch.text_order_inputs WHERE account_id = $1 AND draft_id = $2', [accountId, draftId]);
+      await client.query(`INSERT INTO dispatch.agent_events (account_id, draft_id, kind, payload)
+        VALUES ($1, $2, 'card', $3)`,
+      [accountId, draftId, JSON.stringify({ action: 'clear-draft', clearedCustomers, clearedItems })]);
+      return { id: draftId, revision: revision + 1, customers };
     });
   }
 }

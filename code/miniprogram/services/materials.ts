@@ -5,6 +5,8 @@ import { apiOrigin } from './workspace-config';
 
 // 缩略图只放内存：退出登录或换账号时清空，避免把上一账号的图片临时路径串给下一个会话。
 const previewCache = new Map<string, string>();
+// 清空缓存时递增；迟到的下载回调不得再写回上一个会话的图片。
+let previewEpoch = 0;
 
 const manifestKey = 'dispatch-s5-material-outbox';
 const localId = /^order-[0-9]+-[0-9]+-[a-z0-9]{1,6}$/;
@@ -76,6 +78,7 @@ export function chooseMaterials(album: boolean, maxCount = 9): Promise<{ path: s
 }
 
 export function clearMaterialPreviewCache() {
+  previewEpoch += 1;
   previewCache.clear();
 }
 
@@ -84,11 +87,16 @@ export function downloadMaterialPreview(id: string, token: string): Promise<stri
   const key = `${token}:${id}`;
   const cached = previewCache.get(key);
   if (cached) return Promise.resolve(cached);
+  const epoch = previewEpoch;
   return new Promise((resolve, reject) => {
     wx.downloadFile({
       url: `${apiOrigin}/v1/materials/${encodeURIComponent(id)}/content`,
       header: { Authorization: `Bearer ${token}` },
       success: ({ statusCode, tempFilePath }) => {
+        if (epoch !== previewEpoch) {
+          reject(new Error('图片加载已取消'));
+          return;
+        }
         if (statusCode !== 200 || !tempFilePath) {
           reject(new Error('图片加载失败，请稍后重试'));
           return;
@@ -119,13 +127,15 @@ export async function stageMaterial(source: MaterialSource, selectedPath: string
   if (!name || name.length > 200 || /[\u0000-\u001f\u007f/\\]/.test(name)) {
     throw new Error('文件名无效，请重新选择');
   }
-  const previous = stagedMaterials();
   const path = filePath(source);
   await new Promise<void>((resolve, reject) => wx.getFileSystemManager().copyFile({
     srcPath: selectedPath, destPath: path, success: () => resolve(),
     fail: () => reject(new Error('本机文件保存失败，请检查小程序存储空间后重试')),
   }));
+  let previous: MaterialSource[] = [];
   try {
+    // 复制完成后再同步读清单：并行 staging 时不会用旧快照覆盖别人刚写入的记录。
+    previous = stagedMaterials();
     const { requestId, draftId, revision, size, digest } = source;
     wx.setStorageSync(manifestKey, [...previous.filter(entry => !sameMaterial(entry, source)),
       { requestId, draftId, revision, name, size, digest }]);

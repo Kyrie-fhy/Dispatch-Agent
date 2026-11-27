@@ -266,7 +266,12 @@ export class AgentRuntime {
             }
           } finally {
             // 并发取消后已启动的识别仍要把 trace 落库，再结束 worker。
-            for (const trace of traces) await this.store.append(key, 'model', trace);
+            try {
+              for (const trace of traces) await this.store.append(key, 'model', trace);
+            } catch (traceError) {
+              // trace 写入失败也要通过 failImages 中止并发池，等所有已启动 worker 收尾后再抛首个致命错误。
+              failImages(traceError);
+            }
           }
         }
       };
@@ -566,7 +571,10 @@ export class AgentRuntime {
 
   private reserveTool(run: Run) {
     run.signal.throwIfAborted();
-    if (++run.used > 8) throw new HttpError(409, 'agent_tool_limit', '这一轮要处理的内容较多，可以分开再发。');
+    // 每张图至少需要一次 import_image；图片回合按图片数放宽上限，留 6 次给改草稿和预览，
+    // 纯文字回合仍严格维持 8 次。
+    const toolLimit = Math.max(8, run.input.materialIds.length + 6);
+    if (++run.used > toolLimit) throw new HttpError(409, 'agent_tool_limit', '这一轮要处理的内容较多，可以分开再发。');
   }
 
   private async applyEdit(run: Run, operations: unknown, source = run.input.text, confirmed = false) {

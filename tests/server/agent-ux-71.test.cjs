@@ -98,6 +98,47 @@ test('7.1-2 accepts at most 9 images, recognizes 6 with 3-way concurrency and ke
     }
   });
 
+test('7.1 P0 recognizes all nine images in one turn without hitting the tool limit', { timeout: 180_000 },
+  async t => {
+    const db = await isolatedDatabase(t);
+    const calls = [];
+    const imageModel = async image => {
+      const marker = /#(\d+)\s*$/.exec(image.content.toString('latin1'));
+      const index = Number(marker?.[1] ?? 0);
+      calls.push(index);
+      return { operations: [{ action: 'add', customer: '九图客户', product: `九图货品${index}`, brand: '',
+        specification: '500g', unit: '箱', quantity: '1', price: '' }] };
+    };
+    const api = await start(db, { imageModel });
+    try {
+      const token = await login(api, 'a');
+      const draft = await read(api, token);
+      const materials = [];
+      for (let index = 0; index < 9; index += 1) {
+        materials.push(await upload(api, token, draft, imageBytes(index), `九图${index}.png`));
+      }
+      const submitted = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(draft, ''), materialIds: materials } });
+      assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+      const turn = await waitForAgent(api, token, submitted.data.turnId);
+      assert.equal(turn.status, 'completed', JSON.stringify(turn.events.filter(event => event.kind === 'step')));
+      assert.equal(calls.length, 9, '九张图都应进入识别');
+      assert.equal(turn.events.some(event => event.kind === 'end' && event.payload.code === 'agent_tool_limit'), false);
+
+      const after = await read(api, token);
+      const products = after.customers.flatMap(customer => customer.items.map(item => item.product)).filter(Boolean);
+      assert.deepEqual(products.sort(), Array.from({ length: 9 }, (_, index) => `九图货品${index}`).sort(),
+        '九张图的明细应全部落库，第 9 张不得漏录');
+      const account = await accountId(db);
+      const { rows: [tools] } = await db.owner.query(`SELECT count(*)::int AS count FROM dispatch.agent_events
+        WHERE account_id = $1 AND turn_id = $2 AND kind = 'tool' AND payload->>'name' = 'import_image'`,
+      [account, submitted.data.turnId]);
+      assert.equal(tools.count, 9, '九张图应各留下一次 import_image 工具记录');
+    } finally {
+      await api.stop();
+    }
+  });
+
 test('7.1-2 serves authenticated original image bytes with safe headers and account isolation', { timeout: 60_000 },
   async t => {
     const db = await isolatedDatabase(t);

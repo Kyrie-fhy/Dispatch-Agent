@@ -237,10 +237,11 @@ export function parseBatchSpokenPrices(text: string,
   }));
   kept.sort((left, right) => left.index - right.index || right.length - left.length);
   const prices = new Map<number, string>();
-  for (const [position, current] of kept.entries()) {
+  for (const current of kept) {
+    // 被歧义剔除的重名匹配也必须截断前面的取价区间，免得水饺一路吞到后面虾丸的报价。
     let end = normalized.length;
-    for (const later of kept.slice(position + 1)) {
-      if (later.index > current.index && later.index < end) end = later.index;
+    for (const other of found) {
+      if (other.index >= current.index + current.length && other.index < end) end = other.index;
     }
     const segment = normalized.slice(current.index + current.length, Math.max(current.index + current.length, end));
     const price = parseSingleSpokenPrice(segment);

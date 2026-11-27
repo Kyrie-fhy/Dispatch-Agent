@@ -514,6 +514,32 @@ test('catalog crosses soft spec slots but locks weight, flavor and unit hard slo
   assert.deepEqual([legacyNoted.catalogStatus, legacyNoted.price], ['active', '9.80']);
 });
 
+test('a reused catalog variant does not carry a remembered price across a unit or spec change', () => {
+  const [box] = variants([record()]);
+  const saved = {
+    id: 'saved', customerId: 'one', catalogVariantId: box.variantId,
+    ...customerPriceKey({ product: box.product, brand: box.brand, specification: box.specification, unit: box.unit }),
+    priceCents: 9900, updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const boxInput = line({ product: box.product, brand: box.brand, specification: box.specification, unit: '箱' });
+  const remembered = priceFor(boxInput, [box], 'one', [], [saved]);
+  assert.deepEqual([remembered.price, remembered.priceSource, remembered.catalogVariantId],
+    ['99.00', 'customer_price', box.variantId]);
+
+  const [bag] = variants([record({ unit: '袋', price: '13' })]);
+  assert.equal(bag.variantId, box.variantId, '后台改计价单位时沿用同一规格编号');
+  const bagInput = line({ product: bag.product, brand: bag.brand, specification: bag.specification, unit: '袋' });
+  const bagged = priceFor(bagInput, [bag], 'one', [], [saved]);
+  assert.deepEqual([bagged.unit, bagged.price, bagged.priceSource, bagged.catalogVariantId],
+    ['袋', '13.00', 'catalog', bag.variantId]);
+
+  const [resized] = variants([record({ packaging: '1kg', price: '9.25' })]);
+  assert.equal(resized.variantId, box.variantId, '后台改规格时同样沿用同一规格编号');
+  const resizedInput = line({ product: resized.product, brand: resized.brand, specification: '1kg', unit: '箱' });
+  const sized = priceFor(resizedInput, [resized], 'one', [], [saved]);
+  assert.deepEqual([sized.price, sized.priceSource], ['9.25', 'catalog']);
+});
+
 test('quoted price evidence belongs to the specified item, customer and unit', () => {
   const carrot = { products: ['香菇丸'], customers: ['甲店'], unit: '箱' };
   const duplicate = { ...carrot, customers: ['乙店'] };
@@ -543,6 +569,11 @@ test('totals are ignored and both price units must agree with the ordered unit',
   assert.deepEqual(quotedLinePrices('香酥卷每 袋 10元/袋', rollBags, candidates), [1000]);
   for (const row of candidates) assert.deepEqual(quotedLinePrices('香酥卷每袋10元/箱', row, candidates), []);
   assert.deepEqual(quotedLinePrices('临时肠两箱，每袋10元，香酥卷两袋', rollBags, [boxes, rollBags]), []);
+  const synonym = { products: ['虾丸'], unit: '件', units: ['件', '箱'] };
+  assert.deepEqual(quotedLinePrices('虾丸两件，每箱120元', synonym), [12000], '件→箱归一后按箱报的价仍是原话价');
+  assert.deepEqual(quotedLinePrices('虾丸两件，每件120元', synonym), [12000], '原报单位也保留');
+  assert.deepEqual(quotedLinePrices('虾丸两件，每箱120元', { ...synonym, units: undefined }), [],
+    '没有同义单位清单时不得跨单位取价');
 });
 
 test('the complete brand-qualified mention owns a quote ahead of a product-name suffix', () => {

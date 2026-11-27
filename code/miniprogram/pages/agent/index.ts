@@ -1115,10 +1115,7 @@ Page({
         const result = await this.saveCustomerChoice(draft, payload);
         if (!result) return;
         await this.reload(payload.choice === 'unlink' && !this.data.orderSheetOpen);
-        if (this.data.orderSheetOpen) {
-          this.setData({ priceDrawerError: '',
-            ...(!this.data.priceDrawerDirty ? { priceDrawerRows: this.buildPriceRows() } : {}) });
-        }
+        this.syncPriceDrawerRows();
         if (result.remembered === true) {
           if (typeof wx.showToast === 'function') wx.showToast({ title: '已记住叫法', icon: 'success' });
         }
@@ -1283,10 +1280,7 @@ Page({
           draftCustomerId: sheet.draftCustomerId, lineId: sheet.lineId, unitPriceCents, rememberRegular, forgetRegular });
         this.closePriceEditSheet();
         await this.reload();
-        if (this.data.orderSheetOpen) {
-          this.setData({ priceDrawerError: '',
-            ...(!this.data.priceDrawerDirty ? { priceDrawerRows: this.buildPriceRows() } : {}) });
-        }
+        this.syncPriceDrawerRows();
         this.notify(restored ? '已恢复库内原价' : rememberRegular ? '已保存并记住熟客价' : '已更新单价');
       } catch (error) {
         if (error instanceof WorkspaceError && error.status === 401) throw error;
@@ -1346,10 +1340,7 @@ Page({
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
         onSaved();
         await this.reload();
-        if (this.data.orderSheetOpen) {
-          this.setData({ priceDrawerError: '',
-            ...(!this.data.priceDrawerDirty ? { priceDrawerRows: this.buildPriceRows() } : {}) });
-        }
+        this.syncPriceDrawerRows();
         if (this.data.choices.length > 0) this.scrollOrderSheetTop();
         if (typeof wx.showToast === 'function') wx.showToast({ title: '已保存店名', icon: 'success' });
       } catch (error) {
@@ -1359,22 +1350,66 @@ Page({
     });
   },
 
+  priceRow(customer: TripDraft['customers'][number], line: ItemInput): PriceDrawerRow {
+    const discontinued = line.catalogStatus === 'discontinued';
+    return { lineId: line.id, draftCustomerId: customer.id,
+      customerName: customer.customer.trim() || '未命名客户', showCustomer: false,
+      productName: lineNameOnly(line), quantity: line.quantity, unit: line.unit,
+      price: nullablePrice(line.price) ?? '',
+      metaLabel: [lineMetaLabel(line), catalogHintText(line.priceHint, discontinued)].filter(Boolean).join(' · '),
+      discontinued, refButtons: catalogReferencePrices(line.priceHint),
+      showSpec: false, inputUnit: line.unit, inputSpecification: line.specification,
+      originalUnit: line.unit, originalSpecification: line.specification };
+  },
+
   buildPriceRows(): PriceDrawerRow[] {
     const draft = this.draft;
     if (!draft) return [];
     const rows: PriceDrawerRow[] = draft.customers.flatMap(customer => customer.items
-      .filter(line => Boolean(line.product.trim()) && nullablePrice(line.price) === null).map(line => {
-        const discontinued = line.catalogStatus === 'discontinued';
-        return { lineId: line.id, draftCustomerId: customer.id,
-          customerName: customer.customer.trim() || '未命名客户', showCustomer: false,
-          productName: lineNameOnly(line), quantity: line.quantity, unit: line.unit, price: '',
-          metaLabel: [lineMetaLabel(line), catalogHintText(line.priceHint, discontinued)].filter(Boolean).join(' · '),
-          discontinued, refButtons: catalogReferencePrices(line.priceHint),
-          showSpec: false, inputUnit: line.unit, inputSpecification: line.specification,
-          originalUnit: line.unit, originalSpecification: line.specification };
-      }));
+      .filter(line => Boolean(line.product.trim()) && nullablePrice(line.price) === null)
+      .map(line => this.priceRow(customer, line)));
     const customerCount = new Set(rows.map(row => row.draftCustomerId)).size;
     return rows.map(row => ({ ...row, showCustomer: customerCount > 1 }));
+  },
+
+  priceDrawerRowEdited(row: PriceDrawerRow): boolean {
+    return row.price.trim() !== ''
+      || row.inputUnit.trim() !== row.originalUnit.trim()
+      || row.inputSpecification.trim() !== row.originalSpecification.trim();
+  },
+
+  mergePriceDrawerRow(fresh: PriceDrawerRow, previous: PriceDrawerRow): PriceDrawerRow {
+    // 只回放用户在抽屉里真正改过的字段，其余一律采用最新草稿值，避免旧快照覆盖刚保存的行。
+    const priceEdited = previous.price.trim() !== '';
+    const unitEdited = previous.inputUnit.trim() !== previous.originalUnit.trim();
+    const specEdited = previous.inputSpecification.trim() !== previous.originalSpecification.trim();
+    if (!priceEdited && !unitEdited && !specEdited) return fresh;
+    return { ...fresh,
+      price: priceEdited ? previous.price : fresh.price,
+      inputUnit: unitEdited ? previous.inputUnit : fresh.inputUnit,
+      inputSpecification: specEdited ? previous.inputSpecification : fresh.inputSpecification };
+  },
+
+  syncPriceDrawerRows(): void {
+    if (!this.data.orderSheetOpen) return;
+    const previous = new Map(this.data.priceDrawerRows.map(row => [row.lineId, row]));
+    const rows = this.buildPriceRows().map(row => {
+      const old = previous.get(row.lineId);
+      return old ? this.mergePriceDrawerRow(row, old) : row;
+    });
+    const present = new Set(rows.map(row => row.lineId));
+    for (const old of this.data.priceDrawerRows) {
+      if (present.has(old.lineId) || !this.priceDrawerRowEdited(old)) continue;
+      // 这一行已被别处补齐定价，但抽屉里还有用户手改的内容；保留这一行，避免静默丢掉输入。
+      const found = this.findDraftLine(old.lineId);
+      if (!found) continue;
+      rows.push(this.mergePriceDrawerRow(this.priceRow(found.customer, found.line), old));
+      present.add(old.lineId);
+    }
+    const customerCount = new Set(rows.map(row => row.draftCustomerId)).size;
+    const priceDrawerRows = rows.map(row => ({ ...row, showCustomer: customerCount > 1 }));
+    this.setData({ priceDrawerRows, priceDrawerDirty: Boolean(this.priceDrawerCustomers(priceDrawerRows)),
+      priceDrawerError: '' });
   },
 
   scrollOrderSheetTop(): void {
@@ -1415,10 +1450,7 @@ Page({
       try {
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
         await this.reload();
-        if (this.data.orderSheetOpen) {
-          this.setData({ priceDrawerError: '',
-            ...(!this.data.priceDrawerDirty ? { priceDrawerRows: this.buildPriceRows() } : {}) });
-        }
+        this.syncPriceDrawerRows();
         this.notify(`已将 ${missing} 样按「${unit}」补齐`);
       } catch (error) {
         await this.reloadAfterConflict(error, draftConflicts);
@@ -1479,10 +1511,7 @@ Page({
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
         await this.reload();
         this.setData({ editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '' });
-        if (this.data.orderSheetOpen) {
-          this.setData({ priceDrawerError: '',
-            ...(!this.data.priceDrawerDirty ? { priceDrawerRows: this.buildPriceRows() } : {}) });
-        }
+        this.syncPriceDrawerRows();
         this.notify('已保存这一行');
       } catch (error) {
         await this.reloadAfterConflict(error, draftConflicts);
@@ -1684,9 +1713,7 @@ Page({
       try {
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
         await this.reload();
-        if (this.data.orderSheetOpen && !this.data.priceDrawerDirty) {
-          this.setData({ priceDrawerRows: this.buildPriceRows() });
-        }
+        this.syncPriceDrawerRows();
         this.setData({ swipedLineId: '',
           undoDeleteBar: { text: `已删除「${lineNameOnly(line)}」`, lineId } });
         this.armUndoDelete();
@@ -1713,30 +1740,38 @@ Page({
     if (!snapshot || !draft || this.data.busy || this.data.polling) return;
     if (this.undoDeleteTimer !== null) clearTimeout(this.undoDeleteTimer);
     this.undoDeleteTimer = null;
-    this.deletedLine = null;
-    this.setData({ undoDeleteBar: null, swipedLineId: '' });
+    this.setData({ swipedLineId: '' });
     const isPlaceholder = (item: ItemInput) => !item.product.trim() && !item.brand.trim() &&
       !item.specification.trim() && !item.quantity.trim() && !(item.price ?? '').trim();
+    const autoPriced = snapshot.line.priceSource === 'catalog' || snapshot.line.priceSource === 'customer_price'
+      || (snapshot.line.priceSource === 'customer_history' && Boolean(snapshot.line.catalogVariantId));
+    const restoredLine = autoPriced ? { ...snapshot.line, price: null, priceSource: null } : { ...snapshot.line };
     return this.run(async () => {
       try {
         let customers = draft.customers.map(entry => {
           if (entry.id !== snapshot.draftCustomerId) return entry;
           const at = Math.min(snapshot.lineIndex, entry.items.length);
-          return { ...entry, items: [...entry.items.slice(0, at), { ...snapshot.line }, ...entry.items.slice(at)] };
+          return { ...entry, items: [...entry.items.slice(0, at), { ...restoredLine }, ...entry.items.slice(at)] };
         });
         if (!customers.some(entry => entry.id === snapshot.draftCustomerId)) {
           // 门店已被删行带走时重建该门店，并移除自动补出的空占位客户。
           const kept = customers.filter(entry => entry.customer.trim() || entry.items.some(item => !isPlaceholder(item)));
           customers = [...kept, { id: snapshot.draftCustomerId, customer: snapshot.customer,
-            partyId: snapshot.partyId, items: [{ ...snapshot.line }] }];
+            partyId: snapshot.partyId, items: [{ ...restoredLine }] }];
         }
-        await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
+        await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers,
+          ...(autoPriced ? { repriceLineIds: [snapshot.line.id] } : {}) });
+        this.deletedLine = null;
+        this.setData({ undoDeleteBar: null });
         await this.reload();
-        if (this.data.orderSheetOpen && !this.data.priceDrawerDirty) {
-          this.setData({ priceDrawerRows: this.buildPriceRows() });
-        }
+        this.syncPriceDrawerRows();
         this.notify('已撤销删除');
       } catch (error) {
+        // 断网或 5xx 时保留快照和撤销条，重新计时让配送员可以再试一次。
+        if (this.deletedLine === snapshot && agentSession.token && this.draft) {
+          this.setData({ undoDeleteBar: { text: `已删除「${lineNameOnly(snapshot.line)}」`, lineId: snapshot.line.id } });
+          this.armUndoDelete();
+        }
         await this.reloadAfterConflict(error, draftConflicts);
         throw error;
       }
@@ -1902,9 +1937,13 @@ Page({
     const customers = draft.customers.map(customer => ({ ...customer, items: customer.items.map(item => {
       const row = byLine.get(item.id);
       if (!row) return item;
-      const price = row.price.trim() || null;
-      const unit = row.inputUnit.trim();
-      const specification = row.inputSpecification.trim();
+      const priceEdited = row.price.trim() !== '';
+      const unitEdited = row.inputUnit.trim() !== row.originalUnit.trim();
+      const specEdited = row.inputSpecification.trim() !== row.originalSpecification.trim();
+      // 没在抽屉里动过的字段保留最新草稿值；只改单价不能把别处刚保存的单位和规格清空。
+      const price = priceEdited ? row.price.trim() || null : nullablePrice(item.price);
+      const unit = unitEdited ? row.inputUnit.trim() : item.unit;
+      const specification = specEdited ? row.inputSpecification.trim() : item.specification;
       if (price !== nullablePrice(item.price) || unit !== item.unit || specification !== item.specification) {
         changed = true;
       }
@@ -2067,10 +2106,7 @@ Page({
         const result = await this.request<CatalogChoiceResult>('/agent/catalog-choice',
           { draftId: draft.id, revision: draft.revision, draftCustomerId: choice.draftCustomerId, lineId, ...selection });
         await this.reload();
-        if (this.data.orderSheetOpen) {
-          this.setData({ priceDrawerError: '',
-            ...(!this.data.priceDrawerDirty ? { priceDrawerRows: this.buildPriceRows() } : {}) });
-        }
+        this.syncPriceDrawerRows();
         const updates = (result.priceUpdates ?? []).map(update => update.text).filter(Boolean);
         if (updates.length) this.setData({ notice: `已选定规格：${updates.join('；')}` });
         else if (typeof wx.showToast === 'function') wx.showToast({
@@ -2118,9 +2154,7 @@ Page({
       try {
         await this.request('/agent/price-adopt', { draftId: draft.id, revision: draft.revision, lines });
         await this.reload();
-        if (this.data.orderSheetOpen && this.data.orderSheetTab === 'pending' && !this.data.priceDrawerDirty) {
-          this.setData({ priceDrawerRows: this.buildPriceRows() });
-        }
+        this.syncPriceDrawerRows();
         if (typeof wx.showToast === 'function') wx.showToast({ title: '已填入单价', icon: 'success' });
         done = true;
       } catch (error) {
@@ -2398,7 +2432,8 @@ Page({
       this.render();
       return path;
     }).catch(() => {
-      this.thumbFailures.add(id);
+      // 已切页或退出的旧下载失败不污染下一次会话的重试记录。
+      if (generation === this.generation && token === agentSession.token) this.thumbFailures.add(id);
       return undefined;
     }).finally(() => {
       this.thumbPromises.delete(id);
@@ -2409,7 +2444,7 @@ Page({
 
   loadThumbs(): void {
     const token = agentSession.token;
-    if (!token || this.thumbLoading) return;
+    if (!token || !this.visible || this.thumbLoading) return;
     const ids: string[] = [];
     const collect = (id: string) => {
       if (!id || this.data.materialThumbs[id] || this.thumbFailures.has(id) || ids.includes(id)) return;
@@ -2423,9 +2458,13 @@ Page({
     const generation = this.generation;
     this.thumbLoading = true;
     void (async () => {
-      for (const id of batch) await this.ensureThumb(id);
+      for (const id of batch) {
+        // 切离助手页立即停止后台批量下载，回来时再由 onShow/reload 续跑。
+        if (!this.visible || generation !== this.generation || token !== agentSession.token) break;
+        await this.ensureThumb(id);
+      }
       this.thumbLoading = false;
-      if (generation === this.generation && token === agentSession.token) this.loadThumbs();
+      if (this.visible && generation === this.generation && token === agentSession.token) this.loadThumbs();
     })();
   },
 

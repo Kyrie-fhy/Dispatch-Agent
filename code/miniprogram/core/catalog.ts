@@ -539,11 +539,14 @@ function classifyCatalogMatches(item: MatchFields, candidates: CatalogVariant[])
 function lookupCustomerPrice(customerPrices: readonly CustomerPriceRecord[], customerId: string | null | undefined,
   target: Parameters<typeof customerPriceKey>[0], variantId: string | null) {
   if (!customerId) return;
+  const key = customerPriceKey(target);
   if (variantId) {
-    const exact = customerPrices.find(record => record.customerId === customerId && record.catalogVariantId === variantId);
+    // A catalog variant may keep its ID while the back office changes its selling unit or spec.
+    // The saved price only applies when the current unit and spec still match the snapshot.
+    const exact = customerPrices.find(record => record.customerId === customerId && record.catalogVariantId === variantId
+      && record.normalizedUnit === key.normalizedUnit && record.normalizedSpec === key.normalizedSpec);
     if (exact) return exact;
   }
-  const key = customerPriceKey(target);
   if (!key.normalizedUnit) return;
   return customerPrices.find(record => record.customerId === customerId && (variantId !== null || record.catalogVariantId === null)
     && record.normalizedProduct === key.normalizedProduct && record.normalizedBrand === key.normalizedBrand
@@ -627,6 +630,8 @@ export interface QuotedPriceLine {
   customers?: readonly string[];
   specifications?: readonly string[];
   unit: string;
+  // 同义单位归一后，原话里按“每件”或“每箱”报的价都算这一行。
+  units?: readonly string[];
   requireProductMention?: boolean;
 }
 
@@ -653,8 +658,8 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const preUnit = local.match(leadingUnit)?.[1];
     const perUnit = after.match(trailingUnit)?.[1];
     const matchesUnit = (row: QuotedPriceLine) => {
-      const unit = catalogKey(row.unit);
-      return (!preUnit || catalogKey(preUnit) === unit) && (!perUnit || catalogKey(perUnit) === unit);
+      const units = new Set([row.unit, ...(row.units ?? [])].map(catalogKey).filter(Boolean));
+      return (!preUnit || units.has(catalogKey(preUnit))) && (!perUnit || units.has(catalogKey(perUnit)));
     };
     if (!matchesUnit(line)) continue;
     const marked = /[元块]/.test(quoted) || /[¥￥]\s*$/.test(local) || preUnit || priceLabel.test(local);

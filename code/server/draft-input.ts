@@ -67,6 +67,8 @@ export function reconcileManualItem(item: ItemInput, previous?: ItemInput, sameC
 export interface SaveDraftInput {
   draft: TripDraft;
   requestId: string;
+  // 撤销删除时由服务端重新查价的安全清单；客户端元数据一律不直接采信。
+  repriceLineIds?: string[];
 }
 
 export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
@@ -77,6 +79,14 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
   const draft = { id, revision: body.revision, customers: customersInput };
   if (!isTripDraft(draft) || !validRevision(draft.revision, true)) {
     throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
+  }
+  let repriceLineIds: string[] | undefined;
+  if (body.repriceLineIds !== undefined) {
+    if (!Array.isArray(body.repriceLineIds) || body.repriceLineIds.some(lineId => !validSheetKey(lineId))) {
+      throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
+    }
+    repriceLineIds = [...new Set(body.repriceLineIds as string[])];
+    if (repriceLineIds.length > 64) throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
   }
 
   const customers = draft.customers.map(customer => {
@@ -91,7 +101,8 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     }
     return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }) };
   });
-  return { draft: { id, revision: draft.revision, customers }, requestId: body.requestId };
+  return { draft: { id, revision: draft.revision, customers }, requestId: body.requestId,
+    ...(repriceLineIds?.length ? { repriceLineIds } : {}) };
 }
 
 export function readAmendmentInput(value: unknown) {

@@ -136,8 +136,9 @@ export class DraftStore {
   }
 
   async save(accountId: string, input: SaveDraftInput): Promise<TripDraft> {
-    const { draft, requestId } = input;
-    return writeAccount(this.pool, accountId, requestId, { action: 'save-draft', draft }, async (client, current) => {
+    const { draft, requestId, repriceLineIds } = input;
+    return writeAccount(this.pool, accountId, requestId,
+      { action: 'save-draft', draft, ...(repriceLineIds?.length ? { repriceLineIds } : {}) }, async (client, current) => {
       if (current.id !== draft.id) throw missingDraft();
       if (current.currentTripId === draft.id) {
         throw new HttpError(409, 'draft_confirmed', '本趟已确认，请开始下一趟');
@@ -160,9 +161,15 @@ export class DraftStore {
       }) }));
       // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库、熟客价与成交价，
       // 唯一对上规格就自动带价；仍对不上则刷新最新的参考价提示。
+      // 撤销删除恢复的行在服务端已不存在，只能凭客户端明确点名的 repriceLineIds 重查，
+      // 且仍要求单价为空，新建手动行不因普通保存被自动配价。
+      const repriceSet = new Set(repriceLineIds ?? []);
       const requery = customers.flatMap(customer => customer.items.flatMap((item, index) => {
         const prior = oldLines.get(item.id);
-        if (!prior || !itemIdentityChanged(item, prior.item) || nullablePrice(item.price) !== null) return [];
+        if (!prior) {
+          return repriceSet.has(item.id) && nullablePrice(item.price) === null ? [{ customer, index }] : [];
+        }
+        if (!itemIdentityChanged(item, prior.item) || nullablePrice(item.price) !== null) return [];
         return [{ customer, index }];
       }));
       if (requery.length) {

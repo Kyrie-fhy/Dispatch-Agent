@@ -211,6 +211,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       customers: [customer.customer, previous?.customer ?? '', ...aliases.map(alias => alias.alias)],
       specifications: [input.specification, input.brand,
         ...('variant' in match && match.variant.flavorOrGrade ? [match.variant.flavorOrGrade] : [])], unit: input.unit,
+      ...('unitSynonym' in match && match.unitSynonym ? { units: [input.unit, match.unitSynonym.to] } : {}),
       requireProductMention: !previous?.item.product.trim(),
     } };
   }));

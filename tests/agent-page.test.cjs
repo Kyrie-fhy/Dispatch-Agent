@@ -3822,6 +3822,11 @@ test('7.1-5 parses a single spoken price and multi-row prices without cross-fill
   assert.deepEqual(parseBatchSpokenPrices('虾丸粒一百八', [
     { lineId: 'l-small', productName: '虾丸' }, { lineId: 'l-big', productName: '虾丸粒' },
   ]), [{ lineId: 'l-big', price: '180' }], '品名互相覆盖时只填更长的唯一命中行');
+  assert.deepEqual(parseBatchSpokenPrices('水饺暂时没定，王店的虾丸 180 元', [
+    { lineId: 'l-dumpling', productName: '水饺' },
+    { lineId: 'l-a-shrimp', productName: '虾丸' },
+    { lineId: 'l-b-shrimp', productName: '虾丸' },
+  ]), [], '被重名歧义剔除的虾丸也必须截断水饺的取价区间');
   assert.deepEqual(parseBatchSpokenPrices('今天天气不错', rows), []);
 });
 
@@ -4057,4 +4062,163 @@ test('7.1-5 keeps the cold-chain v2.0 baseline for drawer voice and swipe delete
     '.swipe-delete', '.undo-delete-bar']) {
     assert.ok(agentWxss.includes(token), `缺少 7.1-5 样式 ${token}`);
   }
+});
+
+// ---- 7.1 终审 P0/P1 回归 ----
+
+test('7.1 P0 saves only the fields changed inside the price drawer after another line was repriced', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  const base = { ...customer.items[0], brand: '', specification: '', priceSource: null, catalogStatus: null, priceHint: null };
+  customer.items[0] = { ...base, id: 'line-a', product: '水饺', quantity: '2', unit: '箱', price: null };
+  customer.items.push({ ...base, id: 'line-b', product: '虾丸', quantity: '1', unit: '箱', price: null });
+  const { page, handle, setDraft } = setup(t, draft);
+  global.wx.showToast = () => {};
+  const working = structuredClone(draft);
+  working.customers[0].items[1].unit = '';
+  setDraft(working);
+  let current = working;
+  const puts = [];
+  handle(request => {
+    if (request.path === `/drafts/${draft.id}` && request.method === 'PUT') {
+      puts.push(request.data);
+      current = { ...current, revision: current.revision + 1,
+        customers: request.data.customers.map(entry => ({ ...entry, items: entry.items.map(item =>
+          item.id === 'line-b' ? { ...item, unit: '箱', price: '130.00', priceSource: 'catalog',
+            catalogVariantId: 'variant-shrimp' } : item) })) };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  page.openPriceDrawer(tap({}));
+  page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'line-a' } }, detail: { value: '88' } });
+  assert.equal(page.data.priceDrawerDirty, true);
+  assert.deepEqual(page.data.priceDrawerRows.map(row => [row.lineId, row.price]),
+    [['line-a', '88'], ['line-b', '']]);
+
+  page.switchOrderSheetTab(tap({ tab: 'all' }));
+  page.setData({ editingLineId: 'line-b', lineEdit: { quantity: '1', unit: '箱' } });
+  await page.saveLineEdit();
+  assert.equal(puts.length, 1);
+  assert.deepEqual(page.data.priceDrawerRows.map(row => [row.lineId, row.price, row.inputUnit]),
+    [['line-a', '88', '箱']], '已补齐定价且抽屉没改过的虾丸自然移出待填价列表，水饺手输价保留');
+  assert.equal(page.data.priceDrawerDirty, true);
+
+  page.switchOrderSheetTab(tap({ tab: 'pending' }));
+  await page.savePriceDrawer();
+  assert.equal(puts.length, 2, '保存价格只提交一次');
+  const savedItems = puts[1].customers[0].items;
+  assert.equal(savedItems.find(item => item.id === 'line-a').price, '88');
+  assert.deepEqual([savedItems.find(item => item.id === 'line-b').unit,
+    savedItems.find(item => item.id === 'line-b').price], ['箱', '130.00'],
+  '未在抽屉改过的虾丸必须保留全部明细里刚保存的单位和单价');
+  assert.equal(page.data.priceDrawerDirty, false);
+});
+
+test('7.1 P0 keeps the undo snapshot after a failed restore and reprices auto-priced lines', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  const line = { ...customer.items[0], id: 'line-auto', product: '虾丸', price: '99.00',
+    priceSource: 'customer_price', catalogProductId: 'product-1', catalogVariantId: 'variant-1',
+    catalogStatus: 'active' };
+  customer.items[0] = line;
+  const { page, handle, setDraft } = setup(t, draft);
+  const toasts = [];
+  global.wx.showToast = spec => toasts.push(spec);
+  let current = draft;
+  let failRestore = true;
+  const puts = [];
+  handle(request => {
+    if (request.path === `/drafts/${draft.id}` && request.method === 'PUT') {
+      puts.push(request.data);
+      if (request.data.repriceLineIds && failRestore) {
+        failRestore = false;
+        request.ok({ error: 'server_error', message: '服务暂时不可用' }, 500);
+        return true;
+      }
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'all' }));
+  await page.deleteDraftLine(tap({ customer: customer.id, line: line.id }));
+  assert.ok(page.data.undoDeleteBar);
+  assert.equal(page.deletedLine.line.id, line.id);
+
+  await page.undoDeleteLine();
+  assert.ok(page.data.undoDeleteBar, '撤销请求失败后撤销条必须保留');
+  assert.equal(page.deletedLine.line.id, line.id, '失败后快照仍可重试');
+  assert.equal(puts.at(-1).customers[0].items[0].price, null, '自动配价行撤销时单价交给服务端重查');
+  assert.deepEqual(puts.at(-1).repriceLineIds, [line.id]);
+
+  await page.undoDeleteLine();
+  assert.equal(puts.length, 3, '允许在倒计时内重试撤销');
+  assert.equal(page.data.undoDeleteBar, null);
+  assert.equal(page.deletedLine, null);
+  assert.equal(toasts.at(-1).title, '已撤销删除');
+});
+
+test('7.1 P0 keeps parallel staged material manifests when copies finish out of order', async () => {
+  const materials = require('../code/dist/services/materials');
+  const manifest = [];
+  const draftId = '1bc26b68-32b6-48d5-b4fc-e82bed6aaea8';
+  global.wx = {
+    env: { USER_DATA_PATH: '/tmp/miniprogram-user-data' },
+    getStorageSync: () => manifest.slice(),
+    setStorageSync: (key, value) => { manifest.splice(0, manifest.length, ...value); },
+    getFileSystemManager: () => ({
+      copyFile: ({ srcPath, success }) => { setTimeout(success, srcPath.endsWith('#slow') ? 20 : 1); },
+      unlink: () => {},
+    }),
+  };
+  const source = (name, requestId) => ({ requestId, draftId, revision: 1, name, size: 10, digest: 'a'.repeat(64) });
+  await Promise.all([
+    materials.stageMaterial(source('慢图.png', 'order-1-1-slow'), '/tmp/#slow'),
+    materials.stageMaterial(source('快图.png', 'order-2-2-fast'), '/tmp/#fast'),
+  ]);
+  assert.deepEqual(manifest.map(entry => entry.name).sort(), ['快图.png', '慢图.png'],
+    '后完成的复制不得用旧清单覆盖先完成的记录');
+});
+
+test('7.1 P1 rejects a late thumbnail download after the preview cache is cleared', async () => {
+  const materials = require('../code/dist/services/materials');
+  materials.clearMaterialPreviewCache();
+  const calls = [];
+  global.wx = { downloadFile: request => calls.push(request) };
+  const late = materials.downloadMaterialPreview('late-thumb', token);
+  assert.equal(calls.length, 1);
+  materials.clearMaterialPreviewCache();
+  calls[0].success({ statusCode: 200, tempFilePath: '/tmp/late.jpg' });
+  await assert.rejects(late, /已取消/);
+  const fresh = materials.downloadMaterialPreview('late-thumb', token);
+  assert.equal(calls.length, 2, '过期回写后下一次仍重新下载，不读取脏缓存');
+  calls[1].success({ statusCode: 200, tempFilePath: '/tmp/fresh.jpg' });
+  assert.equal(await fresh, '/tmp/fresh.jpg');
+  materials.clearMaterialPreviewCache();
+});
+
+test('7.1 P1 stops background thumbnail downloads when the agent page is hidden', async t => {
+  const draft = order();
+  const { page, setTurns } = setup(t, draft);
+  const downloads = [];
+  global.wx.downloadFile = request => downloads.push(request);
+  setTurns([{ id: 'turn-thumbs', text: '', materialIds: ['thumb-1', 'thumb-2'], revision: draft.revision,
+    status: 'completed', events: [{ seq: 1, kind: 'end',
+      payload: { status: 'completed', text: '', revision: draft.revision } }] }]);
+  await page.onShow();
+  await page.login();
+  assert.equal(downloads.length, 1, '缩略图按批次逐个下载');
+  page.onHide();
+  downloads[0].success({ statusCode: 200, tempFilePath: '/tmp/thumb-1.jpg' });
+  await settle();
+  assert.equal(downloads.length, 1, '切离页面后不得继续启动下一张下载');
 });

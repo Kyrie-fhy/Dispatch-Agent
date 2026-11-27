@@ -1414,3 +1414,136 @@ page {
 .price-edit-actions { display: flex; gap: 16rpx; }
 .price-edit-actions .card-btn-ghost { flex: 1 1 0; min-width: 0; height: 88rpx; }
 .price-edit-actions .order-sheet-primary { flex: 1 1 0; height: 88rpx; }
+
+/* ---- 7.1-5 填价抽屉同屏语音 + 一键清空与左滑删除 ---- */
+.sheet-clear-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 132rpx;
+  height: 76rpx;
+  margin: 0;
+  padding: 0 22rpx;
+  background: var(--danger-weak);
+  border-radius: var(--radius-pill);
+  color: var(--danger);
+  font-size: 30rpx;
+  font-weight: 600;
+  line-height: 1;
+}
+.sheet-clear-btn::after { border: 0; }
+.sheet-clear-btn:active { background: var(--canvas-sub); transform: scale(0.98); }
+
+.drawer-price-row { display: flex; align-items: center; gap: 12rpx; }
+.drawer-price-row .drawer-price-input { flex: 1; min-width: 0; width: auto; }
+.drawer-mic-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 88rpx;
+  height: 88rpx;
+  margin: 0;
+  padding: 0;
+  background: var(--primary-weak);
+  border-radius: var(--radius-md);
+  line-height: 1;
+}
+.drawer-mic-btn::after { border: 0; }
+.drawer-mic-btn:active { background: var(--canvas-sub); }
+.drawer-mic-btn.is-recording { background: var(--danger-weak); }
+.drawer-mic-btn[disabled] { background: var(--canvas-sub); opacity: 0.6; }
+.drawer-mic-icon { width: 40rpx; height: 40rpx; }
+.price-flash { animation: price-flash 1.6s var(--ease-out); }
+@keyframes price-flash {
+  0% { background: var(--success-weak); border-color: var(--primary); }
+  100% { background: var(--surface); border-color: var(--hairline); }
+}
+
+.batch-voice-bar {
+  display: flex;
+  align-items: center;
+  gap: 12rpx;
+  margin: 0 var(--page-x) 12rpx;
+  padding: 12rpx 16rpx;
+  background: var(--primary-weak);
+  border-radius: var(--radius-md);
+  animation: dp-fade-up var(--dur-fast) var(--ease-out);
+}
+.batch-voice-main { display: flex; align-items: center; flex: 1; min-width: 0; gap: 12rpx; }
+.batch-voice-icon { flex: none; width: 34rpx; height: 34rpx; }
+.batch-voice-text { flex: 1; min-width: 0; color: var(--primary); font-size: 30rpx; font-weight: 600; line-height: 1.4; }
+.batch-voice-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 180rpx;
+  height: 76rpx;
+  margin: 0;
+  padding: 0 20rpx;
+  background: var(--primary);
+  border-radius: var(--radius-pill);
+  color: var(--on-primary);
+  font-size: 30rpx;
+  font-weight: 650;
+  line-height: 1;
+}
+.batch-voice-btn::after { border: 0; }
+.batch-voice-btn:active { background: var(--primary-pressed); transform: scale(0.98); }
+.batch-voice-btn.is-recording { background: var(--danger); }
+.batch-voice-btn[disabled] { background: var(--canvas-sub); color: var(--ink-disabled); transform: none; }
+
+.swipe-row { position: relative; overflow: hidden; border-radius: var(--radius-sm); }
+.swipe-delete {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 140rpx;
+  background: var(--danger);
+  color: #FFFFFF;
+  font-size: 30rpx;
+  font-weight: 650;
+}
+.swipe-delete:active { background: #A51818; }
+.swipe-content {
+  position: relative;
+  background: var(--surface);
+  transition: transform var(--dur-base) var(--ease-out);
+  will-change: transform;
+}
+
+.undo-delete-bar {
+  display: flex;
+  align-items: center;
+  gap: 12rpx;
+  margin: 0 var(--page-x) 12rpx;
+  padding: 12rpx 16rpx;
+  background: var(--ink);
+  border-radius: var(--radius-md);
+  animation: dp-fade-up var(--dur-fast) var(--ease-out);
+}
+.undo-delete-text { flex: 1; min-width: 0; color: #FFFFFF; font-size: 30rpx; line-height: 1.4; }
+.undo-delete-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 120rpx;
+  height: 68rpx;
+  margin: 0;
+  padding: 0 24rpx;
+  background: var(--surface);
+  border-radius: var(--radius-pill);
+  color: var(--ink);
+  font-size: 30rpx;
+  font-weight: 650;
+  line-height: 1;
+}
+.undo-delete-btn::after { border: 0; }
+.undo-delete-btn:active { opacity: 0.85; }

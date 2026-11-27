@@ -419,6 +419,8 @@
             <text class="sheet-title">本趟订单本</text>
             <text wx:if="{{draftSummary}}" class="sheet-sub num">{{draftSummary.customerCount}} 家门店 · {{draftSummary.lineCount}} 样货 · {{draftSummary.hasKnownAmount ? '已算 ' + draftSummary.knownTotalLabel : (draftSummary.pendingCount ? '待填价' : '已算 ¥0.00')}}</text>
           </view>
+          <button wx:if="{{orderSheetStep === 'list' && draftSummary && draftSummary.hasLines}}" class="sheet-clear-btn"
+            bindtap="confirmClearDraft">一键清空</button>
           <button class="sheet-close-icon" aria-label="关闭订单本" bindtap="requestCloseOrderSheet">
             <image class="sheet-close-image" src="/pages/agent/icons/close.svg" />
           </button>
@@ -449,7 +451,13 @@
                 <text class="customer-entry-hint">去填店名 ›</text>
               </view>
               <text wx:else class="card-title sheet-customer-name">{{customer.name}}</text>
-              <view wx:for="{{customer.lines}}" wx:for-item="line" wx:key="id" class="draft-line" id="dl-{{line.id}}">
+              <view wx:for="{{customer.lines}}" wx:for-item="line" wx:key="id" class="swipe-row">
+                <view class="swipe-delete" data-customer="{{line.draftCustomerId}}" data-line="{{line.id}}"
+                  bindtap="deleteDraftLine">删除</view>
+                <view class="swipe-content draft-line" id="dl-{{line.id}}"
+                  style="transform: translateX({{swipedLineId === line.id ? '-140rpx' : '0'}});"
+                  data-line="{{line.id}}" bindtouchstart="onLineTouchStart" bindtouchmove="onLineTouchMove"
+                  bindtouchend="onLineTouchEnd" bindtouchcancel="onLineTouchEnd" bindtap="collapseSwipe">
                 <view class="line-row">
                   <view class="line-primary">
                     <text class="line-name">{{line.nameOnly}}</text>
@@ -494,6 +502,7 @@
                       bindtap="adoptPrice">{{option.text}}</button>
                   </view>
                 </view>
+                </view>
               </view>
             </view>
           </view>
@@ -507,16 +516,24 @@
             <text class="sheet-empty-sub">现在可以直接预览并出单了</text>
           </view>
           <block wx:else>
-            <text class="sheet-tip">也可关掉窗口，直接语音一次报多行单价</text>
-            <view wx:for="{{priceDrawerRows}}" wx:for-item="row" wx:key="lineId" id="pf-{{row.lineId}}" class="drawer-row">
+            <text class="sheet-tip">看着下面货品名，点底部语音条可一次报多行单价</text>
+            <view wx:for="{{priceDrawerRows}}" wx:for-item="row" wx:key="lineId" id="pf-{{row.lineId}}"
+              class="drawer-row {{priceFlash[row.lineId] ? 'price-flash' : ''}}">
               <view class="drawer-row-head">
                 <text class="drawer-row-title">{{row.showCustomer ? row.customerName + ' · ' : ''}}{{row.productName}}</text>
                 <text class="drawer-qty num">{{row.quantity}} {{row.inputUnit}}</text>
               </view>
               <view wx:if="{{row.discontinued}}" class="drawer-tags"><text class="warn-tag">已下架</text></view>
               <text wx:if="{{row.metaLabel}}" class="drawer-meta">{{row.metaLabel}}</text>
-              <input class="drawer-price-input num" type="digit" placeholder="输入单价（元）" value="{{row.price}}"
-                data-line="{{row.lineId}}" bindinput="editPriceDrawerPrice" />
+              <view class="drawer-price-row">
+                <input class="drawer-price-input num" type="digit" placeholder="输入单价（元）" value="{{row.price}}"
+                  data-line="{{row.lineId}}" bindinput="editPriceDrawerPrice" />
+                <button class="drawer-mic-btn {{drawerVoiceTarget === 'row' && drawerVoiceLineId === row.lineId && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? 'is-recording' : ''}}"
+                  aria-label="语音报这一行单价" data-line="{{row.lineId}}" disabled="{{busy || polling || drawerVoicePhase === '正在识别'}}"
+                  bindtap="toggleRowVoicePrice">
+                  <image class="drawer-mic-icon" src="{{drawerVoiceTarget === 'row' && drawerVoiceLineId === row.lineId && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? '/pages/agent/icons/stop.svg' : '/pages/agent/icons/mic.svg'}}" />
+                </button>
+              </view>
               <view wx:if="{{row.refButtons.length}}" class="drawer-refs">
                 <button wx:for="{{row.refButtons}}" wx:for-item="btn" wx:key="label" class="option-btn drawer-ref-btn"
                   data-line="{{row.lineId}}" data-value="{{btn.value}}" bindtap="applyRefPrice">{{btn.label}}</button>
@@ -563,6 +580,23 @@
         </scroll-view>
 
         <text wx:if="{{priceDrawerError}}" class="drawer-error">{{priceDrawerError}}</text>
+
+        <view wx:if="{{undoDeleteBar}}" class="undo-delete-bar">
+          <text class="undo-delete-text">{{undoDeleteBar.text}}</text>
+          <button class="undo-delete-btn" disabled="{{busy || polling}}" bindtap="undoDeleteLine">撤销</button>
+        </view>
+
+        <view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'pending' && priceDrawerRows.length}}" class="batch-voice-bar">
+          <view class="batch-voice-main">
+            <view wx:if="{{drawerVoiceTarget === 'batch' && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音')}}"
+              class="recording-dot" />
+            <image wx:else class="batch-voice-icon" src="/pages/agent/icons/mic.svg" />
+            <text class="batch-voice-text">{{drawerVoicePhase === '正在识别' ? '正在识别单价…' : (drawerVoiceTarget === 'batch' && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? '正在听你说单价…' : '看着清单直接说单价')}}</text>
+          </view>
+          <button class="batch-voice-btn {{drawerVoiceTarget === 'batch' && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? 'is-recording' : ''}}"
+            disabled="{{busy || polling || drawerVoicePhase === '正在识别'}}" bindtap="toggleBatchVoicePrice">
+            {{drawerVoiceTarget === 'batch' && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? '说完填框' : (drawerVoicePhase === '正在识别' ? '正在识别…' : '连报单价')}}</button>
+        </view>
 
         <view class="order-sheet-foot">
           <block wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'pending' && priceDrawerDirty}}">

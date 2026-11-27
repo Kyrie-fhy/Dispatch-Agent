@@ -5,13 +5,15 @@ import type { ItemInput } from '../../core/orders';
 import { materialImagePattern, Material, MaterialSource } from '../../core/materials';
 import { textOrderLimit, textOrderQuestions } from '../../core/text-order';
 import type { TripDraft, TripPreview } from '../../core/trips';
+import { emptyCustomer } from '../../core/trips';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import { newId } from '../../services/ids';
 import { chooseMaterial, chooseMaterials, clearMaterialPreviewCache, downloadMaterialPreview, forgetStaged,
   materialInfo, sameMaterial, stagedMaterials, stageMaterial, transferMaterial } from '../../services/materials';
-import { readVoiceFile, startVoiceRecording, transcribeVoice, VoiceFileError } from '../../services/voice';
+import { readVoiceFile, startVoiceRecording, transcribeVoice, VoiceFileError, VoicePermissionError } from '../../services/voice';
 import { revokeSession, wechatCode, WorkspaceError, workspaceRequest } from '../../services/workspace';
-import { errorMessage, catalogHintText, catalogReferencePrices, lineMetaLabel, lineNameOnly, priceSourceLabel, productLabel, tripView } from '../order-view';
+import { errorMessage, catalogHintText, catalogReferencePrices, lineMetaLabel, lineNameOnly, parseBatchSpokenPrices,
+  parseSingleSpokenPrice, priceSourceLabel, productLabel, tripView } from '../order-view';
 
 type Conversation = { draft: TripDraft; draftConfirmed: boolean; confirmedPreviewId?: string | null; turns: AgentTurn[]; delivery?: DeliveryProgress | null };
 type PollResult = { status: AgentStatus; events: AgentEvent[] };
@@ -56,6 +58,11 @@ type TodoLine = { lineId: string; draftCustomerId: string; customerName: string;
 type TodoGroup = { key: 'missingUnit' | 'missingQuantity' | 'pendingPrice'; title: string; count: number;
   items: TodoLine[]; visible: TodoLine[]; moreCount: number; expanded: boolean; firstLineId: string };
 type LineEdit = { quantity: string; unit: string };
+type UndoDeleteBar = { text: string; lineId: string };
+type DeletedLine = { draftCustomerId: string; customer: string; partyId: string | null;
+  lineIndex: number; line: ItemInput };
+type DrawerVoiceTarget = '' | 'row' | 'batch';
+type DrawerVoicePhase = '' | '准备录音' | '录音中' | '正在识别';
 type PriceEditSheet = { draftCustomerId: string; lineId: string; customerName: string; productName: string;
   quantity: string; unit: string; price: string; catalogPriceCents: number | null; catalogPriceText: string;
   partyId: string | null; originalPriceSource: string; remember: boolean; forgetRegular: boolean; error: string };
@@ -406,6 +413,9 @@ Page({
     orderSheetScrollTop: 0, orderSheetFocusId: '',
     sheetPreview: null as SheetPreview | null,
     priceDrawerDirty: false,
+    drawerVoiceTarget: '' as DrawerVoiceTarget, drawerVoiceLineId: '', drawerVoicePhase: '' as DrawerVoicePhase,
+    priceFlash: {} as Record<string, boolean>,
+    swipedLineId: '', undoDeleteBar: null as UndoDeleteBar | null,
     todoChecklist: [] as TodoGroup[], todoTotalCount: 0, todoTurnId: '',
     priceGuideDismissed: false, showPriceGuide: false,
     editingLineId: '', lineEdit: { quantity: '', unit: '' } as LineEdit, lineEditError: '',
@@ -421,6 +431,11 @@ Page({
   orderSheetTimer: null as ReturnType<typeof setTimeout> | null,
   customerSheetTimer: null as ReturnType<typeof setTimeout> | null,
   priceSheetTimer: null as ReturnType<typeof setTimeout> | null,
+  drawerVoiceCapture: null as ReturnType<typeof startVoiceRecording> | null,
+  drawerHighlightTimer: null as ReturnType<typeof setTimeout> | null,
+  undoDeleteTimer: null as ReturnType<typeof setTimeout> | null,
+  lineTouch: null as { lineId: string; x: number; y: number } | null,
+  deletedLine: null as DeletedLine | null,
   confirmedPreviewId: '',
   delivery: null as DeliveryProgress | null,
   memory: null as AgentMemory | null,
@@ -472,10 +487,33 @@ Page({
     this.priceSheetTimer = null;
   },
 
+  resetDrawerVoice() {
+    const capture = this.drawerVoiceCapture;
+    this.drawerVoiceCapture = null;
+    if (capture) capture.cancel();
+    if (this.drawerHighlightTimer !== null) clearTimeout(this.drawerHighlightTimer);
+    this.drawerHighlightTimer = null;
+    if (this.data.drawerVoiceTarget || this.data.drawerVoicePhase || this.data.drawerVoiceLineId ||
+      Object.keys(this.data.priceFlash).length) {
+      this.setData({ drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '', priceFlash: {} });
+    }
+  },
+
+  resetUndoDelete() {
+    if (this.undoDeleteTimer !== null) clearTimeout(this.undoDeleteTimer);
+    this.undoDeleteTimer = null;
+    this.deletedLine = null;
+    if (this.data.undoDeleteBar) this.setData({ undoDeleteBar: null });
+  },
+
   onHide() {
     this.visible = false;
     this.stopPolling();
     this.clearSheetTimers();
+    this.resetDrawerVoice();
+    this.resetUndoDelete();
+    this.lineTouch = null;
+    if (this.data.swipedLineId) this.setData({ swipedLineId: '' });
     if (!this.data.orderSheetOpen && this.data.orderSheetMounted) {
       this.setData({ orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null, priceDrawerRows: [] });
     }
@@ -496,6 +534,9 @@ Page({
     this.generation++;
     this.stopPolling();
     this.clearSheetTimers();
+    this.resetDrawerVoice();
+    this.resetUndoDelete();
+    this.lineTouch = null;
     clearAgentSession();
     clearMaterialPreviewCache();
     this.activeUploads.clear();
@@ -521,6 +562,8 @@ Page({
       priceDrawerError: '', priceDrawerFocusId: '', orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list',
       orderSheetScrollTop: 0, orderSheetFocusId: '',
       sheetPreview: null, priceDrawerDirty: false, customerSheet: null, customerSheetRender: null, inlineCustomerDrafts: {},
+      drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '', priceFlash: {},
+      swipedLineId: '', undoDeleteBar: null,
       todoChecklist: [], todoTotalCount: 0, todoTurnId: '',
       editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '',
       priceEditSheet: null, priceEditSheetRender: null });
@@ -674,6 +717,9 @@ Page({
       this.voiceFile = null;
       this.voiceMeta = null;
       this.clearSheetTimers();
+      this.resetDrawerVoice();
+      this.resetUndoDelete();
+      this.lineTouch = null;
     }
     this.setData({ confirmed: draftConfirmed, draftsAvailable: true, polling: !!active,
       ...(changedMode || !sameTrip ? { text: '', attachments: [], uploadQueue: [], materialThumbs: {}, readyImages: [], uploadRows: [],
@@ -1180,7 +1226,8 @@ Page({
       clearTimeout(this.priceSheetTimer);
       this.priceSheetTimer = null;
     }
-    this.setData({ priceEditSheet: sheet, priceEditSheetRender: sheet });
+    this.lineTouch = null;
+    this.setData({ priceEditSheet: sheet, priceEditSheetRender: sheet, ...(this.data.swipedLineId ? { swipedLineId: '' } : {}) });
   },
 
   closePriceEditSheet(): void {
@@ -1399,8 +1446,9 @@ Page({
     const lineId = String(event.currentTarget.dataset.line ?? '');
     const found = lineId ? this.findDraftLine(lineId) : null;
     if (!found || this.data.busy || this.data.polling) return;
+    this.lineTouch = null;
     this.setData({ editingLineId: lineId, lineEdit: { quantity: found.line.quantity, unit: found.line.unit },
-      lineEditError: '', orderSheetFocusId: `dl-${lineId}` });
+      lineEditError: '', orderSheetFocusId: `dl-${lineId}`, swipedLineId: '' });
   },
 
   editLineField(event: WechatMiniprogram.Input) {
@@ -1453,9 +1501,12 @@ Page({
     const lineId = String(event?.currentTarget?.dataset?.line ?? '');
     const keepDirty = Boolean(this.data.orderSheetOpen && this.data.priceDrawerDirty);
     const rows = keepDirty ? this.data.priceDrawerRows : this.buildPriceRows();
+    this.resetDrawerVoice();
+    this.resetUndoDelete();
+    this.lineTouch = null;
     this.setData({ error: '', orderSheetMounted: true, orderSheetOpen: true, orderSheetTab: tab, orderSheetStep: 'list', sheetPreview: null,
       priceDrawerOpen: tab === 'pending', priceDrawerRows: rows, priceDrawerDirty: keepDirty, priceDrawerError: '',
-      editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '',
+      editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '', swipedLineId: '',
       priceDrawerFocusId: tab === 'pending' && lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '' });
   },
 
@@ -1472,20 +1523,26 @@ Page({
       this.orderSheetTimer = null;
     }
     const lineId = String(event?.currentTarget.dataset.line ?? '');
+    this.resetDrawerVoice();
+    this.resetUndoDelete();
+    this.lineTouch = null;
     this.setData({ error: '', orderSheetMounted: true, orderSheetOpen: true, orderSheetTab: 'pending', orderSheetStep: 'list', sheetPreview: null,
       priceDrawerOpen: true, priceDrawerRows: rows, priceDrawerDirty: false, priceDrawerError: '',
-      editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '',
+      editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '', swipedLineId: '',
       priceDrawerFocusId: lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '' });
   },
 
   switchOrderSheetTab(event: WechatMiniprogram.TouchEvent): void {
     const tab = event.currentTarget.dataset.tab === 'pending' ? 'pending' : 'all';
     if (tab === this.data.orderSheetTab && this.data.orderSheetStep === 'list') return;
+    this.resetDrawerVoice();
+    this.resetUndoDelete();
+    this.lineTouch = null;
     const priceDrawerRows = tab === 'pending'
       ? (this.data.priceDrawerDirty ? this.data.priceDrawerRows : this.buildPriceRows())
       : this.data.priceDrawerRows;
     this.setData({ orderSheetTab: tab, orderSheetStep: 'list', sheetPreview: null, priceDrawerOpen: tab === 'pending',
-      priceDrawerRows, priceDrawerError: '', priceDrawerFocusId: '',
+      priceDrawerRows, priceDrawerError: '', priceDrawerFocusId: '', swipedLineId: '',
       editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '' });
   },
 
@@ -1511,14 +1568,17 @@ Page({
 
   closeOrderSheet(): void {
     if (this.orderSheetTimer !== null) clearTimeout(this.orderSheetTimer);
+    this.resetDrawerVoice();
+    this.resetUndoDelete();
+    this.lineTouch = null;
     if (!this.data.orderSheetMounted) {
       this.setData({ orderSheetOpen: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
         priceDrawerOpen: false, priceDrawerRows: [], priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '',
-        editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '' });
+        swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '' });
       return;
     }
     this.setData({ orderSheetOpen: false, priceDrawerOpen: false, priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '',
-      editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '' });
+      swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '' });
     this.orderSheetTimer = setTimeout(() => {
       this.orderSheetTimer = null;
       if (!this.data.orderSheetOpen) {
@@ -1535,6 +1595,152 @@ Page({
     this.closeOrderSheet();
     if (this.data.confirmed) return;
     this.setData({ inputMode: 'text', focusInput: !this.data.busy, voiceCorrectionHint: '' });
+  },
+
+  // ---- 7.1-5 单据本一键清空与左滑免确认删除 ----
+
+  confirmClearDraft(): void {
+    const draft = this.draft;
+    const summary = this.data.draftSummary;
+    if (!draft || !summary || this.data.busy || this.data.polling) return;
+    if (typeof wx.showModal !== 'function') {
+      void this.clearDraft(draft);
+      return;
+    }
+    wx.showModal({
+      title: '清空本趟全部货品',
+      content: `将清空当前 ${summary.customerCount} 家门店共 ${summary.lineCount} 样货品，清空后可重新传图录单，确定清空吗？`,
+      confirmText: '确认清空',
+      success: ({ confirm }) => { if (confirm) void this.clearDraft(draft); },
+      fail: () => {},
+    });
+  },
+
+  clearDraft(draft: TripDraft): Promise<void> | undefined {
+    if (this.data.busy) return;
+    return this.run(async () => {
+      try {
+        await this.request(`/drafts/${draft.id}/clear`, { revision: draft.revision });
+        this.closeOrderSheet();
+        await this.reload();
+        this.notify('已清空本趟货品');
+      } catch (error) {
+        await this.reloadAfterConflict(error, draftConflicts);
+        throw error;
+      }
+    });
+  },
+
+  collapseSwipe() {
+    this.lineTouch = null;
+    if (this.data.swipedLineId) this.setData({ swipedLineId: '' });
+  },
+
+  onLineTouchStart(event: WechatMiniprogram.TouchEvent) {
+    const touch = event.touches?.[0];
+    const lineId = String(event.currentTarget.dataset.line ?? '');
+    if (!touch || !lineId) return;
+    if (this.data.swipedLineId && this.data.swipedLineId !== lineId) this.setData({ swipedLineId: '' });
+    this.lineTouch = { lineId, x: touch.clientX, y: touch.clientY };
+  },
+
+  onLineTouchMove(event: WechatMiniprogram.TouchEvent) {
+    const start = this.lineTouch;
+    const touch = event.touches?.[0];
+    if (!start || !touch) return;
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    // 只有横向位移明显大于纵向、且超过 28px 才判定为左滑删手势，避免影响上下滚动。
+    if (Math.abs(dx) < 28 || Math.abs(dx) <= Math.abs(dy)) return;
+    const swipedLineId = dx <= -28 ? start.lineId : '';
+    if (this.data.swipedLineId !== swipedLineId) this.setData({ swipedLineId });
+  },
+
+  onLineTouchEnd() {
+    this.lineTouch = null;
+  },
+
+  deleteDraftLine(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
+    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const customerId = String(event.currentTarget.dataset.customer ?? '');
+    const draft = this.draft;
+    if (!lineId || !draft || this.data.busy || this.data.polling) return;
+    const customer = draft.customers.find(entry => entry.id === customerId && entry.items.some(item => item.id === lineId))
+      ?? draft.customers.find(entry => entry.items.some(item => item.id === lineId));
+    if (!customer) return;
+    const lineIndex = customer.items.findIndex(item => item.id === lineId);
+    const line = customer.items[lineIndex];
+    if (!line) return;
+    this.resetUndoDelete();
+    this.deletedLine = { draftCustomerId: customer.id, customer: customer.customer,
+      partyId: customer.partyId ?? null, lineIndex, line: { ...line } };
+    const customers = draft.customers
+      .map(entry => entry.id === customer.id
+        ? { ...entry, items: entry.items.filter(item => item.id !== lineId) }
+        : entry)
+      .filter(entry => entry.items.length > 0);
+    if (!customers.length) customers.push(emptyCustomer(newId));
+    return this.run(async () => {
+      try {
+        await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
+        await this.reload();
+        if (this.data.orderSheetOpen && !this.data.priceDrawerDirty) {
+          this.setData({ priceDrawerRows: this.buildPriceRows() });
+        }
+        this.setData({ swipedLineId: '',
+          undoDeleteBar: { text: `已删除「${lineNameOnly(line)}」`, lineId } });
+        this.armUndoDelete();
+      } catch (error) {
+        this.deletedLine = null;
+        await this.reloadAfterConflict(error, draftConflicts);
+        throw error;
+      }
+    });
+  },
+
+  armUndoDelete() {
+    if (this.undoDeleteTimer !== null) clearTimeout(this.undoDeleteTimer);
+    this.undoDeleteTimer = setTimeout(() => {
+      this.undoDeleteTimer = null;
+      this.deletedLine = null;
+      if (this.data.undoDeleteBar) this.setData({ undoDeleteBar: null });
+    }, 3000);
+  },
+
+  undoDeleteLine(): Promise<void> | undefined {
+    const snapshot = this.deletedLine;
+    const draft = this.draft;
+    if (!snapshot || !draft || this.data.busy || this.data.polling) return;
+    if (this.undoDeleteTimer !== null) clearTimeout(this.undoDeleteTimer);
+    this.undoDeleteTimer = null;
+    this.deletedLine = null;
+    this.setData({ undoDeleteBar: null, swipedLineId: '' });
+    const isPlaceholder = (item: ItemInput) => !item.product.trim() && !item.brand.trim() &&
+      !item.specification.trim() && !item.quantity.trim() && !(item.price ?? '').trim();
+    return this.run(async () => {
+      try {
+        let customers = draft.customers.map(entry => {
+          if (entry.id !== snapshot.draftCustomerId) return entry;
+          const at = Math.min(snapshot.lineIndex, entry.items.length);
+          return { ...entry, items: [...entry.items.slice(0, at), { ...snapshot.line }, ...entry.items.slice(at)] };
+        });
+        if (!customers.some(entry => entry.id === snapshot.draftCustomerId)) {
+          // 门店已被删行带走时重建该门店，并移除自动补出的空占位客户。
+          const kept = customers.filter(entry => entry.customer.trim() || entry.items.some(item => !isPlaceholder(item)));
+          customers = [...kept, { id: snapshot.draftCustomerId, customer: snapshot.customer,
+            partyId: snapshot.partyId, items: [{ ...snapshot.line }] }];
+        }
+        await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
+        await this.reload();
+        if (this.data.orderSheetOpen && !this.data.priceDrawerDirty) {
+          this.setData({ priceDrawerRows: this.buildPriceRows() });
+        }
+        this.notify('已撤销删除');
+      } catch (error) {
+        await this.reloadAfterConflict(error, draftConflicts);
+        throw error;
+      }
+    });
   },
 
   editPriceDrawerPrice(event: WechatMiniprogram.Input) {
@@ -1567,6 +1773,114 @@ Page({
     const priceDrawerRows = this.data.priceDrawerRows.map(row => row.lineId !== lineId
       ? row : { ...row, [field === 'unit' ? 'inputUnit' : 'inputSpecification']: event.detail.value });
     this.setData({ priceDrawerFocusId: '', priceDrawerRows, priceDrawerDirty: Boolean(this.priceDrawerCustomers(priceDrawerRows)) });
+  },
+
+  // 同屏语音：单行直报数字与底部连报都只回填本地输入框，是否提交仍由「保存价格」决定。
+  toggleRowVoicePrice(event: WechatMiniprogram.TouchEvent) {
+    const lineId = String(event.currentTarget.dataset.line ?? '');
+    if (!lineId || !this.draft || this.data.busy || this.data.polling) return;
+    if (this.data.drawerVoicePhase) {
+      this.stopDrawerVoice();
+      return;
+    }
+    void this.recordDrawerVoice('row', lineId);
+  },
+
+  toggleBatchVoicePrice() {
+    if (!this.draft || this.data.busy || this.data.polling) return;
+    if (this.data.drawerVoicePhase) {
+      this.stopDrawerVoice();
+      return;
+    }
+    void this.recordDrawerVoice('batch');
+  },
+
+  stopDrawerVoice() {
+    if (this.data.drawerVoicePhase === '准备录音') {
+      this.resetDrawerVoice();
+      return;
+    }
+    if (this.data.drawerVoicePhase !== '录音中' || !this.drawerVoiceCapture) return;
+    this.setData({ drawerVoicePhase: '正在识别' });
+    this.drawerVoiceCapture.stop();
+  },
+
+  async recordDrawerVoice(target: 'row' | 'batch', lineId = '') {
+    const draft = this.draft;
+    if (!draft || this.data.drawerVoicePhase) return;
+    this.resetDrawerVoice();
+    this.setData({ drawerVoiceTarget: target, drawerVoiceLineId: target === 'row' ? lineId : '',
+      drawerVoicePhase: '准备录音', priceDrawerError: '' });
+    try {
+      const capture = startVoiceRecording(() => {
+        if (this.data.drawerVoiceTarget === target) this.setData({ drawerVoicePhase: '录音中' });
+      });
+      this.drawerVoiceCapture = capture;
+      const path = await capture.done;
+      if (this.data.drawerVoiceTarget !== target) return;
+      this.setData({ drawerVoicePhase: '正在识别' });
+      const bytes = await readVoiceFile(path);
+      const result = await transcribeVoice(draft, bytes, agentSession.token, true);
+      if (this.data.drawerVoiceTarget !== target) return;
+      if (result.draftId !== this.draft?.id || result.revision !== this.draft.revision) {
+        this.notify('草稿已更新，请重新说一次单价');
+        return;
+      }
+      this.applyDrawerSpokenPrices(target, lineId, result.text || '');
+    } catch (error) {
+      if (this.data.drawerVoiceTarget !== target) return;
+      if (error instanceof VoicePermissionError || error instanceof VoiceFileError ||
+        (error instanceof WorkspaceError && error.status < 500)) this.notify(error.message);
+      else this.notify('语音没听清，请重新说一次单价');
+    } finally {
+      if (this.data.drawerVoiceTarget === target) {
+        this.drawerVoiceCapture = null;
+        this.setData({ drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '' });
+      }
+    }
+  },
+
+  applyDrawerSpokenPrices(target: 'row' | 'batch', lineId: string, text: string) {
+    const spoken = text.trim();
+    if (target === 'row') {
+      const price = parseSingleSpokenPrice(spoken);
+      if (!price) {
+        this.notify(`没听清单价${spoken ? `：${spoken}` : ''}，请再报一次数字`);
+        return;
+      }
+      if (!this.fillDrawerPrices([{ lineId, price }])) return;
+      this.notify('已填入这一行，核对后点「保存价格」');
+      return;
+    }
+    const fills = parseBatchSpokenPrices(spoken,
+      this.data.priceDrawerRows.map(row => ({ lineId: row.lineId, productName: row.productName })));
+    if (!fills.length || !this.fillDrawerPrices(fills)) {
+      this.notify(`没听清单价${spoken ? `：${spoken}` : ''}，可点单行麦克风直报数字`);
+      return;
+    }
+    this.notify(`已填入 ${fills.length} 样单价，核对后点「保存价格」`);
+  },
+
+  fillDrawerPrices(fills: { lineId: string; price: string }[]): boolean {
+    const values = new Map(fills.map(fill => [fill.lineId, fill.price]));
+    const priceFlash: Record<string, boolean> = { ...this.data.priceFlash };
+    let filled = 0;
+    const priceDrawerRows = this.data.priceDrawerRows.map(row => {
+      const price = values.get(row.lineId);
+      if (price === undefined) return row;
+      filled += 1;
+      priceFlash[row.lineId] = true;
+      return { ...row, price };
+    });
+    if (!filled) return false;
+    if (this.drawerHighlightTimer !== null) clearTimeout(this.drawerHighlightTimer);
+    this.setData({ priceDrawerFocusId: '', priceDrawerRows, priceFlash,
+      priceDrawerDirty: Boolean(this.priceDrawerCustomers(priceDrawerRows)) });
+    this.drawerHighlightTimer = setTimeout(() => {
+      this.drawerHighlightTimer = null;
+      if (Object.keys(this.data.priceFlash).length) this.setData({ priceFlash: {} });
+    }, 1600);
+    return true;
   },
 
   validatePriceDrawer(rows: PriceDrawerRow[]): string {
@@ -1618,8 +1932,11 @@ Page({
       try {
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
         await this.reload();
+        if (this.drawerHighlightTimer !== null) clearTimeout(this.drawerHighlightTimer);
+        this.drawerHighlightTimer = null;
         const nextRows = this.buildPriceRows();
-        this.setData({ priceDrawerRows: nextRows, priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '' });
+        this.setData({ priceDrawerRows: nextRows, priceDrawerDirty: false, priceDrawerError: '',
+          priceDrawerFocusId: '', priceFlash: {} });
         if (typeof wx.showToast === 'function') wx.showToast({ title: '已保存修改', icon: 'success' });
       } catch (error) {
         if (error instanceof WorkspaceError && error.code === 'draft_confirmed') {

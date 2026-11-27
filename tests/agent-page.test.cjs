@@ -1305,6 +1305,10 @@ test('6.5-2 tags draft and preview lines with price source, a discontinued flag 
     priceSource: 'catalog', catalogStatus: 'discontinued', priceHint: '已下架，请核实库存' });
   customer.items.push({ ...base, id: 'line-spoken', product: '馄饨', quantity: '3', unit: '袋', price: '15',
     priceSource: 'spoken', catalogStatus: 'active', priceHint: null });
+  customer.items.push({ ...base, id: 'line-customer', product: '牛肉', quantity: '1', unit: '箱', price: '180',
+    priceSource: 'customer_price', catalogStatus: 'active', priceHint: null });
+  customer.items.push({ ...base, id: 'line-manual', product: '羊肉', quantity: '1', unit: '箱', price: '90',
+    priceSource: 'manual', catalogStatus: 'active', priceHint: null });
   const { page, event, setTurns } = setup(t, draft);
   const preview = { ...previewTrip(draft, true), previewId: 'pre-1', draftId: draft.id, revision: draft.revision, choices: [null] };
   setTurns([{ id: 'preview-turn', text: '生成送货单', materialIds: [], status: 'completed', revision: draft.revision,
@@ -1317,7 +1321,7 @@ test('6.5-2 tags draft and preview lines with price source, a discontinued flag 
   assert.equal(lines[0].priceSourceLabel, '熟客价');
   assert.equal(lines[0].discontinued, false);
   assert.equal(lines[0].catalogHint, '');
-  assert.equal(lines[1].priceSourceLabel, '库内价');
+  assert.equal(lines[1].priceSourceLabel, '原价');
   assert.equal(lines[1].priceSource, 'catalog');
   assert.equal(lines[1].discontinued, true);
   assert.equal(lines[1].catalogHint, '库里只有散价 ¥6，没箱价');
@@ -1325,14 +1329,20 @@ test('6.5-2 tags draft and preview lines with price source, a discontinued flag 
   assert.equal(lines[2].catalogHint, '', '黄牌已表达的下架文案不重复刷出');
   assert.equal(lines[3].priceSourceLabel, '');
   assert.equal(lines[3].discontinued, false);
+  assert.equal(lines[4].priceSourceLabel, '熟客价');
+  assert.equal(lines[4].priceSource, 'customer_price');
+  assert.equal(lines[5].priceSourceLabel, '手改价');
+  assert.equal(lines[5].priceSource, 'manual');
 
   const items = page.data.turns[0].preview.customers[0].items;
   assert.equal(items[0].priceSourceLabel, '熟客价');
-  assert.equal(items[1].priceSourceLabel, '库内价');
+  assert.equal(items[1].priceSourceLabel, '原价');
   assert.equal(items[1].discontinued, true);
   assert.equal(items[1].catalogHint, '库里只有散价 ¥6，没箱价');
   assert.equal(items[2].catalogHint, '');
   assert.equal(items[3].priceSourceLabel, '');
+  assert.equal(items[4].priceSourceLabel, '熟客价');
+  assert.equal(items[5].priceSourceLabel, '手改价');
 
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   for (const token of ['price-tag-history', 'price-tag-catalog', 'warn-tag', '已下架']) {
@@ -3555,3 +3565,234 @@ async function until(predicate) {
   }
   assert.fail('等待上传或缩略图完成超时');
 }
+
+// ---- 7.1-4 结构化待办与熟客价 ----
+
+function todoDraft() {
+  const draft = order();
+  const customer = draft.customers[0];
+  const base = { ...customer.items[0], brand: '', specification: '', priceSource: 'catalog',
+    catalogStatus: 'active', priceHint: null };
+  customer.items = [
+    ...['开花肠', '虾丸', '鱼丸', '蟹棒'].map((product, index) => ({
+      ...base, id: `line-u${index + 1}`, product, quantity: '2', unit: '箱', price: '10' })),
+    { ...base, id: 'line-qty', product: '牛肉丸', quantity: '1', unit: '箱', price: '10' },
+    { ...base, id: 'line-price-a', product: '鸭血', quantity: '2', unit: '盒', price: null },
+    { ...base, id: 'line-price-b', product: '豆皮', quantity: '1', unit: '袋', price: null },
+  ];
+  return draft;
+}
+
+test('7.1-4 builds a structured latest-turn todo checklist and clears each group after a real fix', async t => {
+  const draft = todoDraft();
+  const { page, event, handle, setDraft, setTurns } = setup(t, draft);
+  // 先给 setup 一张能算预览的草稿，再制造缺单位、缺数量，避免测试夹具本身不合法。
+  draft.customers[0].items.forEach(item => { if (item.id.startsWith('line-u')) item.unit = ''; });
+  draft.customers[0].items.find(item => item.id === 'line-qty').quantity = '';
+  const toasts = [];
+  const puts = [];
+  let current = draft;
+  global.wx.showToast = spec => toasts.push(spec);
+  const baseTurn = (revision, events) => ({ id: 'todo-turn', text: '老王开花肠两袋', materialIds: [],
+    revision, status: 'completed', events });
+  const questions = event('questions', { questions: [
+    { customer: '老王', text: '开花肠是改成 2 袋，还是加上 2 袋？', options: ['改成 2 袋', '加上 2 袋'] },
+    { customer: '老王', text: '开花肠：请补齐单位、有效数量（正整数）', options: [] },
+  ] });
+  let turn = baseTurn(draft.revision, [questions,
+    event('end', { status: 'completed', text: '还有缺项', revision: draft.revision })]);
+  setTurns([turn]);
+  handle(request => {
+    if (request.path === `/drafts/${draft.id}`) {
+      puts.push(request.data);
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+
+  assert.deepEqual(page.data.todoChecklist.map(group => group.key), ['missingUnit', 'missingQuantity', 'pendingPrice']);
+  assert.deepEqual(page.data.todoChecklist.map(group => group.count), [4, 1, 2]);
+  assert.equal(page.data.todoChecklist[0].visible.length, 3, '默认只展示前 3 样');
+  assert.equal(page.data.todoChecklist[0].moreCount, 1);
+  assert.equal(page.data.todoTurnId, 'todo-turn');
+  assert.equal(page.data.todoTotalCount, 7);
+  assert.equal(page.data.turns[0].questions.length, 1, '纯字段缺项长文本由清单卡承接，不再重复渲染');
+  assert.deepEqual(page.data.turns[0].questions[0].options, ['改成 2 袋', '加上 2 袋']);
+  assert.equal(page.data.turns[0].questions[0].text.includes('草稿里已有同款'), false);
+
+  page.toggleTodoGroup(tap({ key: 'missingUnit' }));
+  assert.equal(page.data.todoChecklist[0].expanded, true);
+  assert.equal(page.data.todoChecklist[0].visible.length, 4, '展开后显示全部 4 样');
+  page.toggleTodoGroup(tap({ key: 'missingUnit' }));
+  assert.equal(page.data.todoChecklist[0].expanded, false);
+  assert.equal(page.data.todoChecklist[0].visible.length, 3, '收起后回到前 3 样');
+
+  await page.batchSetMissingUnit(tap({ unit: '袋' }));
+  assert.equal(puts.length, 1);
+  assert.ok(puts[0].requestId);
+  assert.equal(puts[0].revision, draft.revision);
+  assert.deepEqual(puts[0].customers[0].items.filter(item => item.id.startsWith('line-u'))
+    .map(item => item.unit), ['袋', '袋', '袋', '袋'], '只补齐缺单位行');
+  assert.equal(puts[0].customers[0].items.find(item => item.id === 'line-qty').unit, '箱');
+  assert.deepEqual(page.data.todoChecklist.map(group => group.key), ['missingQuantity', 'pendingPrice']);
+  assert.equal(page.data.todoTurnId, 'todo-turn', '修完一项后清单仍留在本轮继续处理剩余项');
+  assert.deepEqual(toasts.at(-1), { title: '已将 4 样按「袋」补齐', icon: 'none' });
+
+  page.openOrderSheetToLine(tap({ line: 'line-qty', tab: 'all' }));
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetTab, 'all');
+  assert.equal(page.data.editingLineId, 'line-qty');
+  assert.equal(page.data.lineEdit.quantity, '');
+  page.editLineField({ ...tap({ field: 'quantity' }), detail: { value: '3' } });
+  await page.saveLineEdit();
+  assert.equal(puts.length, 2);
+  assert.equal(puts[1].customers[0].items.find(item => item.id === 'line-qty').quantity, '3');
+  assert.equal(page.data.editingLineId, '');
+  assert.deepEqual(page.data.todoChecklist.map(group => group.key), ['pendingPrice']);
+  assert.equal(page.data.todoTotalCount, 2);
+  assert.equal(toasts.at(-1).title, '已保存这一行');
+});
+
+test('7.1-4 compares catalog and customer prices, dismisses the guide, and saves or restores regular prices', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  Object.assign(customer, { partyId: 'party-1' });
+  Object.assign(customer.items[0], { id: 'line-dumpling', product: '水饺', quantity: '2', unit: '箱', price: '180',
+    priceSource: 'customer_history', catalogStatus: 'active', catalogVariantId: 'v-dumpling', priceHint: null });
+  customer.items.push({ ...customer.items[0], id: 'line-duck', product: '鸭血', quantity: '2', unit: '盒',
+    price: '6', priceSource: 'catalog', catalogVariantId: 'v-duck' });
+  const { page, event, handle, setDraft, setTurns } = setup(t, draft);
+  const posts = [];
+  const toasts = [];
+  const store = {};
+  let current = draft;
+  let turn = { id: 'priced-turn', text: '老王两箱水饺', materialIds: [], revision: draft.revision,
+    status: 'completed', events: [event('end', { status: 'completed', text: '已记上', revision: draft.revision })] };
+  setTurns([turn]);
+  global.wx.showToast = spec => toasts.push(spec);
+  global.wx.getStorageSync = key => store[key];
+  global.wx.setStorageSync = (key, value) => { store[key] = value; };
+  const catalogPrices = () => [
+    { draftCustomerId: customer.id, lineId: 'line-dumpling', variantId: 'v-dumpling', priceCents: 19000,
+      unit: '箱', status: 'active' },
+    { draftCustomerId: customer.id, lineId: 'line-duck', variantId: 'v-duck', priceCents: 600,
+      unit: '盒', status: 'active' },
+  ];
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({ draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [{ id: 'party-1', name: '老王' }], mentions: [], prices: [], catalogChoices: [],
+        catalogPrices: catalogPrices() });
+      return true;
+    }
+    if (request.path === '/agent/customer-price') {
+      posts.push(request.data);
+      const source = request.data.rememberRegular ? 'customer_price'
+        : request.data.forgetRegular ? 'catalog' : 'manual';
+      const price = (request.data.unitPriceCents / 100).toFixed(2);
+      current = { ...current, revision: current.revision + 1, customers: current.customers.map(entry => ({
+        ...entry, items: entry.items.map(item => item.id === request.data.lineId
+          ? { ...item, price, priceSource: source } : item) })) };
+      setDraft(current);
+      turn = { ...turn, revision: current.revision,
+        events: [event('end', { status: 'completed', text: '已记上', revision: current.revision })] };
+      setTurns([turn]);
+      request.ok({ revision: current.revision, remembered: request.data.rememberRegular, priceUpdates: [] });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+
+  const lines = page.data.draftSummary.customers[0].lines;
+  assert.equal(lines[0].catalogPriceCents, 19000);
+  assert.equal(lines[0].catalogPriceLabel, '原价 ¥190.00');
+  assert.equal(lines[0].showStrikeOriginal, true, '熟客价与原价不同时展示划线原价');
+  assert.equal(lines[0].priceTagClass, 'price-tag-history');
+  assert.equal(lines[1].showStrikeOriginal, false);
+  assert.equal(lines[1].priceSourceLabel, '原价');
+  assert.equal(lines[1].priceTagClass, 'price-tag-catalog');
+  assert.equal(page.data.showPriceGuide, true);
+
+  page.dismissPriceGuide();
+  assert.equal(page.data.showPriceGuide, false);
+  assert.equal(store['dispatch-ux-71-price-guide-dismissed'], true, '轻引导关闭后持久化');
+
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openPriceEditSheet(tap({ line: 'line-dumpling', customer: customer.id }));
+  assert.equal(page.data.priceEditSheet.partyId, 'party-1');
+  assert.equal(page.data.priceEditSheet.catalogPriceCents, 19000);
+  assert.equal(page.data.priceEditSheet.remember, false);
+  page.togglePriceModalRemember();
+  assert.equal(page.data.priceEditSheet.remember, true);
+  page.editPriceModalInput({ detail: { value: '175' } });
+  await page.savePriceEditSheet();
+  assert.equal(posts.length, 1);
+  assert.equal(posts[0].unitPriceCents, 17500);
+  assert.equal(posts[0].rememberRegular, true);
+  assert.equal(posts[0].forgetRegular, false);
+  assert.equal(posts[0].draftCustomerId, customer.id);
+  assert.equal(posts[0].lineId, 'line-dumpling');
+  assert.ok(posts[0].requestId);
+  assert.equal(page.data.priceEditSheet, null);
+  assert.equal(toasts.at(-1).title, '已保存并记住熟客价');
+
+  page.openPriceEditSheet(tap({ line: 'line-dumpling' }));
+  assert.equal(page.data.priceEditSheet.remember, true, '已是熟客价时允许取消勾选');
+  page.restoreCatalogPriceInSheet();
+  assert.equal(page.data.priceEditSheet.price, '190.00');
+  assert.equal(page.data.priceEditSheet.remember, false);
+  assert.equal(page.data.priceEditSheet.forgetRegular, true);
+  await page.savePriceEditSheet();
+  assert.equal(posts.length, 2);
+  assert.equal(posts[1].unitPriceCents, 19000);
+  assert.equal(posts[1].rememberRegular, false);
+  assert.equal(posts[1].forgetRegular, true);
+  assert.equal(toasts.at(-1).title, '已恢复库内原价');
+});
+
+test('7.1-4 never offers to remember a regular price for an unlinked customer', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  Object.assign(customer.items[0], { id: 'line-loose', price: '180', priceSource: 'customer_history' });
+  const { page } = setup(t, draft);
+  await page.onShow();
+  await page.login();
+  page.openPriceEditSheet(tap({ line: 'line-loose', customer: customer.id }));
+  assert.equal(page.data.priceEditSheet.partyId, null);
+  assert.equal(page.data.priceEditSheet.remember, false);
+  page.togglePriceModalRemember();
+  assert.equal(page.data.priceEditSheet.remember, false, '未关联熟客时不允许勾选记住熟客价');
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('先关联熟客或出单建档后，即可记住该店熟客价'));
+});
+
+test('7.1-4 keeps the cold-chain v2.0 baseline and removes the old long todo text wall', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const agentWxml = read('pages/agent/index.wxml');
+  const agentWxss = read('pages/agent/index.wxss');
+  const emoji = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{26FF}\u{FE0F}]/u;
+  assert.equal(agentWxml.includes('size="mini"'), false);
+  assert.equal(agentWxml.includes('cover-view'), false);
+  assert.equal(emoji.test(agentWxml) || emoji.test(agentWxss), false);
+  const wxssNoComments = agentWxss.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 *');
+  for (const token of ['todoChecklist', 'batchSetMissingUnit', 'openOrderSheetToLine', 'openPriceEditSheet',
+    'price-tag-manual', '原价已默认带出 · 点任意单价可改熟客价并记住', '货品库挂牌原价',
+    '记住为「{{priceEditSheetRender.customerName}}」的熟客价', '保存单价', '保存这一行',
+    '点一下开始说', '点一下结束']) {
+    assert.ok(agentWxml.includes(token), `缺少 7.1-4 结构 ${token}`);
+  }
+  for (const token of ['.todo-card', '.price-guide', '.line-edit', '.price-edit-panel', '.price-edit-input']) {
+    assert.ok(agentWxss.includes(token), `缺少 7.1-4 样式 ${token}`);
+  }
+  for (const banned of ['手动填表', '手动改单', '库内价']) {
+    assert.equal(agentWxml.includes(banned), false, `助手页不得再出现 ${banned}`);
+  }
+});

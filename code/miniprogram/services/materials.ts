@@ -1,6 +1,10 @@
 import { Material, materialChunkBytes, materialDigestPattern, materialMaxBytes, MaterialSource } from '../core/materials';
 import { isObject } from '../core/orders';
 import { workspaceRequest } from './workspace';
+import { apiOrigin } from './workspace-config';
+
+// 缩略图只放内存：退出登录或换账号时清空，避免把上一账号的图片临时路径串给下一个会话。
+const previewCache = new Map<string, string>();
 
 const manifestKey = 'dispatch-s5-material-outbox';
 const localId = /^order-[0-9]+-[0-9]+-[a-z0-9]{1,6}$/;
@@ -48,6 +52,52 @@ export function chooseMaterial(album: boolean): Promise<{ path: string; name: st
       const file = tempFiles[0];
       resolve(file ? { path: file.path, name: file.name } : null);
     }, fail });
+  });
+}
+
+export function chooseMaterials(album: boolean, maxCount = 9): Promise<{ path: string; name: string }[]> {
+  const limit = Math.max(1, Math.min(9, Math.trunc(Number(maxCount)) || 1));
+  return new Promise((resolve, reject) => {
+    const fail = ({ errMsg }: { errMsg: string }) => {
+      if (/cancel/i.test(errMsg)) resolve([]);
+      else reject(new Error('无法选择文件，请检查权限后重试'));
+    };
+    if (album) {
+      wx.chooseMedia({ count: limit, mediaType: ['image'], sourceType: ['album'], sizeType: ['original'],
+        success: ({ tempFiles }) => resolve((tempFiles ?? []).map((image, index) => {
+          const suffix = /\.[a-z0-9]+$/i.exec(image.tempFilePath ?? '')?.[0];
+          return { path: image.tempFilePath, name: `相册图片${index + 1}${suffix ?? '.jpg'}` };
+        })), fail });
+      return;
+    }
+    wx.chooseMessageFile({ count: limit, type: 'image',
+      success: ({ tempFiles }) => resolve((tempFiles ?? []).map(file => ({ path: file.path, name: file.name }))), fail });
+  });
+}
+
+export function clearMaterialPreviewCache() {
+  previewCache.clear();
+}
+
+export function downloadMaterialPreview(id: string, token: string): Promise<string> {
+  if (!id || !token) return Promise.reject(new Error('缺少图片凭证，请重新登录'));
+  const key = `${token}:${id}`;
+  const cached = previewCache.get(key);
+  if (cached) return Promise.resolve(cached);
+  return new Promise((resolve, reject) => {
+    wx.downloadFile({
+      url: `${apiOrigin}/v1/materials/${encodeURIComponent(id)}/content`,
+      header: { Authorization: `Bearer ${token}` },
+      success: ({ statusCode, tempFilePath }) => {
+        if (statusCode !== 200 || !tempFilePath) {
+          reject(new Error('图片加载失败，请稍后重试'));
+          return;
+        }
+        previewCache.set(key, tempFilePath);
+        resolve(tempFilePath);
+      },
+      fail: () => reject(new Error('图片加载失败，请检查网络后重试')),
+    });
   });
 }
 

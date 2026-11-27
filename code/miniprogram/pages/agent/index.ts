@@ -7,15 +7,18 @@ import { textOrderLimit, textOrderQuestions } from '../../core/text-order';
 import type { TripDraft, TripPreview } from '../../core/trips';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import { newId } from '../../services/ids';
-import { chooseMaterial, forgetStaged, materialInfo, sameMaterial, stagedMaterials, stageMaterial,
-  transferMaterial } from '../../services/materials';
+import { chooseMaterial, chooseMaterials, clearMaterialPreviewCache, downloadMaterialPreview, forgetStaged,
+  materialInfo, sameMaterial, stagedMaterials, stageMaterial, transferMaterial } from '../../services/materials';
 import { readVoiceFile, startVoiceRecording, transcribeVoice, VoiceFileError } from '../../services/voice';
 import { revokeSession, wechatCode, WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage, catalogHintText, catalogReferencePrices, lineMetaLabel, lineNameOnly, priceSourceLabel, productLabel, tripView } from '../order-view';
 
 type Conversation = { draft: TripDraft; draftConfirmed: boolean; confirmedPreviewId?: string | null; turns: AgentTurn[]; delivery?: DeliveryProgress | null };
 type PollResult = { status: AgentStatus; events: AgentEvent[] };
-type Attachment = { id: string; name: string };
+type Attachment = { id: string; name: string; thumbPath?: string };
+type UploadQueueItem = { localId: string; name: string; localPath: string; progress: number;
+  status: 'uploading' | 'failed'; error?: string; source?: MaterialSource; materialId?: string };
+type PictureView = { id: string; label: string; thumbPath: string };
 type VoiceFile = { draft: TripDraft; path: string };
 type AgentMemory = { draftId: string; revision: number; confirmed: boolean; customers: { id: string; name: string }[];
   mentions: { draftCustomerId: string; resolution: CustomerMention }[]; prices: DraftPriceSuggestion[];
@@ -59,7 +62,12 @@ const priceConflicts = ['draft_changed', 'draft_confirmed', 'draft_not_found', '
   'price_suggestion_changed', 'price_not_suggested'];
 const catalogConflicts = ['draft_changed', 'draft_confirmed', 'draft_not_found', 'agent_busy',
   'catalog_choice_changed', 'draft_line_not_found'];
-const imageLimit = 4;
+const imageLimit = 9;
+const uploadConcurrency = 3;
+// 模型不可用时才提示「我的」页应急表单；普通业务报错不引导离开对话。
+const modelUnavailableCodes = ['agent_model_unavailable', 'image_model_unavailable', 'voice_model_unavailable',
+  'text_model_unavailable'];
+const samplePrompts = ['“把缺单位的全按袋”', '“老王的虾丸改成180”', '“看看还差什么没填”'];
 
 // 只用于展示判断，规则与 core/memory 的 normalizeMemoryText 保持一致。
 function sameName(left: string, right: string): boolean {
@@ -113,12 +121,13 @@ const stepIcon: Record<StepState, string> = { pending: '○', running: '', done:
 type StepView = PlanStep & { state: StepState; result?: string };
 
 function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boolean, latestPreview: boolean, confirmedPreviewId: string,
-  delivery: DeliveryProgress | null, draft: TripDraft | null) {
+  delivery: DeliveryProgress | null, draft: TripDraft | null, thumbs: Record<string, string>) {
   let plan: PlanStep[] = [];
   const progress = new Map<string, StepView>();
   const changes: string[] = [];
   let undone = false;
   let end: Extract<AgentEvent, { kind: 'end' }>['payload'] | undefined;
+  let endCode = '';
   let preview: Extract<AgentEvent, { kind: 'preview' }>['payload']['preview'] | undefined;
   let questions: Question[] = [];
   let proposal: DeliveryProposal | undefined;
@@ -135,7 +144,12 @@ function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boole
       progress.set(String(step), { id: String(step), text, state: done ? 'done' : 'running' });
     }
     if (event.kind === 'preview') preview = event.payload.preview;
-    if (event.kind === 'end') end = event.payload;
+    if (event.kind === 'end') {
+      end = event.payload;
+      // 服务端在结束事件里带上 errorCode，但旧客户端类型没声明，按未知字段安全读取。
+      const code = (event.payload as unknown as { errorCode?: unknown }).errorCode;
+      endCode = typeof code === 'string' ? code : '';
+    }
     if (event.kind === 'change') changes.push(...event.payload.lines);
     if (event.kind === 'undo') undone = true;
     if (event.kind === 'questions') questions = event.payload.questions;
@@ -205,7 +219,12 @@ function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boole
     else if (turn.status === 'failed' || turn.status === 'interrupted') summaryText = '这一步没跑完，可以把原消息放回输入框重试';
   }
   const showChangeList = Boolean(changes.length) && turn.status !== 'running';
-  return { id: turn.id, text: turn.text, pictures: turn.materialIds.length, checklist, questions: questionViews, changes, undone, issued, links, showChoices,
+  const materialIds = turn.materialIds ?? [];
+  const pictureItems: PictureView[] = materialIds.map((id, index) =>
+    ({ id, label: `图 ${index + 1}`, thumbPath: thumbs[id] ?? '' }));
+  const modelUnavailable = turn.status === 'failed' && modelUnavailableCodes.includes(endCode);
+  return { id: turn.id, text: turn.text, pictures: materialIds.length, materialIds, pictureItems, modelUnavailable,
+    checklist, questions: questionViews, changes, undone, issued, links, showChoices,
     status: turn.status, runningStepText, summaryText, showChangeList,
     reply: changes.length && end?.text === '草稿已更新。' ? '' : end?.text ?? '',
     elapsed: end?.elapsedMs === undefined ? '' : `用时 ${Math.max(1, Math.round(end.elapsedMs / 1000))} 秒`,
@@ -302,8 +321,10 @@ function applyNavTitle(title: string) {
 Page({
   data: {
     signedIn: false, busy: false, polling: false, confirmed: false, error: '', text: '', textOrderLimit,
+    greetingName: '老板', samplePrompts,
     authGate: '' as '' | 'activation' | 'disabled', activationCode: '', disabledMessage: '',
-    turns: [] as ReturnType<typeof view>[], attachments: [] as Attachment[], pendingMaterial: '', uploadLabel: '',
+    turns: [] as ReturnType<typeof view>[], attachments: [] as Attachment[], uploadQueue: [] as UploadQueueItem[],
+    materialThumbs: {} as Record<string, string>, pendingMaterial: '', uploadLabel: '',
     draftsAvailable: false, scrollTo: '', voicePhase: '', voiceRetry: false, inputMode: 'text' as 'text' | 'voice',
     readyImages: [] as Attachment[], uploadRows: [] as (MaterialSource & { id?: string; local: boolean })[],
     draftSummary: null as ReturnType<typeof draftSummary> | null, issuedCard: false, revokeFailed: false,
@@ -338,6 +359,16 @@ Page({
   discardVoice: false,
   pauseUpload: false,
   retiredToken: '',
+  uploadSequence: 0,
+  activeUploads: new Set<string>(),
+  thumbPromises: new Map<string, Promise<string | undefined>>(),
+  thumbFailures: new Set<string>(),
+  thumbLoading: false,
+
+  syncGreeting() {
+    const greetingName = (agentSession.remarkName ?? '').trim() || '老板';
+    if (this.data.greetingName !== greetingName) this.setData({ greetingName });
+  },
 
   onShow(): Promise<void> | undefined {
     this.visible = true;
@@ -352,6 +383,7 @@ Page({
       return;
     }
     this.setData({ signedIn: true, authGate: '', activationCode: '', disabledMessage: '' });
+    this.syncGreeting();
     if (!this.data.busy) return this.run(() => this.reload());
   },
 
@@ -388,6 +420,11 @@ Page({
     this.stopPolling();
     this.clearSheetTimers();
     clearAgentSession();
+    clearMaterialPreviewCache();
+    this.activeUploads.clear();
+    this.thumbPromises.clear();
+    this.thumbFailures.clear();
+    this.thumbLoading = false;
     this.draft = null;
     this.turns = [];
     this.pending.clear();
@@ -397,7 +434,8 @@ Page({
     this.delivery = null;
     this.memory = null;
     this.setData({ signedIn: false, busy: false, polling: false, confirmed: false, draftsAvailable: false,
-      error: '', text: '', turns: [], attachments: [], readyImages: [], uploadRows: [], pendingMaterial: '',
+      error: '', text: '', turns: [], attachments: [], uploadQueue: [], materialThumbs: {}, greetingName: '老板',
+      readyImages: [], uploadRows: [], pendingMaterial: '',
       authGate: '', activationCode: '', disabledMessage: '',
       scrollTo: '', draftSummary: null, deliverySummary: null, navTitle: '录单助手', focusInput: false,
       issuedCard: false, voiceRetry: false, inputMode: 'text', revokeFailed: !!this.retiredToken,
@@ -462,6 +500,7 @@ Page({
       agentSession.remarkName = result.remarkName ?? '';
       agentSession.disabledMessage = '';
       this.setData({ signedIn: true, authGate: '', activationCode: '', disabledMessage: '', error: '' });
+      this.syncGreeting();
       await this.reload();
     });
   },
@@ -512,6 +551,7 @@ Page({
       agentSession.remarkName = result.remarkName ?? '';
       agentSession.disabledMessage = '';
       this.setData({ signedIn: true, authGate: '', activationCode: '', disabledMessage: '', error: '' });
+      this.syncGreeting();
       await this.reload();
     });
   },
@@ -535,6 +575,7 @@ Page({
   async reload(scrollToLatest?: boolean): Promise<void> {
     const token = agentSession.token;
     if (!token) return;
+    this.syncGreeting();
     const generation = this.generation;
     const { draft, draftConfirmed, confirmedPreviewId, turns, delivery } = await workspaceRequest<Conversation>('GET', '/agent/conversation', token);
     if (generation !== this.generation || token !== agentSession.token) return;
@@ -555,7 +596,7 @@ Page({
       this.clearSheetTimers();
     }
     this.setData({ confirmed: draftConfirmed, draftsAvailable: true, polling: !!active,
-      ...(changedMode || !sameTrip ? { text: '', attachments: [], readyImages: [], uploadRows: [],
+      ...(changedMode || !sameTrip ? { text: '', attachments: [], uploadQueue: [], materialThumbs: {}, readyImages: [], uploadRows: [],
         pendingMaterial: '', voiceRetry: false, inputMode: 'text', voiceCorrectionHint: '',
         orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
         orderSheetScrollTop: 0, customerSheet: null, customerSheetRender: null,
@@ -629,7 +670,8 @@ Page({
       if (hint.adoptable) adoptableCount += 1;
     }
     const turns = this.turns.map((turn, index) => view(turn, revision, this.data.confirmed,
-      index === this.turns.length - 1, preview?.id === turn.id, this.confirmedPreviewId, this.delivery, this.draft));
+      index === this.turns.length - 1, preview?.id === turn.id, this.confirmedPreviewId, this.delivery, this.draft,
+      this.data.materialThumbs));
     const recent = turns[turns.length - 1];
     const deliverySummary = this.delivery ? deliverySummaryView(this.delivery) : null;
     const draftInfo = !this.data.confirmed && this.draft
@@ -643,6 +685,7 @@ Page({
       catalogChoices, memoryCustomers, quickCustomers });
     if (scrollToLatest) this.setData({ scrollTo: 'latest' });
     applyNavTitle(navTitle);
+    this.loadThumbs();
   },
 
   stopPolling() {
@@ -1170,6 +1213,12 @@ Page({
     this.closeOrderSheet();
   },
 
+  continueWithAgent(): void {
+    this.closeOrderSheet();
+    if (this.data.confirmed) return;
+    this.setData({ inputMode: 'text', focusInput: !this.data.busy, voiceCorrectionHint: '' });
+  },
+
   editPriceDrawerPrice(event: WechatMiniprogram.Input) {
     const lineId = String(event.currentTarget.dataset.line ?? '');
     const priceDrawerRows = this.data.priceDrawerRows.map(row =>
@@ -1361,11 +1410,6 @@ Page({
     });
   },
 
-  openWorkspaceFromSheet(): void {
-    this.closeOrderSheet();
-    this.openWorkspace();
-  },
-
   chooseCatalogVariant(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
     const lineId = String(event.currentTarget.dataset.line ?? '');
     const variantId = String(event.currentTarget.dataset.variant ?? '');
@@ -1459,7 +1503,9 @@ Page({
       this.card('retry');
       this.voiceMeta = null;
       this.setData({ text: turn.text, inputMode: 'text', focusInput: true, voiceCorrectionHint: '',
-        attachments: turn.materialIds.map((id, index) => ({ id, name: `图片 ${index + 1}` })) });
+        attachments: turn.materialIds.map((id, index) => ({ id, name: `图片 ${index + 1}`,
+          thumbPath: this.data.materialThumbs[id] })) });
+      this.loadThumbs();
     };
     if (this.data.text.trim() || this.data.attachments.length) {
       if (typeof wx.showModal === 'function') {
@@ -1567,12 +1613,12 @@ Page({
   openImageMenu(): void {
     const draft = this.draft;
     if (!draft || this.data.confirmed || this.data.busy || this.data.polling || !this.data.draftsAvailable ||
-      this.data.attachments.length >= imageLimit) return;
+      this.data.attachments.length + this.data.uploadQueue.length >= imageLimit) return;
     wx.showActionSheet({
       itemList: ['从微信聊天选图', '从手机相册选图'],
       success: ({ tapIndex }) => {
-        if (tapIndex === 0) void this.pickAndUpload(false);
-        else if (tapIndex === 1) void this.pickAndUpload(true);
+        if (tapIndex === 0) void this.pickImages(false);
+        else if (tapIndex === 1) void this.pickImages(true);
       },
       fail: () => {},
     });
@@ -1586,7 +1632,7 @@ Page({
   pickAndUpload(album: boolean, key?: string): Promise<void> | undefined {
     const draft = this.draft;
     if (!draft || this.data.confirmed || this.data.busy || this.data.polling || !this.data.draftsAvailable ||
-      this.data.attachments.length >= imageLimit) return;
+      this.data.attachments.length + this.data.uploadQueue.length >= imageLimit) return;
     return this.run(async () => {
       const linked = this.data.uploadRows.find(row => row.requestId === key);
       const file = await chooseMaterial(album);
@@ -1597,6 +1643,200 @@ Page({
       const source = linked ?? { ...info, requestId: newId(), draftId: draft.id, revision: draft.revision, name: file.name };
       await stageMaterial(source, file.path);
       await this.upload(source, linked?.id);
+    });
+  },
+
+  pickImages(album: boolean): Promise<void> | undefined {
+    const draft = this.draft;
+    if (!draft || this.data.confirmed || this.data.busy || this.data.polling || !this.data.draftsAvailable) return;
+    const remaining = imageLimit - this.data.attachments.length - this.data.uploadQueue.length;
+    if (remaining <= 0) {
+      this.notify(`一次最多 ${imageLimit} 张`);
+      return;
+    }
+    return this.run(async () => {
+      const files = await chooseMaterials(album, remaining);
+      if (!files.length) return;
+      const images = files.filter(file => materialImagePattern.test(file.name)).slice(0, remaining);
+      if (!images.length) throw new Error('请选择 JPG、PNG、WebP 或 HEIC 图片。');
+      if (images.length < files.length) this.notify('已跳过不支持的文件');
+      const items: UploadQueueItem[] = images.map((file, index) => ({
+        localId: `upload-${Date.now()}-${this.uploadSequence++}-${index}`,
+        name: file.name, localPath: file.path, progress: 0, status: 'uploading' as const,
+      }));
+      this.setData({ uploadQueue: [...this.data.uploadQueue, ...items].slice(0, imageLimit) });
+      void this.drainUploads();
+    });
+  },
+
+  async drainUploads(): Promise<void> {
+    const pending = this.data.uploadQueue.filter(item => item.status === 'uploading' && !this.activeUploads.has(item.localId));
+    if (!pending.length) return;
+    for (const item of pending) this.activeUploads.add(item.localId);
+    let cursor = 0;
+    const worker = async (): Promise<void> => {
+      while (cursor < pending.length) {
+        const item = pending[cursor];
+        cursor += 1;
+        await this.uploadQueueItem(item.localId);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(uploadConcurrency, pending.length) }, () => worker()));
+  },
+
+  async uploadQueueItem(localId: string): Promise<void> {
+    const item = this.data.uploadQueue.find(entry => entry.localId === localId);
+    const draft = this.draft;
+    const token = agentSession.token;
+    if (!item || item.status !== 'uploading' || !draft || !token) return;
+    const generation = this.generation;
+    this.updateQueueItem(localId, { progress: 0, error: '' });
+    try {
+      const info = item.source ? { size: item.source.size, digest: item.source.digest } : await materialInfo(item.localPath);
+      const source = item.source ?? { ...info, requestId: newId(), draftId: draft.id, revision: draft.revision, name: item.name };
+      this.updateQueueItem(localId, { source });
+      await stageMaterial(source, item.localPath);
+      if (generation !== this.generation || token !== agentSession.token) return;
+      const material = await transferMaterial(source, token, progress => {
+        if (generation !== this.generation) return;
+        const percent = progress.size > 0 ? Math.min(100, Math.floor(100 * progress.received / progress.size)) : 0;
+        this.updateQueueItem(localId, { progress: percent, ...(progress.id ? { materialId: progress.id } : {}) });
+      }, () => generation === this.generation && token === agentSession.token, item.materialId);
+      if (!material) return;
+      if (!this.data.uploadQueue.some(entry => entry.localId === localId)) {
+        try { forgetStaged([material]); } catch { /* 本机清理失败不影响结果 */ }
+        return;
+      }
+      try { forgetStaged([material]); } catch { /* 本机清理失败不影响上传结果 */ }
+      this.setData({ materialThumbs: { ...this.data.materialThumbs, [material.id]: item.localPath } });
+      this.removeQueueItem(localId);
+      this.attach({ id: material.id, name: material.name, thumbPath: item.localPath });
+    } catch (error) {
+      if (generation !== this.generation) return;
+      this.updateQueueItem(localId, { status: 'failed', error: errorMessage(error) });
+    } finally {
+      this.activeUploads.delete(localId);
+    }
+  },
+
+  updateQueueItem(localId: string, patch: Partial<UploadQueueItem>) {
+    if (!this.data.uploadQueue.some(entry => entry.localId === localId)) return;
+    this.setData({ uploadQueue: this.data.uploadQueue.map(entry =>
+      entry.localId === localId ? { ...entry, ...patch } : entry) });
+  },
+
+  removeQueueItem(localId: string) {
+    this.setData({ uploadQueue: this.data.uploadQueue.filter(entry => entry.localId !== localId) });
+  },
+
+  retryUploadItem(event: WechatMiniprogram.TouchEvent) {
+    const localId = String(event.currentTarget.dataset.local ?? '');
+    const item = this.data.uploadQueue.find(entry => entry.localId === localId);
+    if (!item || item.status !== 'failed' || this.data.busy) return;
+    this.updateQueueItem(localId, { status: 'uploading', progress: 0, error: '' });
+    return this.uploadQueueItem(localId);
+  },
+
+  removeUploadItem(event: WechatMiniprogram.TouchEvent) {
+    if (this.data.busy) return;
+    const localId = String(event.currentTarget.dataset.local ?? '');
+    const item = this.data.uploadQueue.find(entry => entry.localId === localId);
+    if (!item) return;
+    this.removeQueueItem(localId);
+    if (item.source && typeof wx.getStorageSync === 'function') {
+      try { forgetStaged([item.source]); } catch { /* 清理失败不影响移除 */ }
+    }
+  },
+
+  async ensureThumb(id: string): Promise<string | undefined> {
+    const cached = id ? this.data.materialThumbs[id] : '';
+    if (cached) return cached;
+    const existing = this.thumbPromises.get(id);
+    if (existing) return existing;
+    const token = agentSession.token;
+    if (!id || !token || this.thumbFailures.has(id)) return undefined;
+    const generation = this.generation;
+    const task = downloadMaterialPreview(id, token).then(path => {
+      if (generation !== this.generation || token !== agentSession.token) return undefined;
+      this.setData({ materialThumbs: { ...this.data.materialThumbs, [id]: path },
+        attachments: this.data.attachments.map(item => item.id === id && !item.thumbPath ? { ...item, thumbPath: path } : item) });
+      this.render();
+      return path;
+    }).catch(() => {
+      this.thumbFailures.add(id);
+      return undefined;
+    }).finally(() => {
+      this.thumbPromises.delete(id);
+    });
+    this.thumbPromises.set(id, task);
+    return task;
+  },
+
+  loadThumbs(): void {
+    const token = agentSession.token;
+    if (!token || this.thumbLoading) return;
+    const ids: string[] = [];
+    const collect = (id: string) => {
+      if (!id || this.data.materialThumbs[id] || this.thumbFailures.has(id) || ids.includes(id)) return;
+      ids.push(id);
+    };
+    for (const turn of this.turns) for (const id of turn.materialIds ?? []) collect(id);
+    for (const image of this.data.readyImages) collect(image.id);
+    for (const item of this.data.attachments) if (!item.thumbPath) collect(item.id);
+    const batch = ids.slice(0, 3);
+    if (!batch.length) return;
+    const generation = this.generation;
+    this.thumbLoading = true;
+    void (async () => {
+      for (const id of batch) await this.ensureThumb(id);
+      this.thumbLoading = false;
+      if (generation === this.generation && token === agentSession.token) this.loadThumbs();
+    })();
+  },
+
+  groupPaths(group: string): string[] {
+    const paths: string[] = [];
+    if (group === 'input') {
+      for (const item of this.data.attachments) if (item.thumbPath) paths.push(item.thumbPath);
+      for (const item of this.data.uploadQueue) if (item.localPath) paths.push(item.localPath);
+    } else if (group === 'ready') {
+      for (const item of this.data.readyImages) {
+        const path = this.data.materialThumbs[item.id];
+        if (path) paths.push(path);
+      }
+    } else if (group) {
+      const turn = this.data.turns.find(entry => entry.id === group);
+      for (const picture of turn?.pictureItems ?? []) if (picture.thumbPath) paths.push(picture.thumbPath);
+    }
+    return [...new Set(paths)];
+  },
+
+  openPreview(current: string, paths: string[]) {
+    if (!current || typeof wx.previewImage !== 'function') return;
+    const urls = paths.includes(current) ? paths : [current, ...paths];
+    wx.previewImage({ current, urls });
+  },
+
+  previewThumb(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
+    const { group, id, local } = event.currentTarget.dataset;
+    const key = String(group ?? '');
+    const materialId = String(id ?? '');
+    const known = String(local ?? '') || (materialId ? this.data.materialThumbs[materialId] ?? '' : '');
+    if (known) {
+      this.openPreview(known, this.groupPaths(key));
+      return;
+    }
+    if (!materialId) {
+      this.notify('图片还没加载好，请稍后再点');
+      return;
+    }
+    return this.run(async () => {
+      const path = await this.ensureThumb(materialId);
+      if (!path) {
+        this.notify('图片加载失败，请稍后重试');
+        return;
+      }
+      this.openPreview(path, this.groupPaths(key));
     });
   },
 
@@ -1641,24 +1881,27 @@ Page({
       !this.data.attachments.some(attached => attached.id === item.id)),
       uploadRows: [...remote, ...local.filter(item => item.revision === currentDraft.revision &&
         !current.some(material => material.requestId === item.requestId)).map(item => ({ ...item, local: true }))] });
+    this.loadThumbs();
   },
 
   resumeImage(event: WechatMiniprogram.TouchEvent) {
     const source = this.data.uploadRows.find(row => row.requestId === event.currentTarget.dataset.key);
-    if (this.data.confirmed || this.data.polling || !source?.local || this.data.attachments.length >= imageLimit) return;
+    if (this.data.confirmed || this.data.polling || !source?.local ||
+      this.data.attachments.length + this.data.uploadQueue.length >= imageLimit) return;
     return this.run(() => this.upload(source, source.id));
   },
 
   attach(image: Attachment) {
     if (this.data.attachments.some(item => item.id === image.id) || this.data.attachments.length >= imageLimit) return;
-    this.setData({ attachments: [...this.data.attachments, { id: image.id, name: image.name }],
+    this.setData({ attachments: [...this.data.attachments, { id: image.id, name: image.name, thumbPath: image.thumbPath }],
       readyImages: this.data.readyImages.filter(item => item.id !== image.id) });
+    if (!image.thumbPath) void this.ensureThumb(image.id);
   },
 
   attachReady(event: WechatMiniprogram.TouchEvent) {
     if (this.data.busy || this.data.polling || this.data.confirmed) return;
     const image = this.data.readyImages.find(item => item.id === event.currentTarget.dataset.id);
-    if (image) this.attach(image);
+    if (image) this.attach({ id: image.id, name: image.name, thumbPath: this.data.materialThumbs[image.id] });
   },
 
   removeImage(event: WechatMiniprogram.TouchEvent) {
@@ -1680,6 +1923,22 @@ Page({
   voiceTap() {
     if (this.data.voicePhase === '录音中') this.stopRecording();
     else this.record();
+  },
+
+  startVoiceFromWelcome(): Promise<void> | undefined {
+    if (this.data.busy || this.data.polling || this.data.confirmed || !this.data.draftsAvailable) return;
+    if (this.data.voicePhase === '录音中') return;
+    this.voiceMeta = null;
+    this.setData({ inputMode: 'voice', focusInput: false, voiceCorrectionHint: '' });
+    return this.record();
+  },
+
+  fillSamplePrompt(event: WechatMiniprogram.TouchEvent) {
+    if (this.data.busy || this.data.confirmed) return;
+    const sample = String(event.currentTarget.dataset.sample ?? '').replace(/[“”"]/g, '').trim();
+    if (!sample) return;
+    this.voiceMeta = null;
+    this.setData({ text: sample, inputMode: 'text', focusInput: true, voiceCorrectionHint: '' });
   },
 
   record() {

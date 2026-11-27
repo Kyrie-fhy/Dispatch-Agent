@@ -3296,3 +3296,262 @@ test('UX & Motion: order sheet guards unsaved prices, voice pad explains tap flo
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(profile.data.signedIn, false, '确认后正常退出登录');
 });
+
+// ---- 7.1-3 首屏、多图上传与缩略图 ----
+
+test('7.1-3 removes manual form shortcuts, personalizes the welcome and keeps the voice copy short', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const agentWxml = read('pages/agent/index.wxml');
+  const agentWxss = read('pages/agent/index.wxss');
+  const profileWxml = read('pages/profile/index.wxml');
+  const emoji = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{26FF}\u{FE0F}]/u;
+
+  for (const banned of ['手动填表', '手动改单', 'openWorkspaceFromSheet', 'bindtap="openWorkspace"']) {
+    assert.equal(agentWxml.includes(banned), false, `助手页不得再出现 ${banned}`);
+  }
+  assert.ok(profileWxml.includes('bindtap="openWorkspace"') && profileWxml.includes('打开表单手动改草稿'),
+    '「我的」页保留唯一应急手动表单入口');
+  for (const token of ['点一下开始说', '点一下结束', '嗨！{{greetingName}}，直接传截图，剩下交给我',
+    '批量传订单截图（一次最多 9 张）', '直接说话报单', '继续跟助手说', 'fillSamplePrompt', 'previewThumb',
+    'thumb-strip', 'model-fallback-hint', '模型暂不可用，可去「我的」页用应急表单']) {
+    assert.ok(agentWxml.includes(token), `缺少 7.1-3 结构 ${token}`);
+  }
+  assert.equal(/点一下开始说[（(]/.test(agentWxml), false, '语音按钮文案不得带括号补充');
+  assert.equal(agentWxml.includes('size="mini"'), false, '不得使用 mini 按钮');
+  assert.equal(agentWxml.includes('cover-view'), false, '不得使用 cover-view');
+  assert.equal(emoji.test(agentWxml) || emoji.test(agentWxss), false, '助手页零 Emoji');
+  assert.equal(agentWxml.includes('safe-area-inset-top') || agentWxss.includes('safe-area-inset-top'), false,
+    '页面根节点不得叠加顶部安全区');
+  const wxssNoComments = agentWxss.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 * 选择器');
+});
+
+test('7.1-3 greets by remark name, fills sample prompts and hands the order book back to the agent', async t => {
+  const draft = order();
+  const { page, handle, event } = setup(t, draft);
+  handle(request => {
+    if (request.path === '/session/wechat') {
+      request.ok({ token, remarkName: '老白' }, 201);
+      return true;
+    }
+    if (request.path === '/agent/transcription') {
+      request.ok({ draftId: draft.id, revision: draft.revision, text: '老王两箱水饺' });
+      return true;
+    }
+  });
+  await page.onShow();
+  assert.equal(page.data.greetingName, '老板', '未登录时用通用称呼');
+  await page.login();
+  assert.equal(page.data.greetingName, '老白');
+
+  page.fillSamplePrompt(tap({ sample: '“看看还差什么没填”' }));
+  assert.equal(page.data.text, '看看还差什么没填', '示范语料点按后填入输入框');
+  assert.equal(page.data.inputMode, 'text');
+  assert.equal(page.data.focusInput, true);
+
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(page.data.orderSheetOpen, true);
+  page.continueWithAgent();
+  assert.equal(page.data.orderSheetOpen, false, '「继续跟助手说」关闭订单本');
+  assert.equal(page.data.focusInput, true, '并把焦点交回助手输入框');
+  assert.equal(page.data.inputMode, 'text');
+
+  const recorder = {};
+  Object.assign(global.wx, {
+    authorize: ({ success }) => success(),
+    getRecorderManager: () => ({
+      onStart(callback) { recorder.start = callback; }, onStop(callback) { recorder.stop = callback; },
+      onError() {}, onInterruptionBegin() {}, start() { recorder.start(); },
+      stop() { recorder.stop({ tempFilePath: 'welcome.pcm', duration: 1200 }); },
+    }),
+    getFileSystemManager: () => ({ readFile: ({ success }) => success({ data: new ArrayBuffer(32000) }) }),
+    arrayBufferToBase64: bytes => Buffer.from(bytes).toString('base64'),
+  });
+  const recording = page.startVoiceFromWelcome();
+  assert.equal(page.data.inputMode, 'voice', '欢迎页「直接说话报单」切到语音态');
+  assert.equal(page.data.voicePhase, '录音中', '并直接开始录音');
+  page.stopRecording();
+  await recording;
+  assert.match(page.data.text, /老王两箱水饺/);
+
+  agentSession.remarkName = '';
+  await page.reload();
+  assert.equal(page.data.greetingName, '老板', '备注为空时回退老板');
+  assert.ok(event);
+});
+
+test('7.1-3 only failed model turns point at the profile emergency form', async t => {
+  const draft = order();
+  const { page, event, setTurns } = setup(t, draft);
+  await page.onShow();
+  await page.login();
+  const modelTurn = { id: 'turn-model', text: '来两箱水饺', materialIds: [], revision: draft.revision, status: 'failed',
+    events: [event('end', { status: 'failed', text: '助手暂未开启，可以手动填写。', revision: draft.revision,
+      errorCode: 'agent_model_unavailable' })] };
+  setTurns([modelTurn]);
+  await page.reload();
+  assert.equal(page.data.turns[0].canRetry, true);
+  assert.equal(page.data.turns[0].modelUnavailable, true, '模型不可用回合给出应急表单提示');
+
+  const businessTurn = { ...modelTurn, id: 'turn-business',
+    events: [event('end', { status: 'failed', text: '这一轮要处理的内容较多，可以分开再发。', revision: draft.revision,
+      errorCode: 'agent_tool_limit' })] };
+  setTurns([businessTurn]);
+  await page.reload();
+  assert.equal(page.data.turns[0].modelUnavailable, false, '普通业务报错不引导去应急表单');
+});
+
+test('7.1-3 selects up to nine images and uploads them with a bounded queue that survives one failure', async t => {
+  const draft = order();
+  draft.id = '1bc26b68-32b6-48d5-b4fc-e82bed6aaea8';
+  const { page, handle, requests } = setup(t, draft);
+  const mediaCalls = [];
+  const uploadCalls = [];
+  const attempts = new Map();
+  let inFlight = 0;
+  let peak = 0;
+  const files = ['a', 'b', 'c', 'd', 'e'].map(name => ({ tempFilePath: `/tmp/${name}.jpg` }));
+  let manifest = [];
+  const digest = 'a'.repeat(64);
+  Object.assign(global.wx, {
+    env: { USER_DATA_PATH: '/tmp/miniprogram-user-data' },
+    chooseMedia: ({ count, mediaType, sourceType, sizeType, success }) => {
+      mediaCalls.push({ count, mediaType, sourceType, sizeType });
+      success({ tempFiles: files.slice(0, Math.min(count, files.length)) });
+    },
+    getStorageSync: () => manifest,
+    setStorageSync: (key, value) => { manifest = value; },
+    getFileSystemManager: () => ({
+      getFileInfo: ({ success }) => success({ size: 2048, digest }),
+      copyFile: ({ success }) => success(),
+      unlink: () => {},
+    }),
+  });
+  handle(request => {
+    if (request.method === 'POST' && request.path === '/materials') {
+      const name = request.data.name;
+      uploadCalls.push(name);
+      attempts.set(name, (attempts.get(name) ?? 0) + 1);
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      const fail = name === '相册图片2.jpg' && attempts.get(name) === 1;
+      setTimeout(() => {
+        inFlight -= 1;
+        if (fail) request.ok({ error: 'material_failed', message: '上传失败，请重试' }, 502);
+        else request.ok({ material: { ...request.data, id: `mat-${name}`, received: request.data.size, status: 'ready',
+          draftCurrent: true, organized: false } }, 201);
+      }, 1);
+      return true;
+    }
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.imageLimit, 9);
+  assert.equal(mediaCalls.length, 0);
+
+  const picking = page.pickImages(true);
+  await picking;
+  assert.equal(mediaCalls[0].count, 9, '空闲时一次最多请求 9 张');
+  assert.deepEqual(mediaCalls[0].mediaType, ['image']);
+  assert.deepEqual(mediaCalls[0].sourceType, ['album']);
+  await until(() => page.data.attachments.length === 4 && page.data.uploadQueue.length === 1);
+  assert.equal(peak, 3, '上传按最多 3 路并发');
+  assert.equal(uploadCalls.length, 5, '5 张都会各自发起上传');
+  assert.deepEqual(page.data.attachments.map(item => item.thumbPath).sort(),
+    ['/tmp/a.jpg', '/tmp/c.jpg', '/tmp/d.jpg', '/tmp/e.jpg'], '成功的图片保留本地缩略图路径');
+  const failed = page.data.uploadQueue[0];
+  assert.equal(failed.status, 'failed');
+  assert.match(failed.error, /上传失败/);
+  assert.equal(failed.progress >= 0, true);
+
+  await page.retryUploadItem(tap({ local: failed.localId }));
+  await until(() => page.data.uploadQueue.length === 0);
+  assert.equal(page.data.attachments.length, 5, '重传成功后补齐第 5 张');
+  assert.equal(attempts.get('相册图片2.jpg'), 2);
+
+  page.setData({ attachments: Array.from({ length: 8 }, (_, index) => ({ id: `hold-${index}`, name: `图${index}` })) });
+  await page.pickImages(true);
+  assert.equal(mediaCalls.at(-1).count, 1, '只剩 1 个槽位时只请求 1 张');
+  await until(() => page.data.attachments.length === 9);
+  assert.equal(page.data.uploadQueue.length, 0);
+  page.setData({ attachments: Array.from({ length: 9 }, (_, index) => ({ id: `full-${index}`, name: `图${index}` })) });
+  const menuCalls = [];
+  global.wx.showActionSheet = ({ itemList, success }) => { menuCalls.push(itemList); success({ tapIndex: 0 }); };
+  page.openImageMenu();
+  assert.equal(menuCalls.length, 0, '满 9 张后不再拉起选图菜单');
+  assert.ok(requests.some(request => request.path === '/materials'));
+});
+
+test('7.1-3 clamps chooseMaterials at nine and keeps cancellation quiet', async () => {
+  const materials = require('../code/dist/services/materials');
+  const calls = [];
+  global.wx = {
+    chooseMedia: ({ count, mediaType, sourceType, sizeType, success }) => {
+      calls.push({ count, mediaType, sourceType, sizeType });
+      success({ tempFiles: [] });
+    },
+    chooseMessageFile: ({ count, type, fail }) => {
+      calls.push({ count, type });
+      fail({ errMsg: 'chooseMessageFile:fail cancel' });
+    },
+  };
+  assert.deepEqual(await materials.chooseMaterials(true, 20), []);
+  assert.equal(calls[0].count, 9);
+  assert.deepEqual(calls[0].mediaType, ['image']);
+  assert.deepEqual(calls[0].sourceType, ['album']);
+  assert.deepEqual(calls[0].sizeType, ['original']);
+  assert.deepEqual(await materials.chooseMaterials(true, 0), []);
+  assert.equal(calls[1].count, 1);
+  assert.deepEqual(await materials.chooseMaterials(false, 3), []);
+  assert.equal(calls[2].count, 3);
+  assert.equal(calls[2].type, 'image');
+});
+
+test('7.1-3 downloads turn thumbnails for previews and clears them on logout', async t => {
+  const draft = order();
+  const { page, setTurns } = setup(t, draft);
+  const downloads = [];
+  const previews = [];
+  Object.assign(global.wx, {
+    downloadFile: request => {
+      downloads.push(request);
+      const id = /materials\/([^/]+)\/content/.exec(request.url)?.[1] ?? 'unknown';
+      setTimeout(() => request.success({ statusCode: 200, tempFilePath: `/tmp/${id}.jpg` }), 1);
+    },
+    previewImage: spec => previews.push(spec),
+  });
+  const turn = { id: 'turn-pics', text: '两张订单截图', materialIds: ['m-1', 'm-2'], revision: draft.revision,
+    status: 'completed', events: [{ seq: 1, kind: 'end', payload: { status: 'completed', text: '收到', revision: draft.revision } }] };
+  setTurns([turn]);
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.turns[0].materialIds.length, 2);
+  assert.deepEqual(page.data.turns[0].pictureItems, [
+    { id: 'm-1', label: '图 1', thumbPath: '' }, { id: 'm-2', label: '图 2', thumbPath: '' }]);
+  await until(() => page.data.materialThumbs['m-1'] && page.data.materialThumbs['m-2']);
+  assert.equal(page.data.turns[0].pictureItems[0].thumbPath, '/tmp/m-1.jpg');
+  assert.equal(downloads.length, 2, '只为本轮缺失的两张图拉取原图');
+  assert.equal(new URL(downloads[0].url).pathname.startsWith('/v1/materials/'), true);
+  assert.equal(downloads[0].header.Authorization, `Bearer ${token}`);
+
+  page.previewThumb(tap({ group: turn.id, id: 'm-1' }));
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0].current, '/tmp/m-1.jpg');
+  assert.deepEqual([...previews[0].urls].sort(), ['/tmp/m-1.jpg', '/tmp/m-2.jpg'], '同组图片可左右滑动核对');
+
+  await page.logout();
+  assert.deepEqual(page.data.materialThumbs, {}, '退出登录立即清空本页缩略图');
+  const before = downloads.length;
+  const { clearMaterialPreviewCache, downloadMaterialPreview } = require('../code/dist/services/materials');
+  assert.equal(await downloadMaterialPreview('m-1', token), '/tmp/m-1.jpg');
+  assert.equal(downloads.length, before + 1, '退出登录后模块级缩略图缓存同步清空');
+  clearMaterialPreviewCache();
+});
+
+async function until(predicate) {
+  for (let index = 0; index < 200; index += 1) {
+    if (predicate()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail('等待上传或缩略图完成超时');
+}

@@ -2,13 +2,14 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const { Pool } = require('pg');
-const { catalogCsvColumns, parseCatalogCsv } = require('../../code/server-dist/miniprogram/core/catalog');
+const { catalogCsvColumns, customerPriceKey, parseCatalogCsv } = require('../../code/server-dist/miniprogram/core/catalog');
 const { applyCatalogToDraft, CatalogStore, loadCatalog, suggestCatalogChoices } = require('../../code/server-dist/server/catalog');
 const { readAccount } = require('../../code/server-dist/server/account-workspace');
 const { prepareEdits } = require('../../code/server-dist/server/agent/edit');
 const { setAccount, transaction } = require('../../code/server-dist/server/database');
 const { MemoryStore, readCustomerPrices, readHistoricalSales } = require('../../code/server-dist/server/memory');
 const { mergeOrder, sameOrSimilarProduct } = require('../../code/server-dist/server/text-orders');
+const { imagePrompt, imagePromptVersion } = require('../../code/server-dist/server/text-model');
 const { previewTrip } = require('../../code/server-dist/miniprogram/core/trips');
 const {
   gradeCase, runCase, isolatedDatabase, start, login, read, agentInput, waitForAgent, uploadImage, toolReply, saveCustomers,
@@ -832,6 +833,133 @@ test('image recognition crosses soft spec slots but keeps hard units and short-n
   const choices = suggestCatalogChoices(draft, catalog);
   assert.ok(choices.some(choice => choice.candidates.some(candidate => candidate.product === '锁鲜松叶蟹味棒')));
   assert.ok(choices.some(choice => choice.candidates.some(candidate => candidate.product === '糯米烧麦')));
+});
+
+const memoryCatalogRows = [
+  ['A', '1', '冻品', '', '安井', '开花肠', '2.5kg', '单规格', '袋', '60', '在售', '已核实', ''],
+  ['B', '1', '冻品', '', '海欣', '开花肠', '1kg', '单规格', '袋', '51', '在售', '已核实', ''],
+  ['C', '1', '冻品', '', '正大', '鸡米花', '450g', '单规格', '袋', '24', '在售', '已核实', ''],
+  ['C', '2', '冻品', '', '正大', '鸡米花', '1kg', '单规格', '箱', '78', '在售', '已核实', ''],
+  ['D', '1', '冻品', '', '安井', '锁鲜撒尿牛肉丸', '1kg', '单规格', '箱', '88', '在售', '已核实', ''],
+];
+
+test('catalog image instructions preserve the shared prefix and ignore notification banners', () => {
+  assert.equal(imagePromptVersion, 's7d-image-v3');
+  assert.match(imagePrompt, /逗号或顿号.*共享品牌或系列前缀.*延续到同句后续货品/);
+  assert.match(imagePrompt, /锁鲜撒尿牛丸，鱼子包，龙虾味球各一件.*不要补写原图未出现的品牌、克重或单价/);
+  assert.match(imagePrompt, /忽略屏幕顶部的系统状态栏、微信或应用通知横幅.*不要把顶部通知当作客户店名/);
+  assert.match(imagePrompt, /不要计算金额或确认出单/);
+});
+
+test('catalog uses memory only when the reported unit is grounded or omitted', async () => {
+  const catalog = variants(memoryCatalogRows);
+  const client = { async query(sql) {
+    if (!sql.includes('dispatch.customer_prices')) return { rows: [] };
+    return { rows: [{ ...customerPriceKey(catalog[0]), customerId: 'party', catalogVariantId: catalog[0].variantId,
+      priceCents: '5200', updatedAt: new Date('2026-01-01') }] };
+  } };
+  for (const [unit, source, expectedUnit, expectedPrice] of [
+    ['袋', '甲店开花肠2袋', '袋', '52.00'],
+    ['', '甲店开花肠2', '袋', '52.00'],
+    ['袋', '甲店开花肠2个', '袋', null],
+    ['箱', '甲店开花肠2箱', '箱', null],
+  ]) {
+    const draft = draftWith(item('开花肠', { unit }));
+    draft.customers[0].partyId = 'party';
+    const result = await applyCatalogToDraft(client, 'account', draft, draftWith(), catalog, source);
+    const [row] = state(draft);
+    assert.deepEqual([row.unit, row.price], [expectedUnit, expectedPrice]);
+    assert.equal(Boolean(result.decisions?.some(decision => decision.ruleId === 'catalog.customer_memory_disambiguated')),
+      expectedPrice !== null);
+    assert.equal(suggestCatalogChoices(draft, catalog).length, expectedPrice === null ? 1 : 0);
+  }
+});
+
+test('catalog applies delivered pricing to image lines with no unit and traces unique similar matches', async () => {
+  const catalog = variants(memoryCatalogRows);
+  const before = draftWith();
+  const draft = mergeOrder(before, orderOutput([
+    add('甲店', '正大鸡米花', { unit: '', quantity: '5' }),
+    add('甲店', '锁鲜撒尿牛丸', { unit: '件', quantity: '1' }),
+  ]), new Set(['甲店']), undefined, true).draft;
+  draft.customers[0].partyId = 'party';
+  const sold = item('鸡米花', { brand: '正大', specification: '450g', unit: '袋', price: '21' });
+  const client = { async query(sql) {
+    if (!sql.includes('dispatch.sheets')) return { rows: [] };
+    return { rows: [{
+      tripId: 'old-trip', sheetId: 'old-sheet', customerId: 'party', issuedAt: '2026-01-01T00:00:00Z',
+      deliveryCompleted: true, reviewed: true, statuses: {}, edits: {}, customer: { items: [sold] },
+    }] };
+  } };
+  const result = await applyCatalogToDraft(client, 'account', draft, before, catalog);
+  assert.deepEqual(state(draft).map(row => [row.product, row.unit, row.price, row.priceSource]), [
+    ['鸡米花', '袋', '21.00', 'customer_history'],
+    ['锁鲜撒尿牛肉丸', '箱', '88.00', 'catalog'],
+  ]);
+  assert.deepEqual(result.decisions.map(({ ruleId, target }) => [ruleId, target]), [
+    ['catalog.customer_memory_disambiguated', '甲店 鸡米花'],
+    ['catalog.unique_similar_matched', '甲店 锁鲜撒尿牛肉丸'],
+  ]);
+  assert.deepEqual(suggestCatalogChoices(draft, catalog), []);
+});
+
+test('image draft resolves known customer variants and records pricing decisions in isolated PostgreSQL', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const customer = '熟客店';
+  const api = await start(db, {
+    imageModel: async () => orderOutput([
+      add(customer, '开花肠', { unit: '袋' }),
+      add(customer, '正大鸡米花', { unit: '', quantity: '5' }),
+      add(customer, '锁鲜撒尿牛丸', { unit: '件', quantity: '1' }),
+    ]),
+    intentModel: async () => ({ draft: true, query: false, preview: false, answering: false }),
+  }, Number(process.env.DISPATCH_API_PORT || 0));
+  try {
+    const token = await login(api, 'a');
+    const { accountId } = await new CatalogStore(db.owner).importCsv('dev:a', csv(memoryCatalogRows));
+    const catalog = await readAccount(db.owner, accountId, client => loadCatalog(client, accountId));
+    const [sausage] = catalog;
+    await confirmSale(api, token, customer, [
+      item('鸡米花', { brand: '正大', specification: '450g', unit: '袋', price: '21' }),
+    ], { completed: true });
+    const { rows: [party] } = await db.owner.query(
+      'SELECT id FROM dispatch.parties WHERE account_id = $1 AND name = $2', [accountId, customer]);
+    assert.ok(party);
+    const key = customerPriceKey(sausage);
+    await db.owner.query(`
+      INSERT INTO dispatch.customer_prices (account_id, id, customer_id, catalog_variant_id,
+        normalized_product, normalized_brand, normalized_spec, normalized_unit, price_cents)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    `, [accountId, randomUUID(), party.id, sausage.variantId, key.normalizedProduct, key.normalizedBrand,
+      key.normalizedSpec, key.normalizedUnit, 5200]);
+
+    const before = await read(api, token);
+    const turnId = await runTurn(api, token, before, '', [await uploadImage(api, token, before)]);
+    const draft = await read(api, token);
+    assert.equal(draft.customers.find(entry => entry.customer === customer)?.partyId, party.id);
+    assert.deepEqual(state(draft).map(row =>
+      [row.product, row.brand, row.specification, row.unit, row.quantity, row.price, row.priceSource, row.catalogStatus, row.priceHint]), [
+      ['开花肠', '安井', '2.5kg', '袋', '2', '52.00', 'customer_price', 'active', '按熟客常买款匹配'],
+      ['鸡米花', '正大', '450g', '袋', '5', '21.00', 'customer_history', 'active', '按熟客常买款匹配'],
+      ['锁鲜撒尿牛肉丸', '安井', '1kg', '箱', '1', '88.00', 'catalog', 'active',
+        '原报「件」已按「箱」匹配 · 已按「锁鲜撒尿牛肉丸」自动匹配'],
+    ]);
+    assert.deepEqual(suggestCatalogChoices(draft, catalog), []);
+    const memory = await api.request('/v1/agent/memory?draftId=' + draft.id, { token });
+    assert.equal(memory.status, 200);
+    assert.deepEqual(memory.data.catalogChoices, []);
+    const { rows: events } = await db.owner.query(
+      "SELECT payload FROM dispatch.agent_events WHERE account_id = $1 AND turn_id = $2 AND kind = 'tool'", [accountId, turnId]);
+    const result = events.find(row => row.payload.name === 'import_image')?.payload.result;
+    assert.deepEqual(result?.decisions.filter(decision => decision.layer === 'catalog')
+      .map(({ ruleId, decision, target }) => [ruleId, decision, target]), [
+      ['catalog.customer_memory_disambiguated', 'modify', '熟客店 开花肠'],
+      ['catalog.customer_memory_disambiguated', 'modify', '熟客店 鸡米花'],
+      ['catalog.unique_similar_matched', 'modify', '熟客店 锁鲜撒尿牛肉丸'],
+    ]);
+  } finally {
+    await api.stop();
+  }
 });
 
 test('agent saves the rest of an order while asking about a duplicate and accepts near-match choices', { timeout: 60_000 }, async t => {

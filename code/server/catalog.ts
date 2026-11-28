@@ -1,8 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import {
-  catalogKey, matchCatalogChoice, matchCatalogItem, modifierStems, normalizeCatalogSpec, parseCatalogCsv, parseSpecTokens,
-  quotedLinePrices, resolveCatalogAutoPrice, type CatalogMatch, type CatalogRow, type CatalogVariant,
+  catalogKey, disambiguateCatalogMatch, matchCatalogChoice, matchCatalogItem, modifierStems, normalizeCatalogSpec,
+  parseCatalogCsv, parseSpecTokens, quotedLinePrices, resolveCatalogAutoPrice, type CatalogMatch, type CatalogRow, type CatalogVariant,
 } from '../miniprogram/core/catalog';
 import { money, nullablePrice, yuanToCents, type ItemInput } from '../miniprogram/core/orders';
 import { toPinyinTokens } from '../miniprogram/core/pinyin';
@@ -69,6 +69,19 @@ export function summarizeCatalog(catalog: readonly CatalogVariant[]) {
   };
 }
 
+function catalogChoiceCandidates(match: CatalogMatch): CatalogVariant[] {
+  if (match.status !== 'ambiguous') return [];
+  if (match.matchMethod !== 'similar') return match.candidates;
+  // Keep the full candidate pool for memory checks and limit the choices shown on the card.
+  const products = new Map<string, CatalogVariant[]>();
+  for (const variant of match.candidates) {
+    const variants = products.get(variant.productId);
+    if (variants) variants.push(variant);
+    else if (products.size < 3) products.set(variant.productId, [variant]);
+  }
+  return [...products.values()].flatMap(variants => variants.slice(0, products.size === 1 ? 6 : 1));
+}
+
 export function suggestCatalogChoices(draft: TripDraft, catalog: readonly CatalogVariant[]) {
   if (!catalog.length) return [];
   return draft.customers.flatMap(customer => customer.items.flatMap(item => {
@@ -76,7 +89,7 @@ export function suggestCatalogChoices(draft: TripDraft, catalog: readonly Catalo
     const match = matchCatalogItem(item, catalog);
     if (match.status !== 'ambiguous') return [];
     return [{ draftCustomerId: customer.id, lineId: item.id, status: match.status, priceHint: match.hint ?? null,
-      candidates: match.candidates.map(({ productId, variantId, product, brand, specification, unit, priceCents, status }) =>
+      candidates: catalogChoiceCandidates(match).map(({ productId, variantId, product, brand, specification, unit, priceCents, status }) =>
         ({ productId, variantId, product, brand, specification, unit, priceCents, status })) }];
   }));
 }
@@ -204,7 +217,10 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
     const input = grounded.item;
     const strippedDetail = changedItems.has(item) && (input.product !== item.product
       || input.brand !== item.brand || input.specification !== item.specification);
-    const rawMatch = matchCatalogItem(input, variants);
+    const catalogMatch = matchCatalogItem(input, variants);
+    const rawMatch = customer.partyId && grounded.unitGrounded
+      ? disambiguateCatalogMatch(input, catalogMatch, customer.partyId, sales, customerPrices)
+      : catalogMatch;
     const match: CatalogMatch = !grounded.unitGrounded && 'variant' in rawMatch
       ? { status: 'unit_mismatch', candidates: [rawMatch.variant], matchMethod: rawMatch.matchMethod,
         hint: '原话未提到该计价单位，请核对单位后再配价' }
@@ -220,7 +236,9 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       products: [input.product, grounded.spokenProduct ?? '', previous?.item.product ?? '', ...matchedVariants.flatMap(variant => variant.aliases)],
       customers: [customer.customer, previous?.customer ?? '', ...aliases.map(alias => alias.alias)],
       specifications: [input.specification, input.brand,
-        ...('variant' in match && match.variant.flavorOrGrade ? [match.variant.flavorOrGrade] : [])], unit: input.unit,
+        ...('variant' in match && match.variant.flavorOrGrade ? [match.variant.flavorOrGrade] : [])],
+      unit: match.status === 'active' && match.customerDisambiguated && !catalogKey(input.unit)
+        ? match.variant.unit ?? input.unit : input.unit,
       ...(quoteUnits.length ? { units: quoteUnits } : {}),
       requireProductMention: !previous?.item.product.trim(),
     } };
@@ -260,7 +278,23 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
     }
     const next = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales, unitGrounded ? customerPrices : []);
     const lineTarget = `${customer.customer} ${next.product || item.product}`.trim();
-    if (match.status === 'unit_mismatch' && next.price === null) {
+    if (match.status === 'active' && match.customerDisambiguated) {
+      decisions.push({
+        ruleId: 'catalog.customer_memory_disambiguated',
+        decision: 'modify',
+        layer: 'catalog',
+        reason: '按熟客历史常买规格自动消歧并带出单价',
+        target: lineTarget,
+      });
+    } else if (match.status === 'active' && match.autoMatchedNote) {
+      decisions.push({
+        ruleId: 'catalog.unique_similar_matched',
+        decision: 'modify',
+        layer: 'catalog',
+        reason: match.autoMatchedNote,
+        target: lineTarget,
+      });
+    } else if (match.status === 'unit_mismatch' && next.price === null) {
       decisions.push({
         ruleId: 'catalog.unit_mismatch_price_cleared',
         decision: 'block',
@@ -463,7 +497,7 @@ export class CatalogStore {
         const available = matchCatalogItem(item, catalog);
         let match: CatalogMatch = { status: 'external', candidates: [] };
         if (selected) {
-          const variant = available.status === 'ambiguous' && available.candidates.find(candidate => candidate.variantId === selected);
+          const variant = catalogChoiceCandidates(available).find(candidate => candidate.variantId === selected);
           if (!variant) throw new HttpError(409, 'catalog_choice_changed', '候选规格已更新，请刷新后重新选择');
           match = matchCatalogChoice(item, variant);
         }

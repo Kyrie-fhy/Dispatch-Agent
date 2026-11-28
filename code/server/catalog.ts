@@ -7,7 +7,7 @@ import {
 import { money, nullablePrice, yuanToCents, type ItemInput } from '../miniprogram/core/orders';
 import { toPinyinTokens } from '../miniprogram/core/pinyin';
 import type { CustomerDraft, TripDraft } from '../miniprogram/core/trips';
-import { readAccount, workspaceDraft, writeAccount } from './account-workspace';
+import { readAccount, requireActiveAccount, workspaceDraft, writeAccount } from './account-workspace';
 import { clipDecisions, type ControlDecision } from './agent/decisions';
 import { checkDraft } from './agent/store';
 import { setAccount, transaction } from './database';
@@ -438,6 +438,22 @@ export class CatalogStore {
 
   summary(accountId: string) {
     return readAccount(this.pool, accountId, async client => summarizeCatalog(await loadCatalog(client, accountId)));
+  }
+
+  search(accountId: string, query: string) {
+    return readAccount(this.pool, accountId, async client => {
+      await requireActiveAccount(client, accountId);
+      const catalog = await loadCatalog(client, accountId);
+      const term = catalogKey(query);
+      const matches = term ? catalog.filter(variant =>
+        [variant.product, variant.brand, variant.specification, ...variant.aliases, ...(variant.brandAliases ?? [])]
+          .some(text => catalogKey(text).includes(term)))
+        : catalog.filter(variant => variant.status === 'active' && variant.unit !== null);
+      return { variants: matches.sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active')
+        || Number(b.unit !== null) - Number(a.unit !== null)).slice(0, 30)
+        .map(({ productId, variantId, product, brand, specification, unit, priceCents, status }) =>
+          ({ productId, variantId, product, brand, specification, unit, priceCents, status })) };
+    });
   }
 
   async importCsv(account: string, csv: string | Buffer) {

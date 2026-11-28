@@ -148,6 +148,42 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
     sendJson(response, 200, await catalog.summary(account));
     return;
   }
+  if (method === 'GET' && path === '/v1/catalog/search') {
+    const query = new URL(request.url ?? path, 'http://127.0.0.1').searchParams.get('q') ?? '';
+    sendJson(response, 200, await catalog.search(account, query));
+    return;
+  }
+  if (method === 'GET' && path === '/v1/customers') {
+    sendJson(response, 200, await memory.listCustomers(account));
+    return;
+  }
+  if (method === 'POST' && path === '/v1/customers') {
+    sendJson(response, 201, await memory.createCustomer(account, await readJson(request, response)));
+    return;
+  }
+  const customerRoute = /^\/v1\/customers\/([^/]+)(?:\/(aliases|prices)(?:\/([^/]+))?)?$/.exec(path);
+  if (customerRoute && uuidPattern.test(customerRoute[1])) {
+    const [, customerId, resource, priceId] = customerRoute;
+    if (method === 'GET' && !resource) {
+      sendJson(response, 200, await memory.customerDetail(account, customerId));
+      return;
+    }
+    if (method === 'POST' && resource === 'aliases' && !priceId) {
+      sendJson(response, 200, await memory.addCustomerAlias(account, customerId, await readJson(request, response)));
+      return;
+    }
+    if (method === 'POST' && resource === 'prices' && !priceId) {
+      sendJson(response, 200, await memory.upsertCustomerPrice(account, customerId, await readJson(request, response)));
+      return;
+    }
+    if (method === 'DELETE' && resource === 'prices' && priceId && uuidPattern.test(priceId)) {
+      const suppliedId = new URL(request.url ?? path, 'http://127.0.0.1').searchParams.get('requestId')
+        ?? request.headers['x-request-id'];
+      const { requestId } = readCommand(suppliedId === undefined ? await readJson(request, response) : { requestId: suppliedId });
+      sendJson(response, 200, await memory.deleteCustomerPrice(account, customerId, priceId, requestId));
+      return;
+    }
+  }
   if (method === 'POST' && path === '/v1/agent/catalog-choice') {
     sendJson(response, 200, await catalog.chooseDraftCatalog(account, await readJson(request, response)));
     return;

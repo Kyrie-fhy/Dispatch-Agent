@@ -383,8 +383,29 @@ function draftSummary(draft: TripDraft, pending: number, choiceCount = 0, catalo
     unnamedLineCounts[customer.id] = customer.items.filter(line =>
       line.product || line.quantity || line.price || line.brand || line.specification).length;
   }
+  const pendingConflicts = draft.customers.flatMap(customer => (customer.pendingConflicts ?? []).map(conflict => {
+    const line = customer.items.find(item => item.id === conflict.lineId);
+    const customerName = customer.customer.trim() || '未命名客户';
+    const label = [conflict.brand, conflict.product, conflict.specification].filter(Boolean).join(' ') || conflict.product;
+    const existingQty = line?.quantity || conflict.existingQuantity;
+    const existingUnit = line?.unit || conflict.existingUnit || conflict.unit;
+    const incomingUnit = conflict.unit || existingUnit;
+    const existingDesc = existingQty ? `${existingQty}${existingUnit ? ` ${existingUnit}` : ''}` : '未填数量';
+    const incomingDesc = conflict.quantity ? `${conflict.quantity}${incomingUnit ? ` ${incomingUnit}` : ''}` : '未填数量';
+    const validQty = /^[1-9]\d*$/.test(conflict.quantity) && Boolean(incomingUnit);
+    const canReplace = validQty && conflict.quantity !== existingQty;
+    const canAdd = validQty && /^[1-9]\d*$/.test(existingQty);
+    return {
+      id: conflict.id, customerName, label,
+      text: `「${customerName} · ${label}」草稿里已有 ${existingDesc}，新图是 ${incomingDesc}，要怎么处理？`,
+      canReplace, canAdd,
+      replaceLabel: canReplace ? `改成 ${conflict.quantity} ${incomingUnit}` : '',
+      addLabel: canAdd ? `加上 ${conflict.quantity} ${incomingUnit}` : '',
+    };
+  }));
   const unnamedCount = customers.filter(customer => customer.unnamed).length;
-  const todoParts = [unnamedCount ? `${unnamedCount} 家待填店名` : '',
+  const todoParts = [pendingConflicts.length ? `${pendingConflicts.length} 处图片冲突待确认` : '',
+    unnamedCount ? `${unnamedCount} 家待填店名` : '',
     choiceCount ? `${choiceCount} 家待确认客户` : '',
     catalogChoiceCount ? `${catalogChoiceCount} 样待选款` : '',
     pendingCount ? `${pendingCount} 样待填价` : '',
@@ -393,7 +414,7 @@ function draftSummary(draft: TripDraft, pending: number, choiceCount = 0, catalo
   return { customers, hasLines: lines > 0, customerCount: customers.length, lineCount: lines,
     unnamedCount, pendingCount, discontinuedCount, knownTotalCents, knownTotalLabel, hasKnownAmount,
     todoParts, hasTodo, todoText: hasTodo ? todoParts.join(' · ') : '单价齐全，可直接出单',
-    alertText, unnamedCustomers, unnamedLineCounts,
+    alertText, unnamedCustomers, unnamedLineCounts, pendingConflicts,
     label: `当前整单 · ${customers.length} 家 ${lines} 样${issues ? `，${issues} 处待确认` : ''}` };
 }
 
@@ -2300,12 +2321,39 @@ Page({
     });
   },
 
+  resolvePendingConflict(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
+    const draft = this.draft;
+    const { id, action } = event.currentTarget.dataset as { id?: string; action?: 'replace' | 'add' | 'keep' };
+    if (!draft || !id || !action || this.data.confirmed || this.data.busy || this.data.polling) return;
+    return this.run(async () => {
+      try {
+        await this.request<{ draft: TripDraft }>(`/drafts/${draft.id}/conflicts/${id}/resolve`, {
+          revision: draft.revision, action,
+        });
+        await this.reload();
+        this.syncPriceDrawerRows();
+        this.setData({ priceDrawerError: '', error: '' });
+        this.notify(action === 'keep' ? '已保留原明细' : '已更新数量');
+      } catch (error) {
+        if (error instanceof WorkspaceError && (error.status === 401 || (error.status === 403 && error.code === 'account_disabled'))) throw error;
+        await this.reloadAfterConflict(error, [...draftConflicts, 'conflict_not_found']);
+        this.setData({ priceDrawerError: errorMessage(error), error: errorMessage(error) });
+      }
+    });
+  },
+
   previewInSheet(): Promise<void> | undefined {
     const draft = this.draft;
     if (!draft || this.data.confirmed || this.data.busy || this.data.polling) return;
     if (this.priceDrawerCustomers()) {
       const invalid = this.validatePriceDrawer(this.data.priceDrawerRows);
       this.setData({ priceDrawerError: invalid ? `${invalid}；请先点「保存价格」后再预览` : '请先点「保存价格」后再预览' });
+      return;
+    }
+    const pendingConflicts = this.data.draftSummary?.pendingConflicts ?? [];
+    if (pendingConflicts.length > 0) {
+      this.scrollOrderSheetTop();
+      this.setData({ priceDrawerError: `还有 ${pendingConflicts.length} 处图片数量冲突未确认，请先在上方处理` });
       return;
     }
     const unnamed = this.data.draftSummary?.unnamedCustomers ?? [];

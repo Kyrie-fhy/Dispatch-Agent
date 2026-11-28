@@ -393,26 +393,26 @@ test('catalog homophones share exact pricing guards and near matches only sugges
   }
 });
 
-test('unbranded suffixes price a unique active product while other contiguous matches remain choices', () => {
+test('unbranded suffixes stay ambiguous choices instead of auto-renaming or auto-pricing out-of-catalog goods', () => {
   const names = ['椒香小酥肉', '夹心鱼饼', '小薯条', '老款小薯条', '芝心虾球', '锁鲜鱼豆腐', '包心鱼豆腐',
     '原味鸡块', '麦香鸡块', '三鲜火锅饺', '鱼肉火锅饺', '椒香脆骨', '掌中脆骨'];
   const rows = variants(names.map((product, index) => record({
     code: String(index), original: '', product, status: index === 3 ? '已下架' : '在售',
   })));
-  for (const [product, canonical] of [['小酥肉', '椒香小酥肉'], ['鱼饼', '夹心鱼饼'], ['薯条', '小薯条']]) {
+  for (const [product, count] of [['小酥肉', 1], ['鱼饼', 1], ['薯条', 2], ['鱼豆腐', 2], ['鸡块', 2], ['火锅饺', 2], ['脆骨', 2], ['芝心虾', 1]]) {
     const input = line({ product });
     const match = matchCatalogItem(input, rows);
-    assert.deepEqual([match.status, match.variant?.product, match.matchMethod, match.autoMatchedNote],
-      ['active', canonical, 'similar', `已按「${canonical}」自动匹配`]);
-    const priced = resolveCatalogAutoPrice(input, match);
-    assert.deepEqual([priced.price, priced.priceSource, priced.priceHint], ['6.01', 'catalog', match.autoMatchedNote]);
-  }
-  for (const [product, count] of [['鱼豆腐', 2], ['鸡块', 2], ['火锅饺', 2], ['脆骨', 2], ['芝心虾', 1]]) {
-    const match = matchCatalogItem(line({ product }), rows);
     assert.equal(match.status, 'ambiguous', product);
     assert.equal(match.matchMethod, 'similar', product);
     assert.equal(match.candidates.length, count, product);
+    const priced = resolveCatalogAutoPrice(input, match);
+    assert.deepEqual([priced.product, priced.price, priced.priceSource], [product, null, null], product);
   }
+  const vegBall = variants([record({ code: 'V1', original: '', product: '素牛肉丸', unit: '袋', price: '88' })]);
+  const externalBeef = priceFor(line({ product: '牛肉丸', unit: '袋', quantity: '2' }), vegBall);
+  assert.deepEqual([externalBeef.product, externalBeef.catalogStatus, externalBeef.price],
+    ['牛肉丸', 'ambiguous', null], '库外牛肉丸绝不能因同后缀被自动改名为素牛肉丸并填入 ¥88');
+  assert.equal(preview({ id: 'draft', revision: 1, customer: '试验店', items: [externalBeef] }, true).totalCents, 0);
   const infix = matchCatalogItem(line({ product: '心虾' }), rows);
   assert.equal(infix.status, 'ambiguous');
   assert.equal(infix.candidates[0].product, '芝心虾球');

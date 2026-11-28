@@ -330,6 +330,12 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
     sendJson(response, 200, { draft: await store.clear(account, clearRoute[1], await readJson(request, response)) });
     return;
   }
+  const conflictRoute = /^\/v1\/drafts\/([^/]+)\/conflicts\/([^/]+)\/resolve$/.exec(path);
+  if (method === 'POST' && conflictRoute && uuidPattern.test(conflictRoute[1]) && uuidPattern.test(conflictRoute[2])) {
+    sendJson(response, 200, { draft: await store.resolveConflict(account, conflictRoute[1], conflictRoute[2],
+      await readJson(request, response)) });
+    return;
+  }
   if (method === 'GET' && draftId) {
     sendJson(response, 200, { draft: await store.draft(account, draftId) });
     return;

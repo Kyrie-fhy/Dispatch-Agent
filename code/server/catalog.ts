@@ -112,8 +112,28 @@ function pinyinMentions(source: string) {
   };
 }
 
+const explicitSalesUnitPattern = /(?:^|[^\d.])(?:\d+|[一二两三四五六七八九十百千万半]+)\s*(?:箱|件|袋|包|盒|板|卷|斤|条|个|瓶|桶|提|排|串|罐|听|支|根|块|片|份|组|套)/;
+const explicitWeightUnitPattern = /(?:^|[^\d.])(?:\d+|[一二两三四五六七八九十百千万半]+)\s*(?:公斤|kg)(?![a-z])/i;
+
+function sourceMentionsExplicitUnit(rawSource: string, productMentions: readonly string[], specText: string, singleItem: boolean) {
+  const clauses = rawSource.split(/[，,。；;\n！？!?]+/).map(part => part.trim()).filter(Boolean);
+  const terms = productMentions.map(catalogKey).filter(Boolean);
+  const matched = clauses.filter(clause => {
+    const key = catalogKey(clause);
+    return terms.some(term => key.includes(term));
+  });
+  const scopes = matched.length ? matched : singleItem ? [rawSource] : [];
+  const escapedSpec = specText.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return scopes.some(scope => {
+    if (explicitSalesUnitPattern.test(scope)) return true;
+    if (!explicitWeightUnitPattern.test(scope)) return false;
+    const withoutSpec = escapedSpec ? scope.replace(new RegExp(escapedSpec, 'gi'), '') : scope;
+    return explicitWeightUnitPattern.test(withoutSpec);
+  });
+}
+
 function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined, source: string,
-  catalog: readonly CatalogVariant[], mention: ReturnType<typeof pinyinMentions>) {
+  catalog: readonly CatalogVariant[], mention: ReturnType<typeof pinyinMentions>, rawSource: string, singleItem: boolean) {
   const brand = catalogKey(item.brand);
   const specification = catalogKey(normalizeCatalogSpec(item.specification));
   const productName = catalogKey(item.product);
@@ -169,9 +189,12 @@ function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined
   const hasSpec = !specification || item.specification === previous?.specification || Boolean(nextSpecification);
   const unitKey = catalogKey(item.unit);
   const unitGrounded = !unitKey || item.unit === previous?.unit || source.includes(unitKey);
+  const spokenProduct = mention(catalogKey(product));
+  const omittedSpokenUnit = !unitKey && (!(previous?.product.trim()) || item.unit !== previous.unit)
+    && sourceMentionsExplicitUnit(rawSource, [product, spokenProduct ?? ''], nextSpecification, singleItem);
   return {
     item: { ...item, product, brand: hasBrand ? item.brand : '', specification: hasSpec ? nextSpecification : '' },
-    unitGrounded, spokenProduct: mention(catalogKey(product)),
+    unitGrounded, omittedSpokenUnit, spokenProduct,
     spokenBrandProduct: hasBrand && brand && product && !productName.startsWith(brand) ? mention(brand + catalogKey(product)) : undefined,
   };
 }
@@ -203,9 +226,11 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   }
   const sales = variants.length ? await readHistoricalSales(client, accountId, partyIds) : [];
   const directory = sourceText ? await readDirectory(client, accountId) : undefined;
-  const normalizedSource = sourceText === undefined ? undefined : catalogKey(normalizeCatalogSpec(sourceText));
+  const rawNormalizedSource = sourceText === undefined ? undefined : normalizeCatalogSpec(sourceText);
+  const normalizedSource = rawNormalizedSource === undefined ? undefined : catalogKey(rawNormalizedSource);
   const mention = normalizedSource === undefined ? undefined : pinyinMentions(normalizedSource);
   const changedItems = new Set(changed.map(row => row.item));
+  const singleChangedItem = changed.length === 1;
   const unitSynonymUnits = (hint: string | null | undefined) => {
     const units: string[] = [];
     for (const match of hint?.matchAll(/原报「([^」]+)」已按「([^」]+)」匹配/g) ?? []) units.push(match[1], match[2]);
@@ -214,14 +239,14 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   const targets = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim() || changedItems.has(item)).map(item => {
     const previous = previously.get(item.id);
     const aliases = directory?.aliases.filter(alias => alias.customerId === customer.partyId) ?? [];
-    const grounded = normalizedSource !== undefined && mention && changedItems.has(item)
-      ? groundedCatalogDetails(item, previous?.item, normalizedSource, variants, mention)
-      : { item, unitGrounded: true, spokenProduct: undefined, spokenBrandProduct: undefined };
+    const grounded = normalizedSource !== undefined && rawNormalizedSource !== undefined && mention && changedItems.has(item)
+      ? groundedCatalogDetails(item, previous?.item, normalizedSource, variants, mention, rawNormalizedSource, singleChangedItem)
+      : { item, unitGrounded: true, omittedSpokenUnit: false, spokenProduct: undefined, spokenBrandProduct: undefined };
     const input = grounded.item;
     const strippedDetail = changedItems.has(item) && (input.product !== item.product
       || input.brand !== item.brand || input.specification !== item.specification);
     const catalogMatch = matchCatalogItem(input, variants);
-    const rawMatch = customer.partyId && grounded.unitGrounded
+    const rawMatch = customer.partyId && grounded.unitGrounded && !grounded.omittedSpokenUnit
       ? disambiguateCatalogMatch(input, catalogMatch, customer.partyId, sales, customerPrices)
       : catalogMatch;
     const match: CatalogMatch = !grounded.unitGrounded && 'variant' in rawMatch

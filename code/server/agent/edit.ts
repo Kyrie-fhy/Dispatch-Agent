@@ -316,7 +316,13 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
         : undefined;
       const append = increment !== undefined && Number(row.item.quantity) + increment === Number(value);
       const eligible = field !== 'price' || /单价|价格|每[公斤斤箱袋件个包]/.test(response);
-      if (!includesValue(response, value) && !includesValue(selected, value) && !append) {
+      const quantityAnswer = field === 'quantity' ? imageQuantityAnswer : undefined;
+      const replaceTarget = quantityAnswer && /^改成 /.test(quantityAnswer)
+        ? statedQuantity(quantityAnswer, normalized(row.item.unit), /^改成\s*(.+)/) : undefined;
+      const valueGrounded = quantityAnswer
+        ? (replaceTarget !== undefined ? Number(value) === replaceTarget : append)
+        : (includesValue(response, value) || includesValue(selected, value) || append);
+      if (!valueGrounded) {
         decisions.push({
           ruleId: 'edit.ungrounded_update_value',
           decision: 'block',

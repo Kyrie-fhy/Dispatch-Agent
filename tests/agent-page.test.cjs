@@ -5135,3 +5135,51 @@ test('7.1-fix-5 asks before pinning a quick customer whose name collides with th
   assert.equal(choices[0].customerId, 'p-jinrun');
   assert.equal(page.data.draftSummary.unnamedCustomers.length, 0);
 });
+
+test('7.1 Round 2 P0-2 surfaces persistent image conflicts, blocks preview, and resolves via one-tap endpoint', async t => {
+  const conflictId = '11111111-1111-4111-8111-111111111111';
+  const draft = order();
+  draft.customers[0].customer = '金润';
+  draft.customers[0].items[0].product = '鱼饼';
+  draft.customers[0].items[0].unit = '袋';
+  draft.customers[0].items[0].quantity = '1';
+  draft.customers[0].pendingConflicts = [{
+    id: conflictId, lineId: draft.customers[0].items[0].id, product: '鱼饼', brand: '', specification: '',
+    unit: '袋', quantity: '3', existingQuantity: '1', existingUnit: '袋',
+  }];
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(draft);
+  let current = draft;
+  const resolved = [];
+  handle(request => {
+    if (request.path === `/drafts/${current.id}/conflicts/${conflictId}/resolve`) {
+      resolved.push(request.data);
+      const next = structuredClone(current);
+      next.revision += 1;
+      next.customers[0].items[0].quantity = '3';
+      delete next.customers[0].pendingConflicts;
+      current = next;
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.draftSummary.pendingConflicts.length, 1);
+  assert.equal(page.data.draftSummary.pendingConflicts[0].replaceLabel, '改成 3 袋');
+  assert.equal(page.data.draftSummary.pendingConflicts[0].addLabel, '加上 3 袋');
+  assert.match(page.data.draftSummary.todoText, /1 处图片冲突待确认/);
+
+  page.openOrderSheet(tap({ tab: 'all' }));
+  await page.previewInSheet();
+  assert.equal(page.data.orderSheetStep, 'list', '存在未确认图片冲突时不得进入预览');
+  assert.match(page.data.priceDrawerError, /图片数量冲突未确认/);
+
+  await page.resolvePendingConflict(tap({ id: conflictId, action: 'replace' }));
+  assert.equal(resolved.length, 1);
+  assert.equal(resolved[0].action, 'replace');
+  assert.equal(page.data.draftSummary.pendingConflicts.length, 0);
+  assert.equal(page.data.draftSummary.customers[0].lines[0].quantity, '3');
+});

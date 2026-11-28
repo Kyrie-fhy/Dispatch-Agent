@@ -9,6 +9,7 @@ export interface ItemInput {
   catalogStatus?: typeof catalogStatuses[number] | null;
   priceSource?: typeof itemPriceSources[number] | null;
   priceHint?: string | null;
+  sourceMaterialId?: string | null;
 }
 export interface Draft { id: string; revision: number; customer: string; items: ItemInput[] }
 export interface OrderLine extends ItemInput { amountCents: number | null; unitPriceCents?: number | null }
@@ -83,7 +84,8 @@ export function preview(draft: Draft, flexible = false): Order {
       const price = nullablePrice(item.price);
       try {
         const unitPriceCents = unitPrice(price);
-        return { ...item, product: item.product.trim(), brand: item.brand?.trim() || '',
+        const { sourceMaterialId: _draftSource, ...rest } = item;
+        return { ...rest, product: item.product.trim(), brand: item.brand?.trim() || '',
           specification: item.specification?.trim() || '', unit: item.unit.trim(), price, unitPriceCents,
           amountCents: lineAmount(quantity, unitPriceCents) };
       } catch (error) {
@@ -96,7 +98,8 @@ export function preview(draft: Draft, flexible = false): Order {
     if (cents <= 0 || !Number.isSafeInteger(cents) || !Number.isSafeInteger(amountCents)) {
       throw new Error(`第 ${index + 1} 条：单价须大于零，金额和数量不能超出可计算范围`);
     }
-    return { ...item, product: item.product.trim(), brand: item.brand.trim(), specification: item.specification.trim(), unit: item.unit.trim(), amountCents };
+    const { sourceMaterialId: _draftSource, ...rest } = item;
+    return { ...rest, product: item.product.trim(), brand: item.brand.trim(), specification: item.specification.trim(), unit: item.unit.trim(), amountCents };
   });
   const totalCents = items.reduce((total, item) => total + (item.amountCents ?? 0), 0);
   if (!Number.isSafeInteger(totalCents)) throw new Error('订单总额超出可计算范围');

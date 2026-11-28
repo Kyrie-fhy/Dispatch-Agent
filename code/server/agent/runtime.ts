@@ -5,10 +5,11 @@ import { isObject, nullablePrice } from '../../miniprogram/core/orders';
 import { resolveCustomerMention, type CustomerDirectory } from '../../miniprogram/core/memory';
 import { spokenNumbers } from '../../miniprogram/core/spoken-numbers';
 import { textOrderQuestions } from '../../miniprogram/core/text-order';
-import { mergeSourceMaterialIds, previewTrip, resolveCustomerChoices, type TripDraft } from '../../miniprogram/core/trips';
+import { mergePendingConflicts, mergeSourceMaterialIds, previewTrip, resolveCustomerChoices, type TripDraft } from '../../miniprogram/core/trips';
 import { readAccount, readParties, readWorkspace, workspaceDraft, writeAccount } from '../account-workspace';
 import { applyCatalogToDraft, loadCatalog } from '../catalog';
 import { readSaveDraft } from '../draft-input';
+import { reconcilePendingConflicts } from '../drafts';
 import { HttpError } from '../http-error';
 import { overlappingItems, readDirectory } from '../memory';
 import type { ModelTrace } from '../text-model';
@@ -85,11 +86,17 @@ export function imageConflictQuestions(conflicts: readonly ProductConflict[]): Q
       ? `${conflict.existingRow.quantity}${existingUnit ? ` ${existingUnit}` : ''}` : '未填数量';
     const incomingDesc = conflict.quantity
       ? `${conflict.quantity}${incomingUnit ? ` ${incomingUnit}` : ''}` : '未填数量';
-    const quantityOptions = [`改成 ${conflict.quantity} ${incomingUnit}`, `加上 ${conflict.quantity} ${incomingUnit}`];
+    const validQty = /^[1-9]\d*$/.test(conflict.quantity) && Boolean(incomingUnit);
+    const sameQty = conflict.quantity === conflict.existingRow.quantity;
     const multi = conflicts.length > 1;
-    const canChange = /^[1-9]\d*$/.test(conflict.quantity) && incomingUnit
-      && conflict.quantity !== conflict.existingRow.quantity && quantityOptions[0].length <= (multi ? 84 : 100);
-    const prefixLimit = canChange ? Math.min(93, 99 - quantityOptions[0].length) : 93;
+    const replaceOption = `改成 ${conflict.quantity} ${incomingUnit}`;
+    const addOption = `加上 ${conflict.quantity} ${incomingUnit}`;
+    const quantityOptions = validQty
+      ? (sameQty ? [addOption] : [replaceOption, addOption])
+      : [];
+    const longestQuantity = quantityOptions.reduce((max, option) => Math.max(max, option.length), 0);
+    const canChange = quantityOptions.length > 0 && longestQuantity <= (multi ? 84 : 100);
+    const prefixLimit = canChange ? Math.min(93, 99 - longestQuantity) : 93;
     const name = labels.some((other, i) => other === label && conflicts[i].customer !== conflict.customer)
       ? `${conflict.customer}·${label}` : label;
     const clippedName = (limit: number) => name.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
@@ -392,7 +399,9 @@ export class AgentRuntime {
         const beforeEdit = run.revision;
         if (keepImageLine) {
           const customer = directAnswer !== '保留原明细' && matchedQuestion?.customer;
-          run.lines.push(customer ? `已保留 ${customer}原明细` : '已保留原明细');
+          const keepText = customer ? `已保留 ${customer}原明细` : '已保留原明细';
+          await this.dismissPendingConflict(run, matchedQuestion, keepText);
+          run.lines.push(keepText);
         } else if (selectedConfirmation && confirmation && previous) {
           if (directAnswer === confirmation.accept) {
             await this.applyEdit(run, confirmation.operations, previous.text, true);
@@ -485,7 +494,7 @@ export class AgentRuntime {
       if (run.questions.length) await this.store.append(key, 'questions', { questions: run.questions, sourceText: questionSource });
       const onlyImagesSkipped = allImagesSkipped && !input.text && input.materialIds.length > 0
         && run.revision === input.revision && !run.questions.length;
-      const onlyKeptExisting = keepImageLine && run.revision === input.revision && run.lines.length === 1;
+      const onlyKeptExisting = keepImageLine && run.lines.length === 1;
       const summary = onlyImagesSkipped ? '图片内容均已在草稿中，未重复录入。'
         : onlyKeptExisting ? `${run.lines[0]}。`
         : run.lines.length ? '草稿已更新。' : '草稿没有变化。';
@@ -545,6 +554,9 @@ export class AgentRuntime {
         const sourceMaterialIds = mergeSourceMaterialIds(sibling.sourceMaterialIds, customer.sourceMaterialIds);
         if (sourceMaterialIds) sibling.sourceMaterialIds = sourceMaterialIds;
         else delete sibling.sourceMaterialIds;
+        const pendingConflicts = mergePendingConflicts(sibling.pendingConflicts, customer.pendingConflicts);
+        if (pendingConflicts) sibling.pendingConflicts = pendingConflicts;
+        else delete sibling.pendingConflicts;
         draft.customers = draft.customers.filter(entry => entry !== customer);
         lines.push(`${spoken} → ${mention.canonicalName}（并入同一家）`);
       } else {
@@ -558,6 +570,44 @@ export class AgentRuntime {
         canonicalName: mention.canonicalName, matchedBy: mention.matchedBy, merged: Boolean(sibling) });
     }
     return { lines, links, ...(decisions.length ? { decisions: clipDecisions(decisions) } : {}) };
+  }
+
+  private async dismissPendingConflict(run: Run, question: Question | undefined, line: string) {
+    if (!question) return;
+    const { account, draftId } = run.key;
+    const matched = /^「([^·]+) · ([^」]+)」/.exec(question.text);
+    const targetCustomer = normalized(question.customer || matched?.[1] || '');
+    const targetProduct = normalized(matched?.[2] || '');
+    const revision = await writeAccount(this.pool, account, randomUUID(),
+      { action: 'agent-keep-conflict', turnId: run.key.id, revision: run.revision }, async (client, workspace) => {
+        run.signal.throwIfAborted();
+        checkDraft(workspace, draftId, run.revision, true);
+        const draft = workspaceDraft(workspace);
+        let removed = false;
+        for (const customer of draft.customers) {
+          const conflicts = customer.pendingConflicts;
+          if (!conflicts?.length) continue;
+          const customerName = normalized(customer.customer || '未填写客户');
+          if (targetCustomer && customerName !== targetCustomer) continue;
+          const index = conflicts.findIndex(conflict => {
+            if (!targetProduct) return true;
+            const label = normalized([conflict.brand, conflict.product, conflict.specification].filter(Boolean).join(' '));
+            return label === targetProduct || normalized(conflict.product) === targetProduct;
+          });
+          if (index < 0) continue;
+          conflicts.splice(index, 1);
+          if (!conflicts.length) delete customer.pendingConflicts;
+          removed = true;
+          break;
+        }
+        if (!removed) return undefined;
+        const nextRevision = run.revision + 1;
+        await client.query('UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3 WHERE account_id = $1',
+          [account, nextRevision, JSON.stringify(draft.customers)]);
+        await this.saveDraftChange(client, run, nextRevision, [line], []);
+        return nextRevision;
+      });
+    if (revision !== undefined) run.revision = revision;
   }
 
   private async saveDraftChange(client: PoolClient, run: Run, revision: number, lines: string[], links: CustomerLink[], digest?: string) {
@@ -807,6 +857,14 @@ export class AgentRuntime {
             if (!('draft' in prepared) || !prepared.draft) return prepared;
             const linked = await this.linkCustomers(client, account, prepared.draft, before, directory);
             const priced = await applyCatalogToDraft(client, account, prepared.draft, before, catalog, String(args.source));
+            const priorByCustomer = new Map(before.customers.map(customer => [customer.id, customer]));
+            for (const customer of prepared.draft.customers) {
+              const prior = priorByCustomer.get(customer.id);
+              if (!prior?.pendingConflicts?.length) continue;
+              const kept = reconcilePendingConflicts(customer, prior);
+              if (kept) customer.pendingConflicts = kept;
+              else delete customer.pendingConflicts;
+            }
             const decisions = clipDecisions([
               ...(prepared.decisions ?? []),
               ...(linked.decisions ?? []),
@@ -848,9 +906,12 @@ export class AgentRuntime {
             return draft;
           },
           saved: (client, draft, digest, meta) => {
+            const added = lineCount(draft) - lineCount(before);
             const hint = skippedDuplicateHint(meta?.skippedDuplicates ?? []);
+            const lead = added > 0 ? `图片新增 ${added} 行`
+              : meta?.conflicts.length ? `待确认 ${meta.conflicts.length} 处图片冲突` : '图片整理完成';
             return this.saveDraftChange(client, run, draft.revision,
-              [`图片新增 ${lineCount(draft) - lineCount(before)} 行`, ...(hint ? [hint] : []),
+              [lead, ...(hint ? [hint] : []),
                 ...linked.lines, ...(priced?.lines ?? [])], linked.links, digest);
           },
         }), signal);

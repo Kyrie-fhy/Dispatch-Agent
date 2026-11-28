@@ -17,11 +17,11 @@ function itemFields({ id, product, brand, specification, unit, quantity, price }
   return { id, product, brand, specification, unit, quantity, price };
 }
 
-const catalogFields = ['catalogProductId', 'catalogVariantId', 'catalogStatus', 'priceSource', 'priceHint'] as const;
+const catalogFields = ['catalogProductId', 'catalogVariantId', 'catalogStatus', 'priceSource', 'priceHint', 'sourceMaterialId'] as const;
 
 function draftItemFields(item: ItemInput): ItemInput {
   const validId = (id: string | null | undefined) => id == null || (typeof id === 'string' && uuidPattern.test(id));
-  if (!validId(item.catalogProductId) || !validId(item.catalogVariantId)
+  if (!validId(item.catalogProductId) || !validId(item.catalogVariantId) || !validId(item.sourceMaterialId)
     || (item.catalogStatus != null && !catalogStatuses.includes(item.catalogStatus))
     || (item.priceSource != null && !itemPriceSources.includes(item.priceSource))
     || (item.priceHint != null && (typeof item.priceHint !== 'string' || !cleanText(item.priceHint, 4000)))) {
@@ -121,7 +121,8 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
       throw new HttpError(400, 'invalid_draft', '草稿字段过长或包含无效字符');
     }
     return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }),
-      ...(sourceMaterialIds?.length ? { sourceMaterialIds } : {}) };
+      ...(sourceMaterialIds?.length ? { sourceMaterialIds } : {}),
+      ...(customer.pendingConflicts?.length ? { pendingConflicts: customer.pendingConflicts } : {}) };
   });
   return { draft: { id, revision: draft.revision, customers }, requestId: body.requestId,
     ...(repriceLineIds?.length ? { repriceLineIds } : {}),

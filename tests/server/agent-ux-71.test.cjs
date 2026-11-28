@@ -528,7 +528,7 @@ const namedImageLine = (product, quantity = '1') => ({ ...screenshotLine(product
 test('7.1 Round 1 merge distinguishes an existing catalog row from a filled placeholder in the same image', () => {
   const before = emptyTrip(randomUUID);
   const fish = namedImageLine('鱼饼');
-  const merge = (draft, operations, catalog) => mergeOrder(draft, { operations }, new Set(), undefined, true, undefined, catalog);
+  const merge = (draft, operations, catalog) => mergeOrder(draft, { operations }, new Set(), undefined, true, randomUUID(), catalog);
   const sameImage = merge(before, [fish, fish]);
   assert.equal(sameImage.draft.customers[0].items.length, 1);
   assert.equal(sameImage.conflicts.length, 1);
@@ -536,7 +536,7 @@ test('7.1 Round 1 merge distinguishes an existing catalog row from a filled plac
 
   const variant = { productId: '092', productCode: '092', variantId: '092/1', variantCode: '1',
     product: '夹心鱼饼', brand: '', specification: '2.5kg',
-    packaging: '2.5kg', unit: '袋', status: 'active', priceCents: 3800, aliases: [] };
+    packaging: '2.5kg', unit: '袋', status: 'active', priceCents: 3800, aliases: ['鱼饼'] };
   Object.assign(sameImage.draft.customers[0].items[0], { product: variant.product, specification: variant.specification,
     catalogProductId: variant.productId, catalogVariantId: variant.variantId, price: '38.00' });
   const continued = merge(sameImage.draft, [{ ...fish, price: '38' }, namedImageLine('虾滑')], [variant]);
@@ -581,11 +581,11 @@ test('7.1 Round 1 skips a catalog-renamed overlap without charging the fish cake
   try {
     const token = await login(api, 'a');
     await createParty(api, token, '金润');
-    const catalogLine = (productCode, product, priceCents) => ({ productCode, variantCode: '1', category: '冻品',
+    const catalogLine = (productCode, product, priceCents, aliases = []) => ({ productCode, variantCode: '1', category: '冻品',
       product, brand: '', specification: '2.5kg', packaging: '2.5kg', flavorOrGrade: null,
-      unit: '袋', priceCents, status: 'active', aliases: [] });
+      unit: '袋', priceCents, status: 'active', aliases });
     await new CatalogStore(db.owner).importCsv('dev:a', exportCatalogCsv([
-      catalogLine('092', '夹心鱼饼', 3800), catalogLine('093', '虾味火锅饺', 1200),
+      catalogLine('092', '夹心鱼饼', 3800, ['鱼饼']), catalogLine('093', '虾味火锅饺', 1200),
     ]));
     await sendImage(api, token, await read(api, token), 30);
     const seed = await read(api, token);
@@ -615,7 +615,7 @@ test('7.1 Round 1 asks about two identical lines from independent messages in on
     const { turn, questions } = await sendImage(api, token, await read(api, token), 32);
     assert.equal(questions.length, 1);
     assert.match(questions[0].text, /鱼饼/);
-    assert.deepEqual(questions[0].options, ['保留原明细']);
+    assert.deepEqual(questions[0].options, ['加上 1 袋', '保留原明细']);
     assert.doesNotMatch(changeLines(turn).join(' '), /已自动跳过/);
   } finally {
     await api.stop();
@@ -844,3 +844,110 @@ test('7.1-fix-5 merges source screenshots when linking into an existing customer
       await api.stop();
     }
   });
+
+test('7.1 Round 2 P0-1 asks instead of skipping when an image repeats a manually entered row', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const api = await start(db, {
+    imageModel: async () => ({ operations: [namedImageLine('鱼饼', '1'), namedImageLine('鸡块', '2')] }),
+  });
+  try {
+    const token = await login(api, 'a');
+    const partyId = await createParty(api, token, '金润');
+    const seed = await read(api, token);
+    const manual = await putCustomers(api, token, seed, [{
+      id: randomUUID(), customer: '金润', partyId,
+      items: [{ id: randomUUID(), product: '鱼饼', brand: '', specification: '', unit: '袋', quantity: '1', price: '38' }],
+    }]);
+    const { turn, questions } = await sendImage(api, token, manual, 51);
+    assert.doesNotMatch(changeLines(turn).join(' '), /已自动跳过/, '手工录入行不能按续截重复自动跳过');
+    assert.equal(questions.length, 1, JSON.stringify(questions));
+    assert.deepEqual(questions[0].options, ['加上 1 袋', '保留原明细']);
+
+    const after = await read(api, token);
+    const jinrun = after.customers.find(customer => customer.customer === '金润');
+    assert.deepEqual(jinrun.items.map(item => [item.product, item.quantity]), [['鱼饼', '1'], ['鸡块', '2']]);
+    assert.equal(jinrun.pendingConflicts?.length, 1);
+
+    const resolved = await api.request(`/v1/drafts/${after.id}/conflicts/${jinrun.pendingConflicts[0].id}/resolve`, {
+      method: 'POST', token, body: { requestId: randomUUID(), revision: after.revision, action: 'add' },
+    });
+    assert.equal(resolved.status, 200, JSON.stringify(resolved.data));
+    const finalCustomer = resolved.data.draft.customers.find(customer => customer.customer === '金润');
+    assert.deepEqual(finalCustomer.items.map(item => [item.product, item.quantity]), [['鱼饼', '2'], ['鸡块', '2']]);
+    assert.equal(finalCustomer.pendingConflicts, undefined);
+  } finally {
+    await api.stop();
+  }
+});
+
+test('7.1 Round 2 P0-2 keeps unresolved image conflicts across price edits, blocks preview, and resolves deterministically',
+  { timeout: 60_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    const api = await start(db, {
+      imageModel: async image => ({ operations: image.content.equals(imageBytes(52))
+        ? [namedImageLine('鱼饼', '1')]
+        : [namedImageLine('鱼饼', '3'), namedImageLine('鸡块', '2')] }),
+    });
+    try {
+      const token = await login(api, 'a');
+      await createParty(api, token, '金润');
+      await sendImage(api, token, await read(api, token), 52);
+      const seeded = await read(api, token);
+      await sendImage(api, token, seeded, 53);
+      const conflicted = await read(api, token);
+      const [customer] = conflicted.customers;
+      assert.equal(customer.pendingConflicts?.length, 1);
+
+      // 打开订单本只补鸡块单价并保存（修订号递增）。
+      const pricedCustomers = conflicted.customers.map(entry => ({
+        ...entry,
+        items: entry.items.map(item => item.product === '鸡块' ? { ...item, price: '25' } : item),
+      }));
+      const priced = await putCustomers(api, token, conflicted, pricedCustomers);
+      assert.equal(priced.revision, conflicted.revision + 1);
+      assert.equal(priced.customers[0].pendingConflicts?.length, 1, '补价后未处理的图片冲突必须保留');
+
+      const blockedPreview = await api.request('/v1/trips/preview', {
+        method: 'POST', token, body: { requestId: randomUUID(), draftId: priced.id, revision: priced.revision },
+      });
+      assert.equal(blockedPreview.status, 400, JSON.stringify(blockedPreview.data));
+      assert.equal(blockedPreview.data.error, 'invalid_draft');
+      assert.match(blockedPreview.data.message, /图片数量冲突未确认/);
+
+      const conflictId = priced.customers[0].pendingConflicts[0].id;
+      const resolved = await api.request(`/v1/drafts/${priced.id}/conflicts/${conflictId}/resolve`, {
+        method: 'POST', token, body: { requestId: randomUUID(), revision: priced.revision, action: 'replace' },
+      });
+      assert.equal(resolved.status, 200, JSON.stringify(resolved.data));
+      const clean = resolved.data.draft;
+      assert.equal(clean.customers[0].pendingConflicts, undefined);
+      assert.deepEqual(clean.customers[0].items.map(item => [item.product, item.quantity, item.price]), [
+        ['鱼饼', '3', null], ['鸡块', '2', '25'],
+      ]);
+      const preview = await previewImageDraft(api, token, clean);
+      assert.equal(preview.customers[0].items[0].quantity, '3');
+    } finally {
+      await api.stop();
+    }
+  });
+
+test('7.1 Round 2 P0-3 rejects spec numbers inside prefixed image conflict options from being written as quantity', () => {
+  const draft = mergeOrder(emptyTrip(randomUUID), { operations: [
+    { action: 'add', customer: '金润', product: '鱼饼', brand: '', specification: '500g', unit: '袋', quantity: '1', price: '' },
+    { action: 'add', customer: '金润', product: '鸡块', brand: '', specification: '1kg', unit: '袋', quantity: '1', price: '' },
+  ] }, new Set(), undefined, true, randomUUID()).draft;
+  const questions = imageConflictQuestions([
+    { ...draft.customers[0].items[0], customer: '金润', quantity: '3', existingRow: draft.customers[0].items[0] },
+    { ...draft.customers[0].items[1], customer: '金润', quantity: '4', existingRow: draft.customers[0].items[1] },
+  ]);
+  const option = questions[0].options[0];
+  assert.equal(option, '鱼饼 500g 改成 3 袋');
+  const previous = { text: '金润 鱼饼 500g', payload: { questions } };
+  const wrongSpecAsQty = prepareEdits(draft, { operations: [{ action: 'update', target: 1, quantity: '500' }] },
+    [], option, previous);
+  assert.equal(wrongSpecAsQty.draft, undefined, '按钮里的规格数字 500 不能作为数量放行');
+  assert.ok(wrongSpecAsQty.decisions?.some(decision => decision.ruleId === 'edit.ungrounded_update_value'));
+  const validQty = prepareEdits(draft, { operations: [{ action: 'update', target: 1, quantity: '3' }] },
+    [], option, previous);
+  assert.equal(validQty.draft?.customers[0].items[0].quantity, '3');
+});

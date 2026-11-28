@@ -844,7 +844,7 @@ const memoryCatalogRows = [
 ];
 
 test('catalog image instructions preserve the shared prefix and ignore notification banners', () => {
-  assert.equal(imagePromptVersion, 's7d-image-v3');
+  assert.equal(imagePromptVersion, 's7d-image-v4');
   assert.match(imagePrompt, /逗号或顿号.*共享品牌或系列前缀.*延续到同句后续货品/);
   assert.match(imagePrompt, /锁鲜撒尿牛丸，鱼子包，龙虾味球各一件.*不要补写原图未出现的品牌、克重或单价/);
   assert.match(imagePrompt, /忽略屏幕顶部的系统状态栏、微信或应用通知横幅.*不要把顶部通知当作客户店名/);
@@ -861,6 +861,7 @@ test('catalog uses memory only when the reported unit is grounded or omitted', a
   for (const [unit, source, expectedUnit, expectedPrice] of [
     ['袋', '甲店开花肠2袋', '袋', '52.00'],
     ['', '甲店开花肠2', '袋', '52.00'],
+    ['', '甲店开花肠2箱', '', null],
     ['袋', '甲店开花肠2个', '袋', null],
     ['箱', '甲店开花肠2箱', '箱', null],
   ]) {
@@ -873,6 +874,24 @@ test('catalog uses memory only when the reported unit is grounded or omitted', a
       expectedPrice !== null);
     assert.equal(suggestCatalogChoices(draft, catalog).length, expectedPrice === null ? 1 : 0);
   }
+
+  // Round-2 P0-5: 模型漏提单位返回空串，但原话明确报了「2 袋」时，熟客箱装价绝不能覆盖单位并自动填价。
+  const boxOnly = variants([['M1', '1', '冻品', '', '正大', '鸡米花', '1kg', '单规格', '箱', '78', '在售', '已核实', '']]);
+  const boxClient = { async query(sql) {
+    if (!sql.includes('dispatch.customer_prices')) return { rows: [] };
+    return { rows: [{ ...customerPriceKey(boxOnly[0]), customerId: 'party', catalogVariantId: boxOnly[0].variantId,
+      priceCents: '5000', updatedAt: new Date('2026-01-01') }] };
+  } };
+  const droppedUnitDraft = draftWith(item('鸡米花', { unit: '', quantity: '2' }));
+  droppedUnitDraft.customers[0].partyId = 'party';
+  await applyCatalogToDraft(boxClient, 'account', droppedUnitDraft, draftWith(), boxOnly, '金润鸡米花 2 袋');
+  const [droppedRow] = state(droppedUnitDraft);
+  assert.deepEqual([droppedRow.unit, droppedRow.price], ['', null], '原话已明确报袋，不得按熟客箱价改为 2 箱 × ¥50');
+  const trulyOmittedDraft = draftWith(item('鸡米花', { unit: '', quantity: '2' }));
+  trulyOmittedDraft.customers[0].partyId = 'party';
+  await applyCatalogToDraft(boxClient, 'account', trulyOmittedDraft, draftWith(), boxOnly, '金润鸡米花 2');
+  const [omittedRow] = state(trulyOmittedDraft);
+  assert.deepEqual([omittedRow.unit, omittedRow.price], ['箱', '50.00'], '原话确实省略单位时仍可按熟客价消歧');
 });
 
 test('catalog applies delivered pricing to image lines with no unit and traces unique similar matches', async () => {

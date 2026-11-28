@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { nullablePrice } from '../miniprogram/core/orders';
-import { emptyTrip, mergeSourceMaterialIds, TripDraft } from '../miniprogram/core/trips';
+import { CustomerDraft, emptyTrip, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
 import { loadCatalog } from './catalog';
 import { setAccount, transaction } from './database';
@@ -13,6 +13,19 @@ import { HttpError } from './http-error';
 import { readCustomerPrices, readHistoricalSales } from './memory';
 import { readCommand, validRevision } from './request-input';
 import { isPlaceholder } from './text-orders';
+
+export function reconcilePendingConflicts(customer: CustomerDraft, prior?: CustomerDraft): PendingImageConflict[] | undefined {
+  const existing = prior?.pendingConflicts;
+  if (!existing?.length) return undefined;
+  const currentItems = new Map(customer.items.map(item => [item.id, item]));
+  const priorItems = new Map((prior?.items ?? []).map(item => [item.id, item]));
+  const kept = existing.filter(conflict => {
+    const line = currentItems.get(conflict.lineId);
+    const oldLine = priorItems.get(conflict.lineId);
+    return Boolean(line && oldLine && line.quantity === oldLine.quantity && line.unit === oldLine.unit);
+  });
+  return kept.length ? kept : undefined;
+}
 
 const developmentAccounts = new Set(['a', 'b']);
 const sessionLifetimeSeconds = 60 * 60 * 8;
@@ -157,20 +170,31 @@ export class DraftStore {
       const oldLines = new Map(current.customers.flatMap(customer => customer.items.map(item =>
         [item.id, { item, partyId: customer.partyId, customerId: customer.id }] as const)));
       const sourceMaterialIdsById = new Map(current.customers.map(customer => [customer.id, customer.sourceMaterialIds]));
-      const restoredMaterialIds = [...new Set(draft.customers.flatMap(customer =>
-        sourceMaterialIdsById.has(customer.id) ? [] : customer.sourceMaterialIds ?? []))];
+      const priorCustomersById = new Map(current.customers.map(customer => [customer.id, customer]));
+      const restoredMaterialIds = [...new Set([
+        ...draft.customers.flatMap(customer => sourceMaterialIdsById.has(customer.id) ? [] : customer.sourceMaterialIds ?? []),
+        ...draft.customers.flatMap(customer => customer.items.flatMap(item =>
+          oldLines.has(item.id) || !item.sourceMaterialId ? [] : [item.sourceMaterialId])),
+      ])];
       const allowedMaterials = new Set(restoredMaterialIds.length ? (await client.query<{ id: string }>(
         'SELECT id FROM dispatch.materials WHERE account_id = $1 AND draft_id = $2 AND id = ANY($3::uuid[])',
         [accountId, draft.id, restoredMaterialIds])).rows.map(({ id }) => id) : []);
       const customers = draft.customers.map(customer => {
-        const { sourceMaterialIds: requested, ...fields } = customer;
+        const { sourceMaterialIds: requested, pendingConflicts: _ignoredConflicts, ...fields } = customer;
         // 已有客户继承服务端记录，撤销重建的客户只能恢复本草稿的材料。
         const sourceMaterialIds = mergeSourceMaterialIds(sourceMaterialIdsById.has(customer.id)
           ? sourceMaterialIdsById.get(customer.id) : requested?.filter(id => allowedMaterials.has(id)));
-        return { ...fields, ...(sourceMaterialIds ? { sourceMaterialIds } : {}), items: fields.items.map(item => {
+        const items = fields.items.map(item => {
           const prior = oldLines.get(item.id);
-          return reconcileManualItem(item, prior?.item, prior?.partyId === customer.partyId && prior?.customerId === customer.id);
-        }) };
+          const nextItem = reconcileManualItem(item, prior?.item, prior?.partyId === customer.partyId && prior?.customerId === customer.id);
+          if (!prior && item.sourceMaterialId && allowedMaterials.has(item.sourceMaterialId)) {
+            nextItem.sourceMaterialId = item.sourceMaterialId;
+          }
+          return nextItem;
+        });
+        const pendingConflicts = reconcilePendingConflicts({ ...fields, items }, priorCustomersById.get(customer.id));
+        return { ...fields, ...(sourceMaterialIds ? { sourceMaterialIds } : {}),
+          ...(pendingConflicts ? { pendingConflicts } : {}), items };
       });
       // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库、熟客价与成交价，
       // 唯一对上规格就自动带价；仍对不上则刷新最新的参考价提示。
@@ -237,5 +261,57 @@ export class DraftStore {
       [accountId, draftId, JSON.stringify({ action: 'clear-draft', clearedCustomers, clearedItems })]);
       return { id: draftId, revision: revision + 1, customers };
     });
+  }
+
+  async resolveConflict(accountId: string, draftId: string, conflictId: string, value: unknown): Promise<TripDraft> {
+    const body = readCommand(value);
+    const { requestId, revision, action } = body;
+    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
+    if (action !== 'replace' && action !== 'add' && action !== 'keep') {
+      throw new HttpError(400, 'invalid_conflict_action', '请选择有效的冲突处理方式');
+    }
+    return writeAccount(this.pool, accountId, requestId,
+      { action: 'resolve-conflict', draftId, revision, conflictId, mode: action }, async (client, current) => {
+        checkDraft(current, draftId, revision, true);
+        const customers = structuredClone(current.customers);
+        let found: { customer: CustomerDraft; conflict: PendingImageConflict } | undefined;
+        for (const customer of customers) {
+          const conflict = customer.pendingConflicts?.find(entry => entry.id === conflictId);
+          if (conflict) {
+            found = { customer, conflict };
+            break;
+          }
+        }
+        if (!found) throw new HttpError(404, 'conflict_not_found', '该图片冲突已处理或不存在');
+        const { customer, conflict } = found;
+        const line = customer.items.find(item => item.id === conflict.lineId);
+        if (line && action !== 'keep') {
+          if (!/^[1-9]\d*$/.test(conflict.quantity) || !Number.isSafeInteger(Number(conflict.quantity))) {
+            throw new HttpError(400, 'invalid_conflict_action', '新图数量无效，请手动修改或保留原明细');
+          }
+          const incomingQty = Number(conflict.quantity);
+          if (action === 'replace') {
+            line.quantity = String(incomingQty);
+          } else {
+            if (!/^[1-9]\d*$/.test(line.quantity) || !Number.isSafeInteger(Number(line.quantity))) {
+              throw new HttpError(400, 'invalid_conflict_action', '原明细数量无效，请直接修改数量');
+            }
+            const total = Number(line.quantity) + incomingQty;
+            if (!Number.isSafeInteger(total)) throw new HttpError(400, 'invalid_conflict_action', '数量超出可计算范围');
+            line.quantity = String(total);
+          }
+          if (!line.unit.trim() && conflict.unit.trim()) line.unit = conflict.unit.trim();
+        }
+        const remaining = (customer.pendingConflicts ?? [])
+          .filter(entry => entry.id !== conflictId)
+          .map(entry => line && action !== 'keep' && entry.lineId === line.id
+            ? { ...entry, existingQuantity: line.quantity, existingUnit: line.unit } : entry);
+        if (remaining.length) customer.pendingConflicts = remaining;
+        else delete customer.pendingConflicts;
+        const saved = workspaceDraft({ id: draftId, revision: current.revision + 1, customers, currentTripId: current.currentTripId });
+        await client.query('UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3 WHERE account_id = $1',
+          [accountId, saved.revision, JSON.stringify(saved.customers)]);
+        return saved;
+      });
   }
 }

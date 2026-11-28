@@ -14,7 +14,7 @@ import { readCommand, readId, readPreviewInput, uuidPattern, validSheetKey } fro
 import { catalogPriceUpdate, loadCatalog, suggestCatalogChoices, summarizeCatalog, type CatalogPriceUpdate } from './catalog';
 import { catalogKey, customerPriceKey, disambiguateCatalogMatch, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { sameOrSimilarProduct } from './text-orders';
-import { mergeSourceMaterialIds, type CustomerDraft } from '../miniprogram/core/trips';
+import { mergePendingConflicts, mergeSourceMaterialIds, type CustomerDraft } from '../miniprogram/core/trips';
 
 export interface AliasCommand {
   requestId: string;
@@ -560,6 +560,11 @@ export class MemoryStore {
           const sourceMaterialIds = mergeSourceMaterialIds(sibling.sourceMaterialIds, customer.sourceMaterialIds);
           if (sourceMaterialIds) sibling.sourceMaterialIds = sourceMaterialIds;
           else delete sibling.sourceMaterialIds;
+          const keptIds = new Set(sibling.items.map(item => item.id));
+          const pendingConflicts = mergePendingConflicts(sibling.pendingConflicts, customer.pendingConflicts)
+            ?.filter(conflict => keptIds.has(conflict.lineId));
+          if (pendingConflicts?.length) sibling.pendingConflicts = pendingConflicts;
+          else delete sibling.pendingConflicts;
           pricedCustomer = sibling;
           draft.customers = draft.customers.filter(entry => entry !== customer);
         } else {

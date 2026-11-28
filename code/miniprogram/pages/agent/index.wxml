@@ -49,8 +49,28 @@
   </view>
 </template>
 
+<template name="pending-conflicts">
+  <view wx:if="{{conflicts && conflicts.length}}" class="choice-list">
+    <view wx:for="{{conflicts}}" wx:for-item="conflict" wx:key="id" class="focus-card">
+      <view class="focus-head">
+        <text class="focus-question">{{conflict.text}}</text>
+        <text class="focus-badge">图片冲突</text>
+      </view>
+      <view class="actions">
+        <button wx:if="{{conflict.canReplace}}" class="option-btn" disabled="{{busy || polling}}"
+          data-id="{{conflict.id}}" data-action="replace" bindtap="resolvePendingConflict">{{conflict.replaceLabel}}</button>
+        <button wx:if="{{conflict.canAdd}}" class="option-btn" disabled="{{busy || polling}}"
+          data-id="{{conflict.id}}" data-action="add" bindtap="resolvePendingConflict">{{conflict.addLabel}}</button>
+        <button class="option-btn" disabled="{{busy || polling}}"
+          data-id="{{conflict.id}}" data-action="keep" bindtap="resolvePendingConflict">保留原明细</button>
+      </view>
+    </view>
+  </view>
+</template>
+
 <template name="sheet-pending-actions">
-  <view wx:if="{{draftSummary && draftSummary.unnamedCustomers.length || choices.length || catalogChoices.length}}" class="sheet-todos">
+  <view wx:if="{{(draftSummary && (draftSummary.unnamedCustomers.length || draftSummary.pendingConflicts.length)) || choices.length || catalogChoices.length}}" class="sheet-todos">
+    <template is="pending-conflicts" data="{{conflicts: draftSummary ? draftSummary.pendingConflicts : [], busy: busy, polling: polling}}" />
     <view wx:if="{{draftSummary && draftSummary.unnamedCustomers.length}}" class="focus-card sheet-todo-card">
       <view class="focus-head">
         <text class="focus-question">还有 {{draftSummary.unnamedCustomers.length}} 家没填店名</text>
@@ -147,6 +167,7 @@
               <text class="welcome-title">嗨！老白，直接传截图，剩下交给我</text>
               <text class="starter-hint">发微信订单截图、直接说话或打字，自动匹配货品库原价并整理出单。</text>
             </view>
+            <template is="pending-conflicts" data="{{conflicts: draftSummary ? draftSummary.pendingConflicts : [], busy: busy, polling: polling}}" />
             <template is="customer-choices" data="{{choices: choices, memoryNames: memoryNames, busy: busy, polling: polling}}" />
             <template is="catalog-choices" data="{{catalogChoices: catalogChoices, busy: busy, polling: polling}}" />
             <view wx:if="{{memoryFailed && !choices.length}}" class="inline-note">
@@ -221,6 +242,9 @@
               </view>
             </view>
 
+            <view wx:if="{{turn.showChoices && !turn.canAnswer && draftSummary && draftSummary.pendingConflicts.length && !polling}}">
+              <template is="pending-conflicts" data="{{conflicts: draftSummary.pendingConflicts, busy: busy, polling: polling}}" />
+            </view>
             <view wx:if="{{turn.showChoices && choices.length && !polling}}">
               <template is="customer-choices" data="{{choices: choices, memoryNames: memoryNames, busy: busy, polling: polling}}" />
             </view>

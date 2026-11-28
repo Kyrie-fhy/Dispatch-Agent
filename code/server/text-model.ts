@@ -3,7 +3,7 @@ import { HttpError } from './http-error';
 import { isRetryableStatus, linkedTimeoutSignal, parseJsonRetryable, readJsonRetryable, RetryableError, type RetryOptions, runWithSingleRetry } from './retry';
 
 export const textPromptVersion = 's7d-text-v3';
-export const imagePromptVersion = 's7d-image-v3';
+export const imagePromptVersion = 's7d-image-v4';
 
 export const textPrompt = `你负责把配送员的新文字整理为待人工核对的订单草稿。只返回 JSON 对象。
 格式：{"operations":[{"action":"add","customer":"老王","product":"水饺","brand":"安井","specification":"500g","unit":"箱","quantity":"2","price":""}],"question":""}

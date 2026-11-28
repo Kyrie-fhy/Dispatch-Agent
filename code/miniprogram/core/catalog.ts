@@ -478,7 +478,6 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
       return qualifier ? term.slice(qualifier.length) : term;
     }));
     let score = 0;
-    let suffixHit = false;
     let highConfidenceHit = false;
     for (const base of bases) {
       for (const query of nameQueries([base], groups)) {
@@ -493,14 +492,14 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
           const sameNumbers = queryNumbers === JSON.stringify(specNumbers(term));
           let value = pinyinSimilarity(query, term);
           // A near match can suggest a choice even when its numeric details forbid automatic pricing.
-          if (sameNumbers && value >= 0.84 && sameProductEnding(queryTokens, termTokens)) highConfidenceHit = true;
+          if (sameNumbers && value >= 0.84 && queryTokens[0] === termTokens[0]
+            && sameProductEnding(queryTokens, termTokens)) highConfidenceHit = true;
           if (hanLength(query) >= 2 && nameModifiers.length === 0 && distinctSounds.size >= 1 && sameNumbers
             && queryTokens.length >= 2 && isContiguousSubarray(queryTokens, termTokens)
             && queryTokens.some(token => distinctSounds.has(token))) {
             if (qualified) {
               value = Math.max(value, 0.62);
             } else if (isContiguousSuffix(queryTokens, termTokens)) {
-              suffixHit = true;
               value = Math.max(value, 0.78);
             } else {
               value = Math.max(value, 0.74);
@@ -510,7 +509,7 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
         }
       }
     }
-    return score >= (qualified ? 0.55 : 0.72) ? [{ variant, score, suffixHit, highConfidenceHit }] : [];
+    return score >= (qualified ? 0.55 : 0.72) ? [{ variant, score, highConfidenceHit }] : [];
   }).sort((a, b) => b.score - a.score || Number(b.variant.status === 'active') - Number(a.variant.status === 'active')
     || Number(b.variant.unit === unit) - Number(a.variant.unit === unit)
     || byCatalogOrder(a.variant, b.variant));
@@ -518,8 +517,8 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
   const active = ranked.filter(({ variant }) => variant.status === 'active');
   const activeProducts = new Set(active.map(({ variant }) => variant.productId));
   // A second active product at 0.80 or above is already in ranked and prevents a unique result.
-  if (activeProducts.size === 1 && active.some(entry =>
-    (!qualified && entry.suffixHit) || (hanLength(product) >= 4 && entry.highConfidenceHit))) {
+  // Bare suffix matches stay ambiguous choices so out-of-catalog goods (e.g. 牛肉丸 vs 素牛肉丸) are never auto-renamed or priced.
+  if (activeProducts.size === 1 && active.some(entry => hanLength(product) >= 4 && entry.highConfidenceHit)) {
     const classified = classifyCatalogMatches(item, active.map(({ variant }) => variant));
     if (classified.status === 'active') {
       return { ...classified, matchMethod: 'similar', autoMatchedNote: `已按「${classified.variant.product}」自动匹配` };

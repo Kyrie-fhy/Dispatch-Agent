@@ -242,8 +242,9 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
         if (!agent) {
           needsReview(`「${customerLabel} · ${product}」草稿里已有同款，请补充品牌/规格/单位，或直接修改现有明细。`);
         }
-        // 图片通道的同款完全重复（续截重叠）自动跳过，不阻断同图后续新货。
+        // 只有原行确实来自历史截图时，图片通道的同款完全重复（续截重叠）才自动跳过，不阻断同图后续新货。
         if (image && preExistingItemIds.has(duplicate.id) && !skippedItemIds.has(duplicate.id)
+          && Boolean(duplicate.sourceMaterialId) && duplicate.sourceMaterialId !== materialId
           && isExactImageDuplicate(duplicate, comparable)) {
           skippedItemIds.add(duplicate.id);
           attachSource(owner);
@@ -251,15 +252,34 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
             specification: fields.specification ?? '', unit: fields.unit ?? '', quantity: fields.quantity ?? '' });
           continue;
         }
-        // 文字通道同款，或图片通道同款异数/缺数/缺单位/异价：只拦冲突行，其余新货继续入单。
+        // 文字通道同款，或图片通道同款异数/缺数/缺单位/异价/手工原行补单：只拦冲突行，其余新货继续入单。
         const { price, ...existingRow } = fieldsOf(duplicate);
-        conflicts.push({ customer: customerLabel, product: comparable.product ?? product, brand: comparable.brand ?? '',
-          specification: comparable.specification ?? '', unit: comparable.unit ?? '', quantity: fields.quantity ?? '',
+        const conflictProduct = comparable.product ?? product;
+        const conflictBrand = comparable.brand ?? '';
+        const conflictSpec = comparable.specification ?? '';
+        const conflictUnit = comparable.unit ?? '';
+        const conflictQuantity = fields.quantity ?? '';
+        conflicts.push({ customer: customerLabel, product: conflictProduct, brand: conflictBrand,
+          specification: conflictSpec, unit: conflictUnit, quantity: conflictQuantity,
           existingRow: { id: duplicate.id, ...existingRow } });
+        if (image) {
+          attachSource(owner);
+          const existingConflicts = owner.pendingConflicts ?? [];
+          const tracked = existingConflicts.some(entry => entry.lineId === duplicate.id
+            && entry.quantity === conflictQuantity && entry.unit === conflictUnit);
+          if (!tracked && existingConflicts.length < 64) {
+            owner.pendingConflicts = [...existingConflicts, {
+              id: randomUUID(), lineId: duplicate.id, product: conflictProduct, brand: conflictBrand,
+              specification: conflictSpec, unit: conflictUnit, quantity: conflictQuantity,
+              existingQuantity: existingRow.quantity, existingUnit: existingRow.unit,
+            }];
+          }
+        }
         continue;
       }
       const blank = owner.items.findIndex(isPlaceholder);
-      const item = { ...emptyItem(blank < 0 ? randomUUID() : owner.items[blank].id), unit: '', price: null, ...fields };
+      const item: ItemInput = { ...emptyItem(blank < 0 ? randomUUID() : owner.items[blank].id), unit: '', price: null, ...fields,
+        ...(image && materialId ? { sourceMaterialId: materialId } : {}) };
       if (blank < 0) owner.items.push(item);
       else {
         preExistingItemIds.delete(item.id);

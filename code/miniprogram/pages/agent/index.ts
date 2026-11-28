@@ -52,7 +52,8 @@ type QuestionView = Question & { missingCustomer: boolean; key: string; longText
 type PriceDrawerRow = { lineId: string; draftCustomerId: string; customerName: string; showCustomer: boolean;
   productName: string; quantity: string; unit: string; price: string; metaLabel: string; discontinued: boolean;
   refButtons: { value: string; label: string }[]; showSpec: boolean;
-  inputUnit: string; inputSpecification: string; originalUnit: string; originalSpecification: string };
+  inputUnit: string; inputSpecification: string; originalUnit: string; originalSpecification: string;
+  partyId: string | null; catalogVariantId: string | null; product: string; brand: string; rememberRegular: boolean };
 type TodoLine = { lineId: string; draftCustomerId: string; customerName: string; productName: string;
   quantity: string; unit: string };
 type TodoGroup = { key: 'missingUnit' | 'missingQuantity' | 'pendingPrice'; title: string; count: number;
@@ -66,6 +67,7 @@ type DrawerVoicePhase = '' | '准备录音' | '录音中' | '正在识别';
 type PriceEditSheet = { draftCustomerId: string; lineId: string; customerName: string; productName: string;
   quantity: string; unit: string; price: string; catalogPriceCents: number | null; catalogPriceText: string;
   partyId: string | null; originalPriceSource: string; remember: boolean; forgetRegular: boolean; error: string;
+  createAndRemember: boolean;
   openedRevision: number };
 type SheetPreviewCustomer = ReturnType<typeof tripView>['customers'][number] & {
   pendingPrices: number; allPending: boolean; displayTotal: string };
@@ -830,7 +832,7 @@ Page({
     const todoTotalCount = todoChecklist.reduce((sum, group) => sum + group.count, 0);
     const todoTurnId = recent && recent.status !== 'running' && todoChecklist.length ? recent.id : '';
     const showPriceGuide = !this.data.priceGuideDismissed && Boolean(draftInfo &&
-      draftInfo.customers.some(customer => customer.lines.some(line => line.priceSource === 'catalog')));
+      draftInfo.customers.some(customer => customer.lines.some(line => !line.pending)));
     const navTitle = !this.data.signedIn || !this.data.confirmed ? '录单助手'
       : (this.delivery && this.delivery.shops.length
         ? `送货助手（${this.delivery.shops.filter(shop => shop.locked).length}/${this.delivery.shops.length} 已送达）`
@@ -1241,6 +1243,7 @@ Page({
       catalogPriceText: catalog ? `¥${money(catalog.priceCents)}` : '',
       partyId: typeof customer.partyId === 'string' ? customer.partyId : null,
       originalPriceSource: source, remember: source === 'customer_price', forgetRegular: false, error: '',
+      createAndRemember: false,
       openedRevision: this.draft.revision,
     };
     if (this.priceSheetTimer !== null) {
@@ -1273,6 +1276,12 @@ Page({
     this.setData({ priceEditSheet: { ...sheet, remember: !sheet.remember, forgetRegular: false, error: '' } });
   },
 
+  togglePriceModalCreateAndRemember() {
+    const sheet = this.data.priceEditSheet;
+    if (!sheet || sheet.partyId || sheet.customerName === '未命名客户') return;
+    this.setData({ priceEditSheet: { ...sheet, createAndRemember: !sheet.createAndRemember, error: '' } });
+  },
+
   restoreCatalogPriceInSheet() {
     const sheet = this.data.priceEditSheet;
     if (!sheet || sheet.catalogPriceCents === null) return;
@@ -1294,12 +1303,40 @@ Page({
       this.setData({ priceEditSheet: { ...sheet, error: '单价需大于 0，最多两位小数' } });
       return;
     }
+    const createAndRemember = !sheet.partyId && sheet.createAndRemember && sheet.customerName !== '未命名客户';
     const rememberRegular = sheet.remember && Boolean(sheet.partyId);
     const forgetRegular = sheet.forgetRegular;
     const restored = forgetRegular && sheet.catalogPriceCents !== null && unitPriceCents === sheet.catalogPriceCents;
+    const token = agentSession.token;
+    if (!token) return;
     this.setData({ priceEditSheet: { ...sheet, error: '' } });
     return this.run(async () => {
       try {
+        if (createAndRemember) {
+          let customerId: string;
+          try {
+            const created = await workspaceRequest<{ customer: { id: string; name: string } }>('POST', '/customers',
+              token, { requestId: newId(), name: sheet.customerName });
+            customerId = created.customer.id;
+          } catch (error) {
+            if (!(error instanceof WorkspaceError) || error.code !== 'customer_already_exists') throw error;
+            const list = await workspaceRequest<{ customers: { id: string; name: string }[] }>('GET', '/customers', token);
+            const existing = list.customers.find(customer => sameName(customer.name, sheet.customerName));
+            if (!existing) throw error;
+            customerId = existing.id;
+          }
+          const choice = await this.request<ChoiceResult>('/agent/customer-choice', {
+            draftId: draft.id, revision: sheet.openedRevision, draftCustomerId: sheet.draftCustomerId,
+            choice: 'existing', customerId, remember: false });
+          await this.request('/agent/customer-price', { draftId: draft.id, revision: choice.revision,
+            draftCustomerId: sheet.draftCustomerId, lineId: sheet.lineId, unitPriceCents,
+            rememberRegular: true, forgetRegular: false });
+          this.closePriceEditSheet();
+          await this.reload();
+          this.syncPriceDrawerRows();
+          this.notify('已保存并记住熟客价');
+          return;
+        }
         await this.request('/agent/customer-price', { draftId: draft.id, revision: sheet.openedRevision,
           draftCustomerId: sheet.draftCustomerId, lineId: sheet.lineId, unitPriceCents, rememberRegular, forgetRegular });
         this.closePriceEditSheet();
@@ -1307,7 +1344,10 @@ Page({
         this.syncPriceDrawerRows();
         this.notify(restored ? '已恢复库内原价' : rememberRegular ? '已保存并记住熟客价' : '已更新单价');
       } catch (error) {
-        if (error instanceof WorkspaceError && error.status === 401) throw error;
+        if (error instanceof WorkspaceError && (error.status === 401 || (error.status === 403 && error.code === 'account_disabled'))) throw error;
+        if (createAndRemember) {
+          try { await this.reload(); } catch { /* 刷新失败时保留原草稿，仅如实报错。 */ }
+        }
         await this.reloadAfterConflict(error, priceSheetConflicts);
         if (this.data.priceEditSheet) {
           this.setData({ priceEditSheet: { ...this.data.priceEditSheet, error: errorMessage(error) } });
@@ -1383,7 +1423,10 @@ Page({
       metaLabel: [lineMetaLabel(line), catalogHintText(line.priceHint, discontinued)].filter(Boolean).join(' · '),
       discontinued, refButtons: catalogReferencePrices(line.priceHint),
       showSpec: false, inputUnit: line.unit, inputSpecification: line.specification,
-      originalUnit: line.unit, originalSpecification: line.specification };
+      originalUnit: line.unit, originalSpecification: line.specification,
+      partyId: typeof customer.partyId === 'string' ? customer.partyId : null,
+      catalogVariantId: line.catalogVariantId ?? null, product: line.product, brand: line.brand,
+      rememberRegular: false };
   },
 
   buildPriceRows(): PriceDrawerRow[] {
@@ -1407,11 +1450,12 @@ Page({
     const priceEdited = previous.price.trim() !== '';
     const unitEdited = previous.inputUnit.trim() !== previous.originalUnit.trim();
     const specEdited = previous.inputSpecification.trim() !== previous.originalSpecification.trim();
-    if (!priceEdited && !unitEdited && !specEdited) return fresh;
+    if (!priceEdited && !unitEdited && !specEdited) return { ...fresh, rememberRegular: previous.rememberRegular };
     return { ...fresh,
       price: priceEdited ? previous.price : fresh.price,
       inputUnit: unitEdited ? previous.inputUnit : fresh.inputUnit,
-      inputSpecification: specEdited ? previous.inputSpecification : fresh.inputSpecification };
+      inputSpecification: specEdited ? previous.inputSpecification : fresh.inputSpecification,
+      rememberRegular: previous.rememberRegular };
   },
 
   syncPriceDrawerRows(): void {
@@ -1907,8 +1951,17 @@ Page({
     this.setData(patch);
   },
 
-  applyRefPrice(event: WechatMiniprogram.TouchEvent) {
-    const lineId = String(event.currentTarget.dataset.line ?? '');
+  toggleQuickPriceRemember() {
+    const row = this.data.activePriceRow;
+    if (!row || !row.partyId) return;
+    const index = this.data.priceDrawerRows.findIndex(entry => entry.lineId === row.lineId);
+    if (index < 0) return;
+    const rememberRegular = !row.rememberRegular;
+    this.setData({ [`priceDrawerRows[${index}].rememberRegular`]: rememberRegular,
+      'activePriceRow.rememberRegular': rememberRegular });
+  },
+
+  applyRefPrice(event: WechatMiniprogram.TouchEvent) {    const lineId = String(event.currentTarget.dataset.line ?? '');
     const value = String(event.currentTarget.dataset.value ?? '');
     if (!value) return;
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
@@ -2131,6 +2184,9 @@ Page({
       this.notify('还没有改动');
       return;
     }
+    const rememberRows = this.data.priceDrawerRows.filter(row => row.rememberRegular && Boolean(row.partyId)
+      && row.inputUnit.trim() && nullablePrice(row.price) !== null && validTextPrice(row.price.trim())
+      && (row.catalogVariantId || row.product.trim()));
     this.setData({ priceDrawerError: '' });
     return this.run(async () => {
       try {
@@ -2141,7 +2197,35 @@ Page({
         const nextRows = this.buildPriceRows();
         this.setData({ priceDrawerRows: nextRows, priceDrawerDirty: false, priceDrawerError: '',
           priceDrawerFocusId: '', priceFlash: {}, ...this.quickPriceResetPatch() });
-        if (typeof wx.showToast === 'function') wx.showToast({ title: '已保存修改', icon: 'success' });
+        let remembered = 0;
+        let failed = 0;
+        for (const row of rememberRows) {
+          if (!row.partyId) continue;
+          const unchanged = row.inputUnit.trim() === row.originalUnit.trim()
+            && row.inputSpecification.trim() === row.originalSpecification.trim();
+          const body: Record<string, unknown> = { requestId: newId(), unitPriceCents: yuanToCents(row.price.trim()) };
+          if (row.catalogVariantId && unchanged) body.catalogVariantId = row.catalogVariantId;
+          else {
+            body.product = row.product;
+            body.brand = row.brand;
+            body.specification = row.inputSpecification.trim();
+            body.unit = row.inputUnit.trim();
+          }
+          try {
+            await workspaceRequest('POST', `/customers/${encodeURIComponent(row.partyId)}/prices`,
+              agentSession.token, body);
+            remembered += 1;
+          } catch (error) {
+            if (error instanceof WorkspaceError && (error.status === 401 || (error.status === 403 && error.code === 'account_disabled'))) throw error;
+            failed += 1;
+          }
+        }
+        if (failed > 0) {
+          this.setData({ priceDrawerError: `单价已保存到本单，但有 ${failed} 项熟客价记住失败` });
+          this.notify(`熟客价有 ${failed} 项没记住`);
+        } else if (remembered > 0) {
+          if (typeof wx.showToast === 'function') wx.showToast({ title: `已保存并记住 ${remembered} 项熟客价`, icon: 'success' });
+        } else if (typeof wx.showToast === 'function') wx.showToast({ title: '已保存修改', icon: 'success' });
       } catch (error) {
         if (error instanceof WorkspaceError && error.code === 'draft_confirmed') {
           this.closeOrderSheet();

@@ -229,6 +229,23 @@
   color: var(--ink-3);
   overflow-wrap: anywhere;
 }
+.metric-card-link {
+  transition: transform var(--dur-press) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
+}
+.metric-card-link:active {
+  background: var(--surface-sunken);
+  transform: scale(0.986);
+}
+.metric-link {
+  margin-top: 8rpx;
+  padding-top: 8rpx;
+  border-top: 1rpx solid var(--hairline);
+  font-size: 26rpx;
+  font-weight: 600;
+  line-height: 1.4;
+  color: var(--primary);
+  overflow-wrap: anywhere;
+}
 
 /* ---- 全宽重试条 ---- */
 .retry-banner {

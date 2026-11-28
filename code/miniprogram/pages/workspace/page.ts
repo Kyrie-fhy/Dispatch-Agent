@@ -1,5 +1,5 @@
 import { agentSession, clearAgentSession } from '../../services/agent-session';
-import { emptyItem, ItemInput, money, nullablePrice } from '../../core/orders';
+import { emptyItem, ItemInput, money, nullablePrice, validTextPrice, yuanToCents } from '../../core/orders';
 import { Material, materialImagePattern, MaterialSource } from '../../core/materials';
 import { localDay, OpeningPreview, ReceiptPreview, Sheet } from '../../core/settlement';
 import { textOrderLimit, textOrderQuestions } from '../../core/text-order';
@@ -33,7 +33,7 @@ function sheetEditor() {
     },
     paymentPreview: null as ReturnType<typeof settlementPreview> | null,
     payment: { amount: '', day: '', source: '' },
-    fieldEdit: null as { id: string; receivedQuantity: string; price: string } | null,
+    fieldEdit: null as { id: string; receivedQuantity: string; price: string; rememberRegular?: boolean } | null,
     amendment: [] as ItemInput[],
     amendmentForm: [] as ReturnType<typeof formLines>,
     replacements: {} as Record<string, DeliveryMark>,
@@ -735,7 +735,8 @@ Page({
     }
   },
 
-  writeSheet(route: string, input: object, successToast?: string) {
+  writeSheet(route: string, input: object, successToast?: string,
+    afterSave?: (generation: number, token: string) => Promise<void>) {
     const target = this.data.sheetTarget;
     if (!target || !this.token) return;
     return this.run(async generation => {
@@ -762,6 +763,9 @@ Page({
         if (error instanceof WorkspaceError && error.status === 401) throw error;
         throw new Error('本次操作已保存，请重新读取单据');
       }
+      if (afterSave && generation === this.generation) {
+        await afterSave(generation, token);
+      }
       if (successToast && generation === this.generation) {
         wx.showToast?.({ title: successToast, icon: 'success' });
       }
@@ -778,7 +782,8 @@ Page({
     if (!this.data.deliveryMvp || !sheet || !this.sheetReady() || sheet.reviewed) return;
     const line = sheet.lines.find(line => line.id === event.currentTarget.dataset.id);
     if (!line) return;
-    this.setData({ error: '', fieldEdit: { id: line.id, receivedQuantity: String(line.receivedQuantity), price: line.price ?? '' } });
+    this.setData({ error: '', fieldEdit: { id: line.id, receivedQuantity: String(line.receivedQuantity),
+      price: line.price ?? '', rememberRegular: false } });
   },
 
   toggleFieldEdit(event: WechatMiniprogram.TouchEvent) {
@@ -791,7 +796,8 @@ Page({
     }
     const line = sheet.lines.find(line => line.id === id);
     if (!line) return;
-    this.setData({ error: '', fieldEdit: { id: line.id, receivedQuantity: String(line.receivedQuantity), price: line.price ?? '' } });
+    this.setData({ error: '', fieldEdit: { id: line.id, receivedQuantity: String(line.receivedQuantity),
+      price: line.price ?? '', rememberRegular: false } });
   },
 
   stepReceivedQuantity(event: WechatMiniprogram.TouchEvent) {
@@ -812,12 +818,44 @@ Page({
     this.setData({ fieldEdit: { ...this.data.fieldEdit, [field]: event.detail.value } });
   },
 
+  toggleDeliveryRememberPrice() {
+    const fieldEdit = this.data.fieldEdit;
+    if (!fieldEdit || !this.sheetReady() || !this.data.sheet || this.data.sheet.reviewed) return;
+    this.setData({ fieldEdit: { ...fieldEdit, rememberRegular: !fieldEdit.rememberRegular } });
+  },
+
   saveFieldEdit() {
     const { sheet, fieldEdit } = this.data;
     if (!sheet || !fieldEdit || !this.sheetReady() || sheet.reviewed) return;
+    const line = sheet.lines.find(entry => entry.id === fieldEdit.id);
+    const partyId = (sheet as unknown as { partyId?: string }).partyId;
+    const price = nullablePrice(fieldEdit.price);
+    const remember = Boolean(fieldEdit.rememberRegular) && Boolean(partyId) && price !== null
+      && validTextPrice(price) && Boolean(line);
+    const afterSave = remember && line && partyId && price !== null ? async (_generation: number, token: string) => {
+      const body: Record<string, unknown> = { requestId: newId(), unitPriceCents: yuanToCents(price) };
+      if (line.catalogVariantId) body.catalogVariantId = line.catalogVariantId;
+      else {
+        body.product = line.product;
+        body.brand = line.brand || '';
+        body.specification = line.specification || '';
+        body.unit = line.unit;
+      }
+      try {
+        await workspaceRequest('POST', `/customers/${encodeURIComponent(partyId)}/prices`, token, body);
+        wx.showToast?.({ title: '已保存并记住熟客价', icon: 'success' });
+      } catch (error) {
+        if (error instanceof WorkspaceError && (error.status === 401 || (error.status === 403 && error.code === 'account_disabled'))) {
+          throw error;
+        }
+        // 单据已经保存成功，记住熟客价失败不回滚单据，只如实提示补记。
+        this.setData({ error: '单据已保存，但熟客价未记住，可去熟客档案补记' });
+        wx.showToast?.({ title: '单据已保存，熟客价未记住', icon: 'none' });
+      }
+    } : undefined;
     return this.writeSheet('/delivery/line', { version: sheet.version, statusRevision: sheet.statusRevision,
-      lineId: fieldEdit.id, receivedQuantity: fieldEdit.receivedQuantity.trim(), price: nullablePrice(fieldEdit.price) },
-      '已保存这一行');
+      lineId: fieldEdit.id, receivedQuantity: fieldEdit.receivedQuantity.trim(), price },
+      remember ? undefined : '已保存这一行', afterSave);
   },
 
   completeDelivery() {
@@ -828,7 +866,8 @@ Page({
       if (missing) {
         this.setData({
           error: `「${missing.productLabel}」还缺单价，补完才能锁账`,
-          fieldEdit: { id: missing.id, receivedQuantity: String(missing.receivedQuantity), price: '' },
+          fieldEdit: { id: missing.id, receivedQuantity: String(missing.receivedQuantity), price: '',
+            rememberRegular: false },
         });
         wx.showToast?.({ title: '请先补填缺价货品单价', icon: 'none' });
         return;

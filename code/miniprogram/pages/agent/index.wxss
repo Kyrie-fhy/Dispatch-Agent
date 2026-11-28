@@ -1327,6 +1327,22 @@ page {
   transition: background-color var(--dur-fast) var(--ease-out), text-decoration-color var(--dur-fast) var(--ease-out);
 }
 .price-tap:active { background: var(--primary-weak); text-decoration-color: var(--primary); }
+.price-tap-pill {
+  gap: 8rpx;
+  min-height: 72rpx;
+  padding: 0 18rpx;
+  background: var(--surface-sunken);
+  border: 1rpx solid var(--hairline-strong);
+  border-radius: var(--radius-pill);
+  text-decoration: none;
+}
+.price-tap-pill:active {
+  background: var(--primary-weak);
+  border-color: var(--primary);
+  text-decoration: none;
+}
+.price-tap-value { font-size: 30rpx; font-weight: 700; line-height: 1.2; color: var(--ink); }
+.price-tap-edit { font-size: 24rpx; font-weight: 600; line-height: 1.2; color: var(--primary); }
 .line-original { color: var(--ink-3); font-size: 24rpx; text-decoration: line-through; text-decoration-thickness: 2rpx; }
 .todo-tag {
   display: inline-flex;
@@ -1544,6 +1560,24 @@ page {
 .quick-price-close::after { border: 0; }
 .quick-price-close:active { background: var(--surface-sunken); }
 .quick-price-refs { display: flex; flex-wrap: wrap; gap: 10rpx; }
+.quick-price-remember {
+  display: flex;
+  align-items: center;
+  gap: 12rpx;
+  min-height: 76rpx;
+  padding: 0 6rpx;
+  border-radius: var(--radius-sm);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.quick-price-remember:active { background: var(--surface-sunken); }
+.quick-price-remember-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 28rpx;
+  line-height: 1.45;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
 .quick-price-input-row { display: flex; align-items: center; gap: 12rpx; }
 .quick-price-input { flex: 1; min-width: 0; width: auto; }
 .quick-price-next {

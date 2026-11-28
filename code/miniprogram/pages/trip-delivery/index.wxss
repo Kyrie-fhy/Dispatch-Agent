@@ -418,6 +418,48 @@
   font-weight: 700;
   color: var(--ink);
 }
+.editor-remember {
+  display: flex;
+  align-items: center;
+  gap: 14rpx;
+  min-height: 76rpx;
+  margin-top: 16rpx;
+  padding: 0 16rpx;
+  background: var(--surface);
+  border: 1rpx solid var(--hairline-strong);
+  border-radius: var(--radius-md);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.editor-remember:active { background: var(--primary-weak); }
+.editor-check {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 44rpx;
+  height: 44rpx;
+  box-sizing: border-box;
+  background: var(--surface);
+  border: 2rpx solid var(--hairline-strong);
+  border-radius: var(--radius-sm);
+  color: var(--on-primary);
+  font-size: 30rpx;
+  font-weight: 700;
+  line-height: 1;
+  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
+}
+.editor-check.checked {
+  background: var(--primary);
+  border-color: var(--primary);
+}
+.editor-remember-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 28rpx;
+  line-height: 1.45;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+}
 .editor-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

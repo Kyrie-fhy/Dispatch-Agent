@@ -277,6 +277,12 @@ Page({
     });
   },
 
+  openCustomers(): void {
+    if (agentSession.token && !this.data.busy) {
+      wx.navigateTo({ url: '/pages/customers/index' });
+    }
+  },
+
   openWorkspace(): void {
     if (agentSession.token && !this.data.busy && this.data.canEditForm) {
       wx.navigateTo({ url: '/pages/workspace/index?from=agent' });

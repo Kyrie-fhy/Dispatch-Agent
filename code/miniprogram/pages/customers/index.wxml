@@ -1,0 +1,221 @@
+<view class="customers">
+  <view wx:if="{{error && signedIn}}" class="error">{{error}}</view>
+
+  <block wx:if="{{!signedIn}}">
+    <view wx:if="{{authGate === 'disabled'}}" class="card gate-card">
+      <view class="gate-badge">账号受限</view>
+      <view class="gate-title">当前账号已暂停使用</view>
+      <view class="gate-desc">{{disabledMessage || '当前账号已暂停使用，请联系管理员'}}</view>
+      <button class="btn-primary gate-btn" bindtap="goAssistant">回助手页</button>
+    </view>
+    <view wx:else class="card account-card">
+      <view class="empty-title">微信登录后管理熟客档案</view>
+      <view class="hint">登录后可以新建熟客、维护微信群名与叫法、设置熟客专属价。</view>
+      <button class="btn-primary" bindtap="goAssistant">去助手登录</button>
+    </view>
+  </block>
+
+  <block wx:else>
+    <block wx:if="{{!selectedCustomer}}">
+      <view class="page-head">
+        <view class="page-head-main">
+          <view class="page-title">熟客档案</view>
+          <view class="page-sub num">{{customersLoaded ? customers.length + ' 家熟客' : '正在同步…'}}</view>
+        </view>
+        <button class="btn-primary head-create" bindtap="openCreate" disabled="{{busy}}">+ 新建熟客</button>
+      </view>
+
+      <view class="search-row">
+        <input class="search-input" value="{{search}}" placeholder="按店名搜索熟客" maxlength="40"
+          confirm-type="search" bindinput="onSearchInput" disabled="{{busy}}" />
+      </view>
+
+      <view wx:if="{{listError}}" class="retry-banner error-row">
+        <text class="retry-text">{{listError}}</text>
+        <button class="btn-ghost retry-inline-btn" bindtap="retryLoad" disabled="{{busy}}">重试</button>
+      </view>
+
+      <view wx:if="{{customersLoaded && !customers.length}}" class="card empty-card">
+        <view class="empty-title">还没有熟客档案</view>
+        <view class="hint">建档后可以记住微信群名与叫法，下次报单直接带出熟客价。</view>
+        <button class="btn-primary" bindtap="openCreate" disabled="{{busy}}">+ 新建第一位熟客</button>
+      </view>
+
+      <view wx:elif="{{customersLoaded && customers.length && !filteredCustomers.length}}" class="empty-note">
+        没有匹配「{{search}}」的熟客
+      </view>
+
+      <view wx:if="{{filteredCustomers.length}}" class="customer-list">
+        <view wx:for="{{filteredCustomers}}" wx:key="id" class="customer-card" data-id="{{item.id}}"
+          bindtap="openCustomer">
+          <view class="customer-main">
+            <view class="customer-name">{{item.name}}</view>
+            <view class="customer-meta num">{{item.meta}}</view>
+            <view wx:if="{{item.deliveredText}}" class="customer-delivered num">{{item.deliveredText}}</view>
+          </view>
+          <view class="customer-arrow">›</view>
+        </view>
+      </view>
+
+      <view wx:if="{{createOpen}}" class="modal-mask" bindtap="closeCreate">
+        <view class="modal-panel" catchtap="noop">
+          <view class="modal-head">
+            <text class="modal-title">新建熟客</text>
+            <button class="modal-close" bindtap="closeCreate" disabled="{{busy}}">关闭</button>
+          </view>
+          <text class="field-label">正式店名</text>
+          <input class="field-input" value="{{createName}}" placeholder="例如 王记餐饮" maxlength="60"
+            bindinput="inputCreateName" disabled="{{busy}}" />
+          <text class="field-label">微信群名或常用叫法（可选）</text>
+          <textarea class="field-textarea" value="{{createAliases}}" placeholder="多个叫法用逗号或换行分隔"
+            maxlength="400" auto-height bindinput="inputCreateAliases" disabled="{{busy}}" />
+          <text wx:if="{{createError}}" class="field-error">{{createError}}</text>
+          <view class="modal-actions">
+            <button class="btn-ghost modal-btn" bindtap="closeCreate" disabled="{{busy}}">取消</button>
+            <button class="btn-primary modal-btn" bindtap="submitCreate" loading="{{busy}}" disabled="{{busy}}">保存熟客</button>
+          </view>
+        </view>
+      </view>
+    </block>
+
+    <block wx:else>
+      <view class="detail-back" bindtap="backToList">‹ 全部熟客</view>
+
+      <view class="detail-hero">
+        <view class="detail-name">{{selectedCustomer.name}}</view>
+        <view class="detail-sub num">{{detailAliases.length}} 条叫法 · {{detailPrices.length}} 个熟客价</view>
+      </view>
+
+      <view wx:if="{{detailError}}" class="retry-banner error-row">
+        <text class="retry-text">{{detailError}}</text>
+        <button class="btn-ghost retry-inline-btn" bindtap="retryDetail" disabled="{{busy}}">重试</button>
+      </view>
+
+      <view class="card section">
+        <view class="section-head">
+          <view class="section-title">微信群名与叫法</view>
+          <view wx:if="{{detailAliases.length}}" class="count-pill num">{{detailAliases.length}} 条</view>
+        </view>
+        <view wx:if="{{detailAliases.length}}" class="alias-list">
+          <view wx:for="{{detailAliases}}" wx:key="alias" class="alias-row">
+            <text class="alias-name">{{item.alias}}</text>
+            <button class="btn-danger-ghost alias-btn" data-alias="{{item.alias}}" bindtap="unbindAlias"
+              disabled="{{busy}}">解绑</button>
+          </view>
+        </view>
+        <view wx:else class="section-empty">还没有记录微信群名或叫法。</view>
+        <view class="inline-form">
+          <input class="field-input inline-input" value="{{newAlias}}" placeholder="新增微信群名或常用叫法"
+            maxlength="40" bindinput="inputNewAlias" disabled="{{busy}}" confirm-type="done" bindconfirm="addAlias" />
+          <button class="btn-secondary inline-btn" bindtap="addAlias" disabled="{{busy}}">添加叫法</button>
+        </view>
+        <text wx:if="{{aliasError}}" class="field-error">{{aliasError}}</text>
+      </view>
+
+      <view class="card section">
+        <view class="section-head">
+          <view class="section-title">熟客专属价</view>
+          <button class="btn-secondary section-add" bindtap="openAddPrice" disabled="{{busy}}">+ 添加熟客价</button>
+        </view>
+        <view wx:if="{{detailPrices.length}}" class="price-list">
+          <view wx:for="{{detailPrices}}" wx:key="id" class="price-row">
+            <view class="price-main">
+              <view class="price-product">{{item.product}}</view>
+              <view class="price-meta num">{{item.metaLabel}}</view>
+              <view class="price-value-line">
+                <text class="price-value num">{{item.priceText}}</text>
+                <text wx:if="{{item.catalogPriceText}}" class="price-original num">{{item.catalogPriceText}}</text>
+                <text wx:if="{{item.warn}}" class="warn-tag">已下架</text>
+              </view>
+            </view>
+            <view class="price-actions">
+              <button class="btn-ghost price-btn" data-id="{{item.id}}" bindtap="openEditPrice" disabled="{{busy}}">改价</button>
+              <button class="btn-danger-ghost price-btn" data-id="{{item.id}}"
+                data-label="{{item.product}}" bindtap="deletePrice" disabled="{{busy}}">删除</button>
+            </view>
+          </view>
+        </view>
+        <view wx:else class="section-empty">还没有设置熟客价，添加后报单会自动带出。</view>
+      </view>
+
+      <view wx:if="{{detailHistory.length}}" class="card section">
+        <view class="section-head">
+          <view class="section-title">最近送达历史价参考</view>
+        </view>
+        <view class="history-list">
+          <view wx:for="{{detailHistory}}" wx:key="key" class="history-row">
+            <view class="history-main">
+              <view class="history-product">{{item.productName}}</view>
+              <view class="history-meta num">{{item.brand ? item.brand + ' · ' : ''}}{{item.specification ? item.specification + ' · ' : ''}}{{item.unit}} · {{item.priceText}}{{item.dateText ? ' · ' + item.dateText : ''}}</view>
+            </view>
+            <button class="btn-secondary history-btn" data-key="{{item.key}}" bindtap="useHistoryPrice"
+              disabled="{{busy}}">设为熟客价</button>
+          </view>
+        </view>
+      </view>
+
+      <view wx:if="{{priceModalOpen}}" class="modal-mask" bindtap="closePriceModal">
+        <view class="modal-panel price-panel" catchtap="noop">
+          <view class="modal-head">
+            <text class="modal-title">{{editingPriceId ? '改熟客价' : '添加熟客价'}}</text>
+            <button class="modal-close" bindtap="closePriceModal" disabled="{{busy}}">关闭</button>
+          </view>
+
+          <view class="mode-seg">
+            <view class="mode-item {{priceMode === 'catalog' ? 'on' : ''}}" data-mode="catalog"
+              bindtap="switchPriceMode">选货品库规格</view>
+            <view class="mode-item {{priceMode === 'external' ? 'on' : ''}}" data-mode="external"
+              bindtap="switchPriceMode">手填库外货品</view>
+          </view>
+
+          <block wx:if="{{priceMode === 'catalog'}}">
+            <input class="field-input" value="{{priceSearch}}" placeholder="搜索货品库品名或规格"
+              maxlength="60" bindinput="inputPriceSearch" disabled="{{busy}}" />
+            <view wx:if="{{selectedVariant}}" class="selected-variant">
+              <text class="selected-variant-name">{{selectedVariant.label}}</text>
+              <text class="selected-variant-unit num">{{selectedVariant.unit || '未标单位'}}</text>
+            </view>
+            <view wx:if="{{priceSearching}}" class="section-empty">正在查货品库…</view>
+            <view wx:if="{{priceResults.length}}" class="catalog-list">
+              <view wx:for="{{priceResults}}" wx:key="variantId"
+                class="catalog-row {{selectedVariant && selectedVariant.variantId === item.variantId ? 'on' : ''}}"
+                data-variant="{{item.variantId}}" bindtap="selectPriceVariant">
+                <view class="catalog-main">
+                  <view class="catalog-name">{{item.label}}</view>
+                  <view class="catalog-meta num">{{item.metaLabel}} · {{item.priceLabel}}</view>
+                </view>
+                <view class="catalog-check">{{selectedVariant && selectedVariant.variantId === item.variantId ? '已选' : '选它'}}</view>
+              </view>
+            </view>
+            <view wx:elif="{{!priceSearching && !priceResults.length}}" class="section-empty">没有匹配的货品规格，可以切到手填库外货品。</view>
+          </block>
+
+          <block wx:else>
+            <text class="field-label">品名</text>
+            <input class="field-input" value="{{priceProduct}}" placeholder="例如 手工水饺" maxlength="60"
+              bindinput="inputPriceProduct" disabled="{{busy}}" />
+            <text class="field-label">品牌（可选）</text>
+            <input class="field-input" value="{{priceBrand}}" placeholder="例如 安井" maxlength="60"
+              bindinput="inputPriceBrand" disabled="{{busy}}" />
+            <text class="field-label">规格（可选）</text>
+            <input class="field-input" value="{{priceSpecification}}" placeholder="例如 1kg" maxlength="60"
+              bindinput="inputPriceSpecification" disabled="{{busy}}" />
+            <text class="field-label">计价单位</text>
+            <input class="field-input" value="{{priceUnit}}" placeholder="例如 袋" maxlength="20"
+              bindinput="inputPriceUnit" disabled="{{busy}}" />
+          </block>
+
+          <text class="field-label">熟客单价（元）</text>
+          <input class="field-input num" type="digit" value="{{priceValue}}" placeholder="例如 12.50"
+            maxlength="18" bindinput="inputPriceValue" disabled="{{busy}}" />
+          <text wx:if="{{priceError}}" class="field-error">{{priceError}}</text>
+
+          <view class="modal-actions">
+            <button class="btn-ghost modal-btn" bindtap="closePriceModal" disabled="{{busy}}">取消</button>
+            <button class="btn-primary modal-btn" bindtap="savePrice" loading="{{busy}}" disabled="{{busy}}">保存熟客价</button>
+          </view>
+        </view>
+      </view>
+    </block>
+  </block>
+</view>

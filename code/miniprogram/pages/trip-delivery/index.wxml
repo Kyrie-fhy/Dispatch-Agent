@@ -62,6 +62,10 @@
               <view class="editor-label">单价（元）</view>
               <input class="price-input num" type="digit" maxlength="18" value="{{fieldEdit.price}}" data-field="price" bindinput="editDeliveryField" confirm-type="done" bindconfirm="saveFieldEdit" disabled="{{busy}}" placeholder="待补价" />
             </view>
+            <view wx:if="{{sheet.partyId && fieldEdit.price}}" class="editor-remember" bindtap="toggleDeliveryRememberPrice">
+              <view class="editor-check {{fieldEdit.rememberRegular ? 'checked' : ''}}">{{fieldEdit.rememberRegular ? '✓' : ''}}</view>
+              <text class="editor-remember-text">同时记住为「{{sheet.customer}}」的熟客价</text>
+            </view>
             <view class="editor-actions">
               <button class="btn-secondary editor-btn" bindtap="cancelSheetAction" disabled="{{busy}}">取消</button>
               <button class="btn-primary editor-btn" bindtap="saveFieldEdit" disabled="{{busy}}">完成这一行</button>

@@ -48,7 +48,7 @@ type PriceOption = { cents: number; text: string; brand?: string; spec?: string 
 type PriceHint = { draftCustomerId: string; lineId: string; text: string; options: PriceOption[]; adoptable: boolean };
 type PriceAdoptLine = { draftCustomerId: string; lineId: string; unitPriceCents: number;
   variant?: { brand: string; spec: string } };
-type QuestionView = Question & { missingCustomer: boolean };
+type QuestionView = Question & { missingCustomer: boolean; key: string; longText: boolean };
 type PriceDrawerRow = { lineId: string; draftCustomerId: string; customerName: string; showCustomer: boolean;
   productName: string; quantity: string; unit: string; price: string; metaLabel: string; discontinued: boolean;
   refButtons: { value: string; label: string }[]; showSpec: boolean;
@@ -113,15 +113,14 @@ function catalogCandidateView(candidate: CatalogCandidate): CatalogCandidateView
     label: `${name} ${priced}${candidate.status === 'discontinued' ? ' · 已下架' : ''}` };
 }
 
-// 缺项追问已由「本轮待处理清单卡」或「待填店名卡」承接时，不再重复刷出长文本提示。
+// 缺项追问已由「本轮待处理清单卡」「待填店名卡」「选门店卡」承接时，旧文本黄卡一律不再刷出。
 function fieldQuestionCovered(question: Question, draft: TripDraft | null): boolean {
-  if (!draft || question.options.length || !question.text.includes('请补齐')) return false;
-  const fields = question.text.slice(question.text.indexOf('请补齐') + 3);
-  if (/货品|品牌|规格/.test(fields)) return false;
-  const lines = draft.customers.flatMap(customer => customer.items).filter(line => line.product.trim());
-  if (/单位/.test(fields) && !lines.some(line => !line.unit.trim())) return false;
-  if (/数量/.test(fields) && !lines.some(line => !/^[1-9]\d*$/.test(line.quantity.trim()))) return false;
-  return /单位|数量/.test(fields);
+  if (!draft || question.options.length > 0) return false;
+  const text = question.text;
+  if (text.includes('请补齐') && /单位|数量/.test(text) && !/货品|品牌|规格/.test(text)) return true;
+  if (text.includes('请填写客户名称') || text.includes('客户名称')) return true;
+  if (text.includes('请选择已有客户或明确新建') || text.includes('是哪家熟客？')) return true;
+  return false;
 }
 
 function priceHintView(suggestion: DraftPriceSuggestion): PriceHint | null {
@@ -197,14 +196,8 @@ function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boole
     }
   }
   if (!(last && !confirmed && !undone && turn.status === 'completed')) links = [];
-  questions = questions.filter(question => !draft || !question.text.includes('是哪家熟客？')
-    || draft.customers.some(customer => customer.partyId === undefined && customer.customer.trim() === (question.customer || '').trim()));
-  // 补好店名后旧追问立即消失，仍在缺口时再给出就地填写入口。
-  questions = questions.filter(question => !draft || !question.text.includes('客户名称')
-    || draft.customers.some(customer => !customer.customer.trim()));
+  const hasUnnamedCustomer = Boolean(draft && draft.customers.some(customer => !customer.customer.trim()));
   questions = questions.filter(question => !fieldQuestionCovered(question, draft));
-  const questionViews: QuestionView[] = questions.map(question =>
-    ({ ...question, missingCustomer: question.text.includes('客户名称') }));
   const showChoices = Boolean(last && !confirmed && turn.status === 'completed');
   const issued = Boolean(latestPreview && confirmed && preview && preview.previewId === confirmedPreviewId);
   const skipped = Boolean(preview && !issued &&
@@ -228,8 +221,15 @@ function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boole
   const deliveryActive = Boolean(proposal && !stale && !deliveryState && turn.status === 'completed');
   const canAnswer = Boolean(last && (!confirmed || plan.some(step => step.id === 'delivery-check')) && !undone &&
     turn.status === 'completed' && end?.revision === revision);
+  // 只有最后一轮展开追问；历史回合全部收敛，最新一轮里过期的带选项确认卡也不再占屏。
+  const questionViews: QuestionView[] = !last ? [] : questions.map((question, index) => ({
+    ...question,
+    missingCustomer: question.text.includes('客户名称'),
+    key: `${turn.id}-${index}`,
+    longText: question.text.length > 72 || question.text.includes('\n'),
+  })).filter(question => !question.options.length || canAnswer);
   const canUndo = Boolean(!confirmed && !undone && !!changes.length && end?.revision === revision && turn.status !== 'running');
-  const showNameCard = Boolean(canAnswer && !confirmed && questionViews.some(question => question.missingCustomer));
+  const showNameCard = Boolean(canAnswer && !confirmed && hasUnnamedCustomer);
   const allDelivered = Boolean(delivery && delivery.shops.length > 0 && delivery.shops.every(shop => shop.locked));
   const showDeliveryFooter = Boolean(last && confirmed && turn.status === 'completed' && !deliveryActive);
   const runningStepText = turn.status === 'running'
@@ -396,7 +396,7 @@ function applyNavTitle(title: string) {
 Page({
   data: {
     signedIn: false, busy: false, polling: false, confirmed: false, error: '', text: '', textOrderLimit,
-    greetingName: '老板', samplePrompts,
+    samplePrompts,
     authGate: '' as '' | 'activation' | 'disabled', activationCode: '', disabledMessage: '',
     turns: [] as ReturnType<typeof view>[], attachments: [] as Attachment[], uploadQueue: [] as UploadQueueItem[],
     materialThumbs: {} as Record<string, string>, pendingMaterial: '', uploadLabel: '',
@@ -411,7 +411,10 @@ Page({
     memoryCustomers: [] as { id: string; name: string }[], quickCustomers: [] as { id: string; name: string }[],
     priceDrawerOpen: false, priceDrawerRows: [] as PriceDrawerRow[], priceDrawerError: '', priceDrawerFocusId: '',
     orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all' as 'all' | 'pending', orderSheetStep: 'list' as 'list' | 'preview',
-    orderSheetScrollTop: 0, orderSheetFocusId: '',
+    orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false,
+    activePriceLineId: '', activePriceRow: null as PriceDrawerRow | null, activePriceIndex: -1,
+    activePriceInput: '', quickPriceFocus: false,
+    expandedQuestions: {} as Record<string, boolean>,
     sheetPreview: null as SheetPreview | null,
     priceDrawerDirty: false,
     drawerVoiceTarget: '' as DrawerVoiceTarget, drawerVoiceLineId: '', drawerVoicePhase: '' as DrawerVoicePhase,
@@ -455,11 +458,6 @@ Page({
   thumbFailures: new Set<string>(),
   thumbLoading: false,
 
-  syncGreeting() {
-    const greetingName = (agentSession.remarkName ?? '').trim() || '老板';
-    if (this.data.greetingName !== greetingName) this.setData({ greetingName });
-  },
-
   onShow(): Promise<void> | undefined {
     this.visible = true;
     if (!agentSession.token) {
@@ -475,7 +473,6 @@ Page({
     this.setData({ signedIn: true, authGate: '', activationCode: '', disabledMessage: '' });
     const priceGuideDismissed = this.readPriceGuideDismissed();
     if (priceGuideDismissed !== this.data.priceGuideDismissed) this.setData({ priceGuideDismissed });
-    this.syncGreeting();
     if (!this.data.busy) return this.run(() => this.reload());
   },
 
@@ -510,16 +507,32 @@ Page({
     if (this.data.undoDeleteBar) this.setData({ undoDeleteBar: null });
   },
 
+  quickPriceResetPatch() {
+    return { activePriceLineId: '', activePriceRow: null as PriceDrawerRow | null, activePriceIndex: -1,
+      activePriceInput: '', quickPriceFocus: false };
+  },
+
+  resetQuickPriceBar() {
+    if (!this.data.activePriceLineId && !this.data.activePriceRow && !this.data.quickPriceFocus) return;
+    this.setData(this.quickPriceResetPatch());
+  },
+
+  closeQuickPriceBar() {
+    this.resetQuickPriceBar();
+  },
+
   onHide() {
     this.visible = false;
     this.stopPolling();
     this.clearSheetTimers();
     this.resetDrawerVoice();
     this.resetUndoDelete();
+    this.resetQuickPriceBar();
     this.lineTouch = null;
     if (this.data.swipedLineId) this.setData({ swipedLineId: '' });
     if (!this.data.orderSheetOpen && this.data.orderSheetMounted) {
-      this.setData({ orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null, priceDrawerRows: [] });
+      this.setData({ orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
+        priceDrawerRows: [], orderSheetSettled: false });
     }
     if (!this.data.customerSheet && this.data.customerSheetRender) this.setData({ customerSheetRender: null });
     if (!this.data.priceEditSheet && this.data.priceEditSheetRender) this.setData({ priceEditSheetRender: null });
@@ -556,7 +569,7 @@ Page({
     this.delivery = null;
     this.memory = null;
     this.setData({ signedIn: false, busy: false, polling: false, confirmed: false, draftsAvailable: false,
-      error: '', text: '', turns: [], attachments: [], uploadQueue: [], materialThumbs: {}, greetingName: '老板',
+      error: '', text: '', turns: [], attachments: [], uploadQueue: [], materialThumbs: {},
       readyImages: [], uploadRows: [], pendingMaterial: '',
       authGate: '', activationCode: '', disabledMessage: '',
       scrollTo: '', draftSummary: null, deliverySummary: null, navTitle: '录单助手', focusInput: false,
@@ -564,7 +577,9 @@ Page({
       voiceCorrectionHint: '', choices: [], memoryNames: [], rememberOff: {}, memoryFailed: false, notice: '', priceHints: {}, adoptableCount: 0,
       catalogChoices: [], memoryCustomers: [], quickCustomers: [], priceDrawerOpen: false, priceDrawerRows: [],
       priceDrawerError: '', priceDrawerFocusId: '', orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list',
-      orderSheetScrollTop: 0, orderSheetFocusId: '',
+      orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false,
+      activePriceLineId: '', activePriceRow: null, activePriceIndex: -1, activePriceInput: '', quickPriceFocus: false,
+      expandedQuestions: {},
       sheetPreview: null, priceDrawerDirty: false, customerSheet: null, customerSheetRender: null, inlineCustomerDrafts: {},
       drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '', priceFlash: {},
       swipedLineId: '', undoDeleteBar: null,
@@ -627,7 +642,6 @@ Page({
       agentSession.remarkName = result.remarkName ?? '';
       agentSession.disabledMessage = '';
       this.setData({ signedIn: true, authGate: '', activationCode: '', disabledMessage: '', error: '' });
-      this.syncGreeting();
       await this.reload();
     });
   },
@@ -678,7 +692,6 @@ Page({
       agentSession.remarkName = result.remarkName ?? '';
       agentSession.disabledMessage = '';
       this.setData({ signedIn: true, authGate: '', activationCode: '', disabledMessage: '', error: '' });
-      this.syncGreeting();
       await this.reload();
     });
   },
@@ -702,7 +715,6 @@ Page({
   async reload(scrollToLatest?: boolean): Promise<void> {
     const token = agentSession.token;
     if (!token) return;
-    this.syncGreeting();
     const generation = this.generation;
     const { draft, draftConfirmed, confirmedPreviewId, turns, delivery } = await workspaceRequest<Conversation>('GET', '/agent/conversation', token);
     if (generation !== this.generation || token !== agentSession.token) return;
@@ -729,7 +741,9 @@ Page({
       ...(changedMode || !sameTrip ? { text: '', attachments: [], uploadQueue: [], materialThumbs: {}, readyImages: [], uploadRows: [],
         pendingMaterial: '', voiceRetry: false, inputMode: 'text', voiceCorrectionHint: '',
         orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
-        orderSheetScrollTop: 0, orderSheetFocusId: '', customerSheet: null, customerSheetRender: null,
+        orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false, customerSheet: null, customerSheetRender: null,
+        activePriceLineId: '', activePriceRow: null, activePriceIndex: -1, activePriceInput: '', quickPriceFocus: false,
+        expandedQuestions: {},
         editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '',
         priceEditSheet: null, priceEditSheetRender: null,
         priceDrawerOpen: false, priceDrawerRows: [], priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '' } : {}),
@@ -1418,12 +1432,68 @@ Page({
     }
     const customerCount = new Set(rows.map(row => row.draftCustomerId)).size;
     const priceDrawerRows = rows.map(row => ({ ...row, showCustomer: customerCount > 1 }));
+    const activeIndex = priceDrawerRows.findIndex(row => row.lineId === this.data.activePriceLineId);
+    const activePatch = activeIndex >= 0
+      ? { activePriceRow: priceDrawerRows[activeIndex], activePriceIndex: activeIndex,
+        activePriceInput: this.data.quickPriceFocus ? priceDrawerRows[activeIndex].price : this.data.activePriceInput }
+      : this.quickPriceResetPatch();
     this.setData({ priceDrawerRows, priceDrawerDirty: Boolean(this.priceDrawerCustomers(priceDrawerRows)),
-      priceDrawerError: '' });
+      priceDrawerError: '', ...activePatch });
   },
 
   scrollOrderSheetTop(): void {
     this.setData({ orderSheetScrollTop: this.data.orderSheetScrollTop === 0 ? 1 : 0 });
+  },
+
+  // 「只看待填价」改成列表纯展示、底部单一连续速填条，避免 62 个原生输入框与滚动层打架。
+  selectPriceDrawerRow(event: WechatMiniprogram.TouchEvent): void {
+    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
+    if (index < 0) return;
+    const row = this.data.priceDrawerRows[index];
+    this.setData({ activePriceLineId: lineId, activePriceRow: row, activePriceIndex: index,
+      activePriceInput: row.price, quickPriceFocus: true, priceDrawerError: '',
+      priceDrawerFocusId: `pf-${lineId}` });
+  },
+
+  confirmAndNextPriceRow(): void {
+    const rows = this.data.priceDrawerRows;
+    const currentLineId = this.data.activePriceLineId;
+    const index = rows.findIndex(row => row.lineId === currentLineId);
+    if (index < 0) {
+      this.closeQuickPriceBar();
+      return;
+    }
+    const current = rows[index];
+    const price = current.price.trim();
+    if (price && !validTextPrice(price)) {
+      this.setData({ priceDrawerError: `${current.productName}：单价需大于 0，最多两位小数` });
+      return;
+    }
+    let nextIndex = -1;
+    for (let cursor = index + 1; cursor < rows.length; cursor += 1) {
+      if (!rows[cursor].price.trim()) { nextIndex = cursor; break; }
+    }
+    if (nextIndex < 0) {
+      for (let cursor = 0; cursor < index; cursor += 1) {
+        if (!rows[cursor].price.trim()) { nextIndex = cursor; break; }
+      }
+    }
+    if (nextIndex < 0) {
+      this.closeQuickPriceBar();
+      return;
+    }
+    const next = rows[nextIndex];
+    this.setData({ activePriceLineId: next.lineId, activePriceRow: next, activePriceIndex: nextIndex,
+      activePriceInput: next.price, quickPriceFocus: true, priceDrawerError: '',
+      priceDrawerFocusId: `pf-${next.lineId}` });
+  },
+
+  toggleQuestionExpand(event: WechatMiniprogram.TouchEvent): void {
+    const key = String(event.currentTarget.dataset.key ?? '');
+    if (!key) return;
+    const expandedQuestions = { ...this.data.expandedQuestions, [key]: !this.data.expandedQuestions[key] };
+    this.setData({ expandedQuestions });
   },
 
   findDraftLine(lineId: string) {
@@ -1530,6 +1600,14 @@ Page({
     });
   },
 
+  armOrderSheetSettled(): void {
+    if (this.orderSheetTimer !== null) clearTimeout(this.orderSheetTimer);
+    this.orderSheetTimer = setTimeout(() => {
+      this.orderSheetTimer = null;
+      if (this.data.orderSheetOpen) this.setData({ orderSheetSettled: true });
+    }, 320);
+  },
+
   openOrderSheet(event?: WechatMiniprogram.TouchEvent): void {
     if (!this.draft || this.data.confirmed || this.data.busy || this.data.polling) return;
     if (this.orderSheetTimer !== null) {
@@ -1546,7 +1624,10 @@ Page({
     this.setData({ error: '', orderSheetMounted: true, orderSheetOpen: true, orderSheetTab: tab, orderSheetStep: 'list', sheetPreview: null,
       priceDrawerOpen: tab === 'pending', priceDrawerRows: rows, priceDrawerDirty: keepDirty, priceDrawerError: '',
       editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '', swipedLineId: '',
-      priceDrawerFocusId: tab === 'pending' && lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '' });
+      orderSheetSettled: false,
+      priceDrawerFocusId: tab === 'pending' && lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '',
+      ...this.quickPriceResetPatch() });
+    this.armOrderSheetSettled();
   },
 
   openPriceDrawer(event?: WechatMiniprogram.TouchEvent): void {
@@ -1568,7 +1649,10 @@ Page({
     this.setData({ error: '', orderSheetMounted: true, orderSheetOpen: true, orderSheetTab: 'pending', orderSheetStep: 'list', sheetPreview: null,
       priceDrawerOpen: true, priceDrawerRows: rows, priceDrawerDirty: false, priceDrawerError: '',
       editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '', swipedLineId: '',
-      priceDrawerFocusId: lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '' });
+      orderSheetSettled: false,
+      priceDrawerFocusId: lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '',
+      ...this.quickPriceResetPatch() });
+    this.armOrderSheetSettled();
   },
 
   switchOrderSheetTab(event: WechatMiniprogram.TouchEvent): void {
@@ -1576,6 +1660,7 @@ Page({
     if (tab === this.data.orderSheetTab && this.data.orderSheetStep === 'list') return;
     this.resetDrawerVoice();
     this.resetUndoDelete();
+    this.resetQuickPriceBar();
     this.lineTouch = null;
     const priceDrawerRows = tab === 'pending'
       ? (this.data.priceDrawerDirty ? this.data.priceDrawerRows : this.buildPriceRows())
@@ -1613,15 +1698,18 @@ Page({
     if (!this.data.orderSheetMounted) {
       this.setData({ orderSheetOpen: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
         priceDrawerOpen: false, priceDrawerRows: [], priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '',
-        swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '' });
+        orderSheetSettled: false, swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '' },
+        lineEditError: '', orderSheetFocusId: '', ...this.quickPriceResetPatch() });
       return;
     }
     this.setData({ orderSheetOpen: false, priceDrawerOpen: false, priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '',
-      swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '' });
+      orderSheetSettled: false, swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '' },
+      lineEditError: '', orderSheetFocusId: '', ...this.quickPriceResetPatch() });
     this.orderSheetTimer = setTimeout(() => {
       this.orderSheetTimer = null;
       if (!this.data.orderSheetOpen) {
-        this.setData({ orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null, priceDrawerRows: [] });
+        this.setData({ orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
+          priceDrawerRows: [], orderSheetSettled: false });
       }
     }, 240);
   },
@@ -1799,35 +1887,83 @@ Page({
   },
 
   editPriceDrawerPrice(event: WechatMiniprogram.Input) {
-    const lineId = String(event.currentTarget.dataset.line ?? '');
-    const priceDrawerRows = this.data.priceDrawerRows.map(row =>
-      row.lineId === lineId ? { ...row, price: event.detail.value } : row);
-    this.setData({ priceDrawerFocusId: '', priceDrawerRows, priceDrawerDirty: Boolean(this.priceDrawerCustomers(priceDrawerRows)) });
+    const lineId = String(event.currentTarget.dataset.line ?? this.data.activePriceLineId ?? '');
+    const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
+    if (index < 0) return;
+    const value = String(event.detail.value ?? '');
+    // 只按微信原生单字段路径写一行，绝不再把整组 62 行数组塞回 setData。
+    const priceDrawerDirty = Boolean(this.priceDrawerCustomers(
+      this.data.priceDrawerRows.map((row, cursor) => cursor === index ? { ...row, price: value } : row)));
+    const patch: Record<string, unknown> = {
+      [`priceDrawerRows[${index}].price`]: value,
+      priceDrawerFocusId: '',
+      priceDrawerError: '',
+      priceDrawerDirty,
+    };
+    if (this.data.activePriceLineId === lineId) patch.activePriceInput = value;
+    if (this.data.activePriceRow && this.data.activePriceRow.lineId === lineId) {
+      patch.activePriceRow = { ...this.data.activePriceRow, price: value };
+    }
+    this.setData(patch);
   },
 
   applyRefPrice(event: WechatMiniprogram.TouchEvent) {
     const lineId = String(event.currentTarget.dataset.line ?? '');
     const value = String(event.currentTarget.dataset.value ?? '');
     if (!value) return;
-    const priceDrawerRows = this.data.priceDrawerRows.map(row =>
-      row.lineId === lineId ? { ...row, price: value } : row);
-    this.setData({ priceDrawerFocusId: '', priceDrawerRows, priceDrawerDirty: Boolean(this.priceDrawerCustomers(priceDrawerRows)) });
+    const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
+    if (index < 0) return;
+    const priceDrawerDirty = Boolean(this.priceDrawerCustomers(
+      this.data.priceDrawerRows.map((row, cursor) => cursor === index ? { ...row, price: value } : row)));
+    const patch: Record<string, unknown> = {
+      [`priceDrawerRows[${index}].price`]: value,
+      priceDrawerFocusId: '',
+      priceDrawerError: '',
+      priceDrawerDirty,
+    };
+    if (this.data.activePriceLineId === lineId) patch.activePriceInput = value;
+    if (this.data.activePriceRow && this.data.activePriceRow.lineId === lineId) {
+      patch.activePriceRow = { ...this.data.activePriceRow, price: value };
+    }
+    this.setData(patch);
   },
 
   toggleDrawerSpec(event: WechatMiniprogram.TouchEvent) {
     const lineId = String(event.currentTarget.dataset.line ?? '');
-    const priceDrawerRows = this.data.priceDrawerRows.map(row =>
-      row.lineId === lineId ? { ...row, showSpec: !row.showSpec } : row);
-    this.setData({ priceDrawerFocusId: '', priceDrawerRows, priceDrawerDirty: Boolean(this.priceDrawerCustomers(priceDrawerRows)) });
+    const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
+    if (index < 0) return;
+    // 任意时刻列表内最多只展开一行的单位/规格编辑，避免原生输入框堆叠。
+    const open = !this.data.priceDrawerRows[index].showSpec;
+    const patch: Record<string, unknown> = { priceDrawerFocusId: '' };
+    this.data.priceDrawerRows.forEach((row, cursor) => {
+      const showSpec = cursor === index ? open : false;
+      if (row.showSpec !== showSpec) patch[`priceDrawerRows[${cursor}].showSpec`] = showSpec;
+    });
+    if (this.data.activePriceRow && this.data.activePriceRow.lineId === lineId) {
+      patch.activePriceRow = { ...this.data.activePriceRow, showSpec: open };
+    }
+    this.setData(patch);
   },
 
   editPriceDrawerField(event: WechatMiniprogram.Input) {
     const lineId = String(event.currentTarget.dataset.line ?? '');
     const field = String(event.currentTarget.dataset.field ?? '');
     if (field !== 'unit' && field !== 'specification') return;
-    const priceDrawerRows = this.data.priceDrawerRows.map(row => row.lineId !== lineId
-      ? row : { ...row, [field === 'unit' ? 'inputUnit' : 'inputSpecification']: event.detail.value });
-    this.setData({ priceDrawerFocusId: '', priceDrawerRows, priceDrawerDirty: Boolean(this.priceDrawerCustomers(priceDrawerRows)) });
+    const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
+    if (index < 0) return;
+    const value = String(event.detail.value ?? '');
+    const key = field === 'unit' ? 'inputUnit' : 'inputSpecification';
+    const priceDrawerDirty = Boolean(this.priceDrawerCustomers(
+      this.data.priceDrawerRows.map((row, cursor) => cursor === index ? { ...row, [key]: value } : row)));
+    const patch: Record<string, unknown> = {
+      [`priceDrawerRows[${index}].${key}`]: value,
+      priceDrawerFocusId: '',
+      priceDrawerDirty,
+    };
+    if (this.data.activePriceRow && this.data.activePriceRow.lineId === lineId) {
+      patch.activePriceRow = { ...this.data.activePriceRow, [key]: value };
+    }
+    this.setData(patch);
   },
 
   // 同屏语音：单行直报数字与底部连报都只回填本地输入框，是否提交仍由「保存价格」决定。
@@ -1933,8 +2069,13 @@ Page({
     });
     if (!filled) return false;
     if (this.drawerHighlightTimer !== null) clearTimeout(this.drawerHighlightTimer);
+    const activeIndex = priceDrawerRows.findIndex(row => row.lineId === this.data.activePriceLineId);
+    const activePatch = activeIndex >= 0
+      ? { activePriceRow: priceDrawerRows[activeIndex], activePriceIndex: activeIndex,
+        activePriceInput: priceDrawerRows[activeIndex].price }
+      : {};
     this.setData({ priceDrawerFocusId: '', priceDrawerRows, priceFlash,
-      priceDrawerDirty: Boolean(this.priceDrawerCustomers(priceDrawerRows)) });
+      priceDrawerDirty: Boolean(this.priceDrawerCustomers(priceDrawerRows)), ...activePatch });
     this.drawerHighlightTimer = setTimeout(() => {
       this.drawerHighlightTimer = null;
       if (Object.keys(this.data.priceFlash).length) this.setData({ priceFlash: {} });
@@ -1999,7 +2140,7 @@ Page({
         this.drawerHighlightTimer = null;
         const nextRows = this.buildPriceRows();
         this.setData({ priceDrawerRows: nextRows, priceDrawerDirty: false, priceDrawerError: '',
-          priceDrawerFocusId: '', priceFlash: {} });
+          priceDrawerFocusId: '', priceFlash: {}, ...this.quickPriceResetPatch() });
         if (typeof wx.showToast === 'function') wx.showToast({ title: '已保存修改', icon: 'success' });
       } catch (error) {
         if (error instanceof WorkspaceError && error.code === 'draft_confirmed') {

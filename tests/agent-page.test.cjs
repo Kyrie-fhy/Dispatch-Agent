@@ -36,7 +36,16 @@ function setup(t, initialDraft) {
   const pageFor = name => {
     let page;
     global.Page = config => {
-      page = { ...config, data: structuredClone(config.data), setData(newData) { Object.assign(this.data, newData); } };
+      page = { ...config, data: structuredClone(config.data), setData(newData) {
+        for (const [key, value] of Object.entries(newData)) {
+          if (!/[.[]/.test(key)) { this.data[key] = value; continue; }
+          // 支持微信 setData 的 path 语法，如 priceDrawerRows[0].price。
+          const segments = key.replace(/\[(\d+)\]/g, '.$1').split('.');
+          let target = this.data;
+          for (const segment of segments.slice(0, -1)) target = target[segment];
+          target[segments[segments.length - 1]] = value;
+        }
+      } };
     };
     const resolved = require.resolve(`../code/dist/pages/${name}/index`);
     delete require.cache[resolved];
@@ -1904,8 +1913,8 @@ test('6.5-10 fills a missing customer name inline and drops the stale prompt', a
   assert.equal(page.data.draftSummary.unnamedCustomers.length, 1);
   assert.deepEqual(page.data.draftSummary.unnamedCustomers[0], { id: customerId, label: '第 1 位客户' });
   assert.equal(page.data.draftSummary.customers[0].unnamed, true);
-  assert.equal(page.data.turns[0].questions.length, 1);
-  assert.equal(page.data.turns[0].questions[0].missingCustomer, true);
+  assert.equal(page.data.turns[0].questions.length, 0, '旧店名文本追问由实时待填店名卡承接');
+  assert.equal(page.data.turns[0].showNameCard, true, '未命名客户由结构化待填店名卡承接');
   assert.deepEqual(page.data.memoryCustomers, [{ id: 'p-strong', name: '强记面馆' }]);
 
   page.editInlineCustomerName({ ...tap({ customer: customerId }), detail: { value: '新发商店' } });
@@ -3321,7 +3330,7 @@ test('7.1-3 removes manual form shortcuts, personalizes the welcome and keeps th
   }
   assert.ok(profileWxml.includes('bindtap="openWorkspace"') && profileWxml.includes('打开表单手动改草稿'),
     '「我的」页保留唯一应急手动表单入口');
-  for (const token of ['点一下开始说', '点一下结束', '嗨！{{greetingName}}，直接传截图，剩下交给我',
+  for (const token of ['点一下开始说', '点一下结束', '嗨！老白，直接传截图，剩下交给我',
     '批量传订单截图（一次最多 9 张）', '直接说话报单', '继续跟助手说', 'fillSamplePrompt', 'previewThumb',
     'thumb-strip', 'model-fallback-hint', '模型暂不可用，可去「我的」页用应急表单']) {
     assert.ok(agentWxml.includes(token), `缺少 7.1-3 结构 ${token}`);
@@ -3350,9 +3359,9 @@ test('7.1-3 greets by remark name, fills sample prompts and hands the order book
     }
   });
   await page.onShow();
-  assert.equal(page.data.greetingName, '老板', '未登录时用通用称呼');
+  assert.equal(page.data.greetingName, undefined, '欢迎语不再依赖登录态或备注名');
   await page.login();
-  assert.equal(page.data.greetingName, '老白');
+  assert.equal(page.data.greetingName, undefined, '登录后也不再动态拼欢迎语');
 
   page.fillSamplePrompt(tap({ sample: '“看看还差什么没填”' }));
   assert.equal(page.data.text, '看看还差什么没填', '示范语料点按后填入输入框');
@@ -3386,7 +3395,7 @@ test('7.1-3 greets by remark name, fills sample prompts and hands the order book
 
   agentSession.remarkName = '';
   await page.reload();
-  assert.equal(page.data.greetingName, '老板', '备注为空时回退老板');
+  assert.equal(page.data.greetingName, undefined, '备注为空也不改变写死的欢迎语');
   assert.ok(event);
 });
 
@@ -4411,4 +4420,143 @@ test('7.1 P1 stops background thumbnail downloads when the agent page is hidden'
   downloads[0].success({ statusCode: 200, tempFilePath: '/tmp/thumb-1.jpg' });
   await settle();
   assert.equal(downloads.length, 1, '切离页面后不得继续启动下一张下载');
+});
+
+// ---- 7.1-fix-2 首页文字墙、待填价速填条与写死欢迎语 ----
+
+test('7.1-fix-2 hides stale field prompts, collapses history questions and clamps long asks', async t => {
+  const draft = order();
+  const { page, event, setTurns } = setup(t, draft);
+  const staleField = { customer: '老王', text: '请补齐单位、有效数量（正整数）', options: [] };
+  const staleStore = { customer: '老王', text: '请选择已有客户或明确新建', options: [] };
+  const staleOption = { customer: '老王', text: '这一行要改成几箱？', options: ['改成 2 箱', '加上 2 箱'] };
+  const longAsk = { customer: '老王',
+    text: '草稿里已有同名货品，但这次说的规格和上次不同，请说明这次要按哪一款记，避免把两种规格混在同一行导致出单金额算错；如果只是改数量，也请直接说明改成几箱。',
+    options: [] };
+  const oldTurn = { id: 'turn-old', text: '老王两箱水饺', materialIds: [], revision: draft.revision,
+    status: 'completed', events: [event('questions', { questions: [staleField, staleStore] }),
+      event('end', { status: 'completed', text: '还有缺项', revision: draft.revision })] };
+  const latestTurn = { id: 'turn-latest', text: '老王两箱水饺', materialIds: [], revision: draft.revision,
+    status: 'completed', events: [event('questions', { questions: [staleField, staleStore, staleOption, longAsk] }),
+      event('end', { status: 'completed', text: '还有缺项', revision: draft.revision + 5 })] };
+  setTurns([oldTurn, latestTurn]);
+  await page.onShow();
+  await page.login();
+
+  assert.equal(page.data.turns[0].questions.length, 0, '历史回合的旧追问不再展开');
+  assert.equal(page.data.turns[1].questions.length, 1, '只保留仍未解决的长文本追问');
+  const question = page.data.turns[1].questions[0];
+  assert.equal(question.text.includes('请补齐'), false, '补齐后旧的缺单位/数量长文本绝不回填首页');
+  assert.equal(question.text.includes('请选择已有客户'), false, '选店追问由实时选门店卡承接');
+  assert.match(question.key, /^turn-latest-\d+$/, '追问带稳定 key 用于单卡展开');
+  assert.equal(question.longText, true, '超长追问默认标记为截断态');
+  page.toggleQuestionExpand(tap({ key: question.key }));
+  assert.equal(page.data.expandedQuestions[question.key], true, '点展开后恢复长文本');
+  page.toggleQuestionExpand(tap({ key: question.key }));
+  assert.equal(page.data.expandedQuestions[question.key], false, '再点收起回到 3 行截断');
+});
+
+test('7.1-fix-2 keeps the pending-price list free of native inputs and puts the quick bar outside scrolling', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const agentWxml = read('pages/agent/index.wxml');
+  const agentWxss = read('pages/agent/index.wxss');
+  const marker = agentWxml.indexOf('class="order-sheet-body drawer-body"');
+  assert.ok(marker > 0, '缺少只看待填价滚动区');
+  const tagStart = agentWxml.lastIndexOf('<scroll-view', marker);
+  const scrollEnd = agentWxml.indexOf('</scroll-view>', marker);
+  const pendingBlock = agentWxml.slice(tagStart, scrollEnd);
+  assert.ok(pendingBlock.length > 0);
+  assert.equal(pendingBlock.includes('<input class="drawer-price-input"'), false, '列表内零原生单价输入框');
+  assert.equal(pendingBlock.includes('sheet-stage'), false, '待填价列表不再挂入场动画层');
+  assert.equal(pendingBlock.includes('scroll-with-animation'), false, '待填价列表不再使用滚动动画');
+  assert.equal(agentWxml.includes('class="order-sheet-body sheet-stage"'), false, '订单本列表与预览均移除 sheet-stage');
+  assert.equal(agentWxml.includes('{{orderSheetOpen ? \'is-open\' : \'is-closing\'}} {{orderSheetSettled ? \'is-settled\' : \'\'}}'), true,
+    '订单本动画结束后切到 settled 状态');
+  const quickBar = agentWxml.indexOf('class="quick-price-bar"');
+  const foot = agentWxml.indexOf('class="order-sheet-foot"');
+  assert.ok(quickBar > scrollEnd, '速填条必须位于滚动区之外');
+  assert.ok(quickBar < foot, '速填条固定在订单本底部按钮区上方');
+  assert.ok(agentWxss.includes('.order-sheet.is-settled'));
+  assert.ok(agentWxss.includes('animation: none; transform: none; will-change: auto;'));
+  assert.ok(agentWxss.includes('.quick-price-bar'));
+});
+
+test('7.1-fix-2 writes only one price row per keystroke and walks through all 62 pending lines', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  const base = { ...customer.items[0], brand: '', specification: '', priceSource: null, catalogStatus: null, priceHint: null };
+  customer.items = Array.from({ length: 62 }, (_, index) => ({
+    ...base, id: `line-${index + 1}`, product: `货品${index + 1}`, quantity: '2', unit: '箱', price: null }));
+  const { page, handle, setDraft } = setup(t, draft);
+  global.wx.showToast = () => {};
+  let current = draft;
+  const puts = [];
+  handle(request => {
+    if (request.path === `/drafts/${draft.id}` && request.method === 'PUT') {
+      puts.push(request.data);
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+
+  page.openPriceDrawer(tap({}));
+  assert.equal(page.data.priceDrawerRows.length, 62);
+  assert.equal(page.data.orderSheetSettled, false, '打开动画期间不叠加常驻合成层');
+  page.selectPriceDrawerRow(tap({ line: 'line-1' }));
+  assert.equal(page.data.activePriceLineId, 'line-1');
+  assert.equal(page.data.activePriceIndex, 0);
+  assert.equal(page.data.quickPriceFocus, true);
+  assert.equal(page.data.priceDrawerFocusId, 'pf-line-1');
+
+  const payloads = [];
+  const originalSetData = page.setData.bind(page);
+  page.setData = patch => { payloads.push(patch); originalSetData(patch); };
+  page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'line-1' } }, detail: { value: '8.5' } });
+  const patch = payloads.at(-1);
+  assert.equal(Object.prototype.hasOwnProperty.call(patch, 'priceDrawerRows'), false,
+    '单字段路径更新不得回传整组 62 行数组');
+  assert.equal(patch['priceDrawerRows[0].price'], '8.5');
+  assert.equal(page.data.priceDrawerRows[0].price, '8.5');
+  assert.equal(page.data.activePriceInput, '8.5', '速填条输入值与行内单价同步');
+  assert.equal(page.data.priceDrawerDirty, true);
+
+  page.confirmAndNextPriceRow();
+  assert.equal(page.data.activePriceLineId, 'line-2', '下一项自动切到下一条未填行');
+  assert.equal(page.data.activePriceIndex, 1);
+  assert.equal(page.data.activePriceInput, '');
+  assert.equal(page.data.priceDrawerFocusId, 'pf-line-2');
+
+  page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'line-2' } }, detail: { value: '0' } });
+  page.confirmAndNextPriceRow();
+  assert.match(page.data.priceDrawerError, /单价/);
+  assert.equal(page.data.activePriceLineId, 'line-2', '非法单价停留当前行');
+
+  await new Promise(resolve => setTimeout(resolve, 360));
+  assert.equal(page.data.orderSheetSettled, true, '320ms 后彻底移除动画与合成层');
+
+  page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'line-2' } }, detail: { value: '9.9' } });
+  await page.savePriceDrawer();
+  assert.equal(puts.length, 1, '速填后仍只由保存价格提交一次');
+  assert.equal(puts[0].customers[0].items[0].price, '8.5');
+  assert.equal(puts[0].customers[0].items[1].price, '9.9');
+  assert.equal(page.data.activePriceLineId, '', '保存成功后收起速填条');
+
+  page.closeOrderSheet();
+  assert.equal(page.data.orderSheetSettled, false, '关闭时允许平滑滑出');
+});
+
+test('7.1-fix-2 hardcodes the welcome copy without runtime greeting state', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const agentWxml = read('pages/agent/index.wxml');
+  const agentJs = read('pages/agent/index.js');
+  assert.ok(agentWxml.includes('嗨！老白，直接传截图，剩下交给我'));
+  assert.equal(agentWxml.includes('greetingName'), false);
+  assert.equal(agentJs.includes('greetingName'), false);
+  assert.equal(agentJs.includes('syncGreeting'), false);
+  assert.equal(agentJs.includes('老板'), false, '不再保留「老板」回退兜底');
 });

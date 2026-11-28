@@ -280,6 +280,12 @@ page {
 }
 .focus-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14rpx; }
 .focus-question { flex: 1; min-width: 0; color: var(--ink); font-size: 32rpx; font-weight: 650; line-height: 1.4; overflow-wrap: anywhere; }
+.focus-question-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+}
 .focus-badge {
   flex: none;
   padding: 4rpx 12rpx;
@@ -952,11 +958,10 @@ page {
   background: var(--canvas);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   overflow: hidden;
-  will-change: transform;
 }
 .order-sheet.is-open { animation: sheet-slide-up var(--dur-sheet) var(--ease-out) forwards; }
+.order-sheet.is-settled { animation: none; transform: none; will-change: auto; }
 .order-sheet.is-closing { animation: sheet-slide-down 220ms var(--ease-in-out) forwards; }
-.sheet-stage { animation: dp-fade-up var(--dur-fast) var(--ease-out); }
 .sheet-grab { position: absolute; top: 12rpx; left: 50%; width: 72rpx; height: 8rpx; margin-left: -36rpx; background: var(--hairline-strong); border-radius: var(--radius-pill); }
 .order-sheet-head {
   position: relative;
@@ -1102,6 +1107,22 @@ page {
   font-weight: 650;
   line-height: 88rpx;
 }
+.drawer-price-trigger {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  box-sizing: border-box;
+  height: 88rpx;
+  padding: 0 20rpx;
+  background: var(--surface-sunken);
+  border: 1rpx solid var(--hairline-strong);
+  border-radius: var(--radius-md);
+}
+.drawer-price-trigger.has-value { background: var(--surface); }
+.drawer-price-trigger.is-active { border-color: var(--primary); box-shadow: 0 0 0 2rpx var(--primary-weak); }
+.drawer-price-trigger-text { color: var(--ink-3); font-size: 34rpx; font-weight: 650; line-height: 1.2; }
+.drawer-price-trigger.has-value .drawer-price-trigger-text { color: var(--ink); }
 .drawer-refs { display: flex; flex-wrap: wrap; gap: 12rpx; }
 .drawer-ref-btn { flex: 0 0 auto; min-width: 160rpx; min-height: 80rpx; padding: 10rpx 20rpx; }
 .drawer-spec-toggle { width: 100%; height: 80rpx; margin: 0; }
@@ -1494,6 +1515,56 @@ page {
 .batch-voice-btn:active { background: var(--primary-pressed); transform: scale(0.98); }
 .batch-voice-btn.is-recording { background: var(--danger); }
 .batch-voice-btn[disabled] { background: var(--canvas-sub); color: var(--ink-disabled); transform: none; }
+
+.quick-price-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 10rpx;
+  margin: 0 var(--page-x) 12rpx;
+  padding: 14rpx 16rpx;
+  background: var(--surface);
+  border: 1rpx solid var(--primary);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-card);
+}
+.quick-price-head { display: flex; align-items: baseline; gap: 10rpx; }
+.quick-price-index { flex: none; color: var(--primary); font-size: 26rpx; font-weight: 700; }
+.quick-price-title { flex: 1; min-width: 0; color: var(--ink); font-size: 30rpx; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
+.quick-price-qty { flex: none; color: var(--ink-2); font-size: 28rpx; }
+.quick-price-close {
+  flex: none;
+  height: 56rpx;
+  margin: 0;
+  padding: 0 12rpx;
+  background: transparent;
+  color: var(--ink-3);
+  font-size: 26rpx;
+  line-height: 1;
+}
+.quick-price-close::after { border: 0; }
+.quick-price-close:active { background: var(--surface-sunken); }
+.quick-price-refs { display: flex; flex-wrap: wrap; gap: 10rpx; }
+.quick-price-input-row { display: flex; align-items: center; gap: 12rpx; }
+.quick-price-input { flex: 1; min-width: 0; width: auto; }
+.quick-price-next {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-width: 150rpx;
+  height: 88rpx;
+  margin: 0;
+  padding: 0 20rpx;
+  background: var(--primary);
+  border-radius: var(--radius-md);
+  color: var(--on-primary);
+  font-size: 30rpx;
+  font-weight: 650;
+  line-height: 1;
+}
+.quick-price-next::after { border: 0; }
+.quick-price-next:active { background: var(--primary-pressed); transform: scale(0.982); }
+.quick-price-next[disabled] { background: var(--canvas-sub); color: var(--ink-disabled); transform: none; }
 
 .swipe-row { position: relative; overflow: hidden; border-radius: var(--radius-sm); }
 .swipe-delete {

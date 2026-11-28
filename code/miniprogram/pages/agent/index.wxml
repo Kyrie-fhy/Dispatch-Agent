@@ -144,7 +144,7 @@
         <view class="card starter-card">
           <block wx:if="{{!confirmed}}">
             <view class="welcome-head">
-              <text class="welcome-title">嗨！{{greetingName}}，直接传截图，剩下交给我</text>
+              <text class="welcome-title">嗨！老白，直接传截图，剩下交给我</text>
               <text class="starter-hint">发微信订单截图、直接说话或打字，自动匹配货品库原价并整理出单。</text>
             </view>
             <template is="customer-choices" data="{{choices: choices, memoryNames: memoryNames, busy: busy, polling: polling}}" />
@@ -232,12 +232,14 @@
               <button class="card-btn-ghost inline-note-btn" disabled="{{busy}}" bindtap="reloadMemory">重新加载</button>
             </view>
 
-            <block wx:for="{{turn.questions}}" wx:for-item="question" wx:key="text">
+            <block wx:for="{{turn.questions}}" wx:for-item="question" wx:key="key">
               <view wx:if="{{!question.missingCustomer}}" class="focus-card">
                 <view class="focus-head">
-                  <text class="focus-question">{{question.customer ? question.customer + ' · ' : ''}}{{question.text}}</text>
+                  <text class="focus-question {{question.longText && !expandedQuestions[question.key] ? 'focus-question-clamped' : ''}}">{{question.customer ? question.customer + ' · ' : ''}}{{question.text}}</text>
                   <text class="focus-badge">待确认</text>
                 </view>
+                <button wx:if="{{question.longText}}" class="focus-text-btn" data-key="{{question.key}}"
+                  bindtap="toggleQuestionExpand">{{expandedQuestions[question.key] ? '收起' : '展开详情'}}</button>
                 <view wx:if="{{turn.canAnswer && question.options.length}}" class="actions">
                   <button wx:for="{{question.options}}" wx:for-item="option" wx:key="*this" class="option-btn" disabled="{{busy || polling}}"
                     data-option="{{option}}" data-turn="{{turn.id}}" bindtap="answer">{{option}}</button>
@@ -412,7 +414,7 @@
 
     <view wx:if="{{orderSheetMounted}}" class="sheet-mask order-sheet-mask {{orderSheetOpen ? 'is-open' : 'is-closing'}}"
       bindtap="onOrderSheetMaskTap">
-      <view class="order-sheet {{orderSheetOpen ? 'is-open' : 'is-closing'}}" catchtap="noop">
+      <view class="order-sheet {{orderSheetOpen ? 'is-open' : 'is-closing'}} {{orderSheetSettled ? 'is-settled' : ''}}" catchtap="noop">
         <view class="order-sheet-head">
           <view class="sheet-grab" />
           <view class="order-sheet-titles">
@@ -433,7 +435,7 @@
           </view>
         </view>
 
-        <scroll-view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'all'}}" scroll-y scroll-with-animation="{{true}}" class="order-sheet-body sheet-stage"
+        <scroll-view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'all'}}" scroll-y class="order-sheet-body"
           scroll-top="{{orderSheetScrollTop}}" scroll-into-view="{{orderSheetFocusId}}">
           <view wx:if="{{showPriceGuide}}" class="price-guide">
             <text class="price-guide-text">原价已默认带出 · 点任意单价可改熟客价并记住</text>
@@ -508,7 +510,7 @@
           </view>
         </scroll-view>
 
-        <scroll-view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'pending'}}" scroll-y scroll-with-animation="{{true}}" class="order-sheet-body drawer-body sheet-stage"
+        <scroll-view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'pending'}}" scroll-y class="order-sheet-body drawer-body"
           scroll-top="{{orderSheetScrollTop}}" scroll-into-view="{{priceDrawerFocusId}}">
           <template is="sheet-pending-actions" data="{{draftSummary: draftSummary, choices: choices, catalogChoices: catalogChoices, memoryNames: memoryNames, busy: busy, polling: polling}}" />
           <view wx:if="{{!priceDrawerRows.length}}" class="sheet-empty">
@@ -526,8 +528,10 @@
               <view wx:if="{{row.discontinued}}" class="drawer-tags"><text class="warn-tag">已下架</text></view>
               <text wx:if="{{row.metaLabel}}" class="drawer-meta">{{row.metaLabel}}</text>
               <view class="drawer-price-row">
-                <input class="drawer-price-input num" type="digit" placeholder="输入单价（元）" value="{{row.price}}"
-                  data-line="{{row.lineId}}" bindinput="editPriceDrawerPrice" />
+                <view class="drawer-price-trigger num {{activePriceLineId === row.lineId ? 'is-active' : ''}} {{row.price ? 'has-value' : ''}}"
+                  data-line="{{row.lineId}}" bindtap="selectPriceDrawerRow">
+                  <text class="drawer-price-trigger-text">{{row.price ? '¥' + row.price : '点击填单价'}}</text>
+                </view>
                 <button class="drawer-mic-btn {{drawerVoiceTarget === 'row' && drawerVoiceLineId === row.lineId && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? 'is-recording' : ''}}"
                   aria-label="语音报这一行单价" data-line="{{row.lineId}}" disabled="{{busy || polling || drawerVoicePhase === '正在识别'}}"
                   bindtap="toggleRowVoicePrice">
@@ -549,7 +553,7 @@
           </block>
         </scroll-view>
 
-        <scroll-view wx:if="{{orderSheetStep === 'preview' && sheetPreview}}" scroll-y scroll-with-animation="{{true}}" class="order-sheet-body sheet-stage">
+        <scroll-view wx:if="{{orderSheetStep === 'preview' && sheetPreview}}" scroll-y class="order-sheet-body">
           <view class="preview-total">
             <text class="preview-total-label">本趟预览总金额</text>
             <text class="preview-total-amount num {{sheetPreview.allPending ? 'pending-price' : ''}}">{{sheetPreview.displayTotal}}</text>
@@ -596,6 +600,25 @@
           <button class="batch-voice-btn {{drawerVoiceTarget === 'batch' && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? 'is-recording' : ''}}"
             disabled="{{busy || polling || drawerVoicePhase === '正在识别'}}" bindtap="toggleBatchVoicePrice">
             {{drawerVoiceTarget === 'batch' && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? '说完填框' : (drawerVoicePhase === '正在识别' ? '正在识别…' : '连报单价')}}</button>
+        </view>
+
+        <view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'pending' && activePriceRow && priceDrawerRows.length}}" class="quick-price-bar">
+          <view class="quick-price-head">
+            <text class="quick-price-index num">{{activePriceIndex + 1}}/{{priceDrawerRows.length}}</text>
+            <text class="quick-price-title">{{activePriceRow.showCustomer ? activePriceRow.customerName + ' · ' : ''}}{{activePriceRow.productName}}</text>
+            <text class="quick-price-qty num">{{activePriceRow.quantity}} {{activePriceRow.inputUnit}}</text>
+            <button class="quick-price-close" aria-label="收起速填条" bindtap="closeQuickPriceBar">收起</button>
+          </view>
+          <view wx:if="{{activePriceRow.refButtons.length}}" class="quick-price-refs">
+            <button wx:for="{{activePriceRow.refButtons}}" wx:for-item="btn" wx:key="label" class="option-btn drawer-ref-btn"
+              data-line="{{activePriceRow.lineId}}" data-value="{{btn.value}}" bindtap="applyRefPrice">{{btn.label}}</button>
+          </view>
+          <view class="quick-price-input-row">
+            <input class="drawer-price-input num quick-price-input" type="digit" confirm-type="next"
+              focus="{{quickPriceFocus}}" value="{{activePriceInput}}" placeholder="输入单价（元）"
+              data-line="{{activePriceRow.lineId}}" bindinput="editPriceDrawerPrice" bindconfirm="confirmAndNextPriceRow" />
+            <button class="quick-price-next" disabled="{{busy || polling}}" bindtap="confirmAndNextPriceRow">{{activePriceIndex + 1 < priceDrawerRows.length ? '下一项' : '完成'}}</button>
+          </view>
         </view>
 
         <view class="order-sheet-foot">

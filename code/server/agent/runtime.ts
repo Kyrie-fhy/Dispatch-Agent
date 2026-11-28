@@ -12,7 +12,8 @@ import { readSaveDraft } from '../draft-input';
 import { HttpError } from '../http-error';
 import { overlappingItems, readDirectory } from '../memory';
 import type { ModelTrace } from '../text-model';
-import { isPlaceholder, normalized, readImageOrder, readable, targetRows, TextOrders } from '../text-orders';
+import { isPlaceholder, normalized, readImageOrder, readable, targetRows, TextOrders,
+  type ProductConflict, type SkippedDuplicate } from '../text-orders';
 import { TripStore } from '../trips';
 import { clipDecisions, type ControlDecision } from './decisions';
 import { invalidTool, prepareEdits, PreviousQuestions } from './edit';
@@ -71,6 +72,51 @@ function plan(intent: Intent, imageCount: number, answering: boolean, received: 
 function issueQuestions(issues: unknown[] = []): Question[] {
   return issues.flatMap(issue => typeof issue === 'string' ? [{ customer: '', text: issue, options: [] }]
     : isObject(issue) && typeof issue.message === 'string' ? [{ customer: '', text: issue.message, options: [] }] : []);
+}
+
+export function imageConflictQuestions(conflicts: readonly ProductConflict[]): Question[] {
+  return conflicts.map(conflict => {
+    const label = [conflict.brand, conflict.product, conflict.specification].filter(Boolean).join(' ');
+    const existingUnit = conflict.existingRow.unit || conflict.unit;
+    const incomingUnit = conflict.unit || conflict.existingRow.unit;
+    const existingDesc = conflict.existingRow.quantity
+      ? `${conflict.existingRow.quantity}${existingUnit ? ` ${existingUnit}` : ''}` : '未填数量';
+    const incomingDesc = conflict.quantity
+      ? `${conflict.quantity}${incomingUnit ? ` ${incomingUnit}` : ''}` : '未填数量';
+    if (/^[1-9]\d*$/.test(conflict.quantity) && incomingUnit && conflict.quantity !== conflict.existingRow.quantity) {
+      return { customer: conflict.customer,
+        text: `「${conflict.customer} · ${label}」草稿里已有 ${existingDesc}，新图是 ${incomingDesc}，要怎么处理？`,
+        options: [`改成 ${conflict.quantity} ${incomingUnit}`, `加上 ${conflict.quantity} ${incomingUnit}`, '保留原明细'] };
+    }
+    return { customer: conflict.customer,
+      text: `「${conflict.customer} · ${label}」草稿里已有 ${existingDesc}，新图信息不完整或有差异（${incomingDesc}），请核对后直接修改或保留原明细。`,
+      options: ['保留原明细'] };
+  });
+}
+
+export function skippedDuplicateHint(skipped: readonly SkippedDuplicate[]): string {
+  if (!skipped.length) return '';
+  return `已自动跳过 ${skipped.length} 条截图重复行（如 ${skipped[0].product}）`;
+}
+
+function imageSkippedDecisions(skipped: readonly SkippedDuplicate[] = []): ControlDecision[] {
+  return skipped.map(row => ({
+    ruleId: 'edit.image_exact_duplicate_skipped',
+    decision: 'modify',
+    layer: 'edit',
+    reason: '续截图片与草稿已有明细完全一致，已自动跳过不阻断新货录入',
+    target: `${row.customer} ${row.product}`.trim(),
+  }));
+}
+
+function imageConflictDecisions(conflicts: readonly ProductConflict[] = []): ControlDecision[] {
+  return conflicts.map(row => ({
+    ruleId: 'edit.duplicate_product_ambiguity',
+    decision: 'confirm',
+    layer: 'edit',
+    reason: '续截图片存在同款异数或信息不全，已仅拦截冲突行待人工确认',
+    target: `${row.customer} ${row.product}`.trim(),
+  }));
 }
 
 function withDeadline<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -287,12 +333,27 @@ export class AgentRuntime {
       if (fatal !== undefined) throw fatal;
       for (const questions of imageQuestions) run.questions.push(...questions);
       const images = outcomes.filter((image): image is { id: string; recognized: RecognizedImage } => image !== undefined);
+      let allImagesSkipped = false;
       if (input.materialIds.length) {
         await begin('merge');
         for (const image of images) {
           const result = await this.tool(run, 'import_image', { materialId: image.id }, image.recognized);
-          if ('added' in result && typeof result.added === 'number') run.lines.push(`图片新增 ${result.added} 行`);
-          else if ('issues' in result) run.questions.push(...issueQuestions(result.issues));
+          if ('added' in result && typeof result.added === 'number') {
+            if (result.added > 0) {
+              run.lines.push(`图片新增 ${result.added} 行`);
+              if ('skippedHint' in result && typeof result.skippedHint === 'string' && result.skippedHint) {
+                run.lines.push(result.skippedHint);
+              }
+            } else if ('allSkipped' in result && result.allSkipped) {
+              run.lines.push('图片内容均已在草稿中，未重复录入');
+              allImagesSkipped = true;
+            } else if ('skippedHint' in result && typeof result.skippedHint === 'string' && result.skippedHint) {
+              run.lines.push(result.skippedHint);
+            }
+            if ('conflictQuestions' in result && Array.isArray(result.conflictQuestions)) {
+              run.questions.push(...result.conflictQuestions as Question[]);
+            }
+          } else if ('issues' in result) run.questions.push(...issueQuestions(result.issues));
         }
         await step('merge', run.questions.length ? 'needs_input' : 'done', run.lines.join('；') || '没有新增明细');
       }
@@ -300,7 +361,10 @@ export class AgentRuntime {
       if (intent.draft) {
         await begin('edit');
         const beforeEdit = run.revision;
-        if (selectedConfirmation && confirmation && previous) {
+        if (directAnswer === '保留原明细'
+            && previous?.payload.questions.some(question => question.options.includes('保留原明细'))) {
+          run.lines.push('已保留原明细');
+        } else if (selectedConfirmation && confirmation && previous) {
           if (directAnswer === confirmation.accept) {
             await this.applyEdit(run, confirmation.operations, previous.text, true);
           }
@@ -381,7 +445,12 @@ export class AgentRuntime {
         }
       }
       if (run.questions.length) await this.store.append(key, 'questions', { questions: run.questions, sourceText: questionSource });
-      const summary = run.lines.length ? '草稿已更新。' : '草稿没有变化。';
+      const onlyImagesSkipped = allImagesSkipped && !input.text && input.materialIds.length > 0
+        && run.revision === input.revision && !run.questions.length;
+      const onlyKeptExisting = run.revision === input.revision && run.lines.length === 1 && run.lines[0] === '已保留原明细';
+      const summary = onlyImagesSkipped ? '图片内容均已在草稿中，未重复录入。'
+        : onlyKeptExisting ? '已保留原明细。'
+        : run.lines.length ? '草稿已更新。' : '草稿没有变化。';
       await this.store.finish(key, 'completed', [replyText, summary].filter(Boolean).join('\n'));
     } catch (error) {
       const code = signal.aborted ? 'agent_timeout' : error instanceof HttpError ? error.code : 'agent_failed';
@@ -737,22 +806,48 @@ export class AgentRuntime {
             priced = await applyCatalogToDraft(client, account, draft, previous);
             return draft;
           },
-          saved: (client, draft, digest) => this.saveDraftChange(client, run, draft.revision,
-            [`图片新增 ${lineCount(draft) - lineCount(before)} 行`, ...linked.lines, ...(priced?.lines ?? [])], linked.links, digest),
+          saved: (client, draft, digest, meta) => {
+            const hint = skippedDuplicateHint(meta?.skippedDuplicates ?? []);
+            return this.saveDraftChange(client, run, draft.revision,
+              [`图片新增 ${lineCount(draft) - lineCount(before)} 行`, ...(hint ? [hint] : []),
+                ...linked.lines, ...(priced?.lines ?? [])], linked.links, digest);
+          },
         }), signal);
-        const decisions = clipDecisions([...(linked.decisions ?? []), ...(priced?.decisions ?? [])]);
-        if ('issues' in result) {
-          await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,
+        const decisions = clipDecisions([
+          ...imageSkippedDecisions(result.skippedDuplicates),
+          ...imageConflictDecisions(result.conflicts),
+          ...(linked.decisions ?? []),
+          ...(priced?.decisions ?? []),
+        ]);
+        if ('draft' in result) {
+          run.revision = result.draft.revision;
+          run.customerLinks.push(...linked.links);
+          const added = lineCount(result.draft) - lineCount(before);
+          const skippedHint = skippedDuplicateHint(result.skippedDuplicates ?? []);
+          const conflictQuestions = imageConflictQuestions(result.conflicts ?? []);
+          await this.traceTool(run, name, args, { outcome: 'applied', added, revision: run.revision,
+            skippedDuplicates: result.skippedDuplicates?.length ?? 0, conflicts: result.conflicts?.length ?? 0,
+            ...(priced?.changes.length ? { catalog: priced.changes } : {}),
             ...(decisions.length ? { decisions } : {}) });
-          return result;
+          return { added, ...(skippedHint ? { skippedHint } : {}),
+            ...(conflictQuestions.length ? { conflictQuestions } : {}) };
         }
-        run.revision = result.draft.revision;
-        run.customerLinks.push(...linked.links);
-        const added = lineCount(result.draft) - lineCount(before);
-        await this.traceTool(run, name, args, { outcome: 'applied', added, revision: run.revision,
-          ...(priced?.changes.length ? { catalog: priced.changes } : {}),
+        const skippedHint = skippedDuplicateHint(result.skippedDuplicates ?? []);
+        if (result.allSkipped) {
+          await this.traceTool(run, name, args, { outcome: 'skipped',
+            skippedDuplicates: result.skippedDuplicates?.length ?? 0,
+            ...(decisions.length ? { decisions } : {}) });
+          return { added: 0, allSkipped: true, skippedHint: '图片内容均已在草稿中，未重复录入' };
+        }
+        if (result.conflicts?.length) {
+          await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,
+            conflicts: result.conflicts.length, ...(decisions.length ? { decisions } : {}) });
+          return { added: 0, conflictQuestions: imageConflictQuestions(result.conflicts),
+            ...(skippedHint ? { skippedHint } : {}) };
+        }
+        await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,
           ...(decisions.length ? { decisions } : {}) });
-        return { added };
+        return { issues: result.issues };
       } catch (error) {
         if (error instanceof HttpError && ['duplicate_order_image', 'unsupported_order_image'].includes(error.code)) {
             const result = { issues: [{ code: error.code, message: error.message }] };

@@ -310,3 +310,193 @@ test('7.1-2 clears the trip draft, releases text/image dedup and replays idempot
       await api.stop();
     }
   });
+
+async function toolEvents(db, turnId, account) {
+  const { rows } = await db.owner.query(
+    `SELECT payload FROM dispatch.agent_events
+     WHERE account_id = $1 AND turn_id = $2 AND kind = 'tool' AND payload->>'name' = 'import_image'
+     ORDER BY seq`,
+    [account, turnId]);
+  return rows.map(row => row.payload);
+}
+
+function changeLines(turn) {
+  return turn.events.filter(event => event.kind === 'change').flatMap(event => event.payload.lines);
+}
+
+test('7.1-fix-1 merges a continued screenshot: skips the overlapping row and keeps new goods', { timeout: 60_000 },
+  async t => {
+    const db = await isolatedDatabase(t);
+    const first = [
+      { action: 'add', customer: '金润', product: '鸡柳', brand: '', specification: '', unit: '箱', quantity: '1', price: '' },
+      { action: 'add', customer: '金润', product: '大包芝士碎', brand: '', specification: '', unit: '包', quantity: '1', price: '' },
+    ];
+    const second = [
+      { action: 'add', customer: '金润', product: '大包芝士碎', brand: '', specification: '', unit: '包', quantity: '1', price: '' },
+      { action: 'add', customer: '金润', product: '虾味火锅饺', brand: '', specification: '', unit: '袋', quantity: '1', price: '' },
+      { action: 'add', customer: '金润', product: '夹心蟹味排', brand: '', specification: '', unit: '袋', quantity: '1', price: '' },
+    ];
+    const imageModel = async image => {
+      const marker = /#(\d+)\s*$/.exec(image.content.toString('latin1'));
+      return { operations: Number(marker?.[1] ?? 0) === 0 ? first : second };
+    };
+    const api = await start(db, { imageModel });
+    try {
+      const token = await login(api, 'a');
+      const draft = await read(api, token);
+      const images = [await upload(api, token, draft, imageBytes(0), '金润1.png'),
+        await upload(api, token, draft, imageBytes(1), '金润2.png')];
+      const submitted = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(draft, ''), materialIds: images } });
+      assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+      const turn = await waitForAgent(api, token, submitted.data.turnId);
+      assert.equal(turn.status, 'completed', JSON.stringify(turn.events.filter(event => event.kind === 'end')));
+      assert.equal(turn.events.some(event => event.kind === 'questions' && event.payload.questions.length), false,
+        '续截图片不应产生阻断追问');
+
+      const after = await read(api, token);
+      const jinrun = after.customers.find(customer => customer.customer === '金润');
+      assert.ok(jinrun, '金润应落库');
+      const items = jinrun.items.filter(item => item.product);
+      assert.deepEqual(items.map(item => [item.product, item.quantity, item.unit]), [
+        ['鸡柳', '1', '箱'], ['大包芝士碎', '1', '包'],
+        ['虾味火锅饺', '1', '袋'], ['夹心蟹味排', '1', '袋'],
+      ], '四样货应齐全、不重复、不漏货');
+      assert.match(changeLines(turn).join(' '), /已自动跳过 1 条截图重复行（如 大包芝士碎）/);
+      const account = await accountId(db);
+      const tools = await toolEvents(db, submitted.data.turnId, account);
+      assert.ok(JSON.stringify(tools).includes('edit.image_exact_duplicate_skipped'),
+        '应记录续截完全重复的裁决码');
+    } finally {
+      await api.stop();
+    }
+  });
+
+test('7.1-fix-1 splits an image same-product conflict while keeping new goods and closes via 保留原明细', { timeout: 60_000 },
+  async t => {
+    const db = await isolatedDatabase(t);
+    const seed = [{ action: 'add', customer: '金润', product: '大包芝士碎', brand: '', specification: '', unit: '包', quantity: '1', price: '' }];
+    const conflicting = [
+      { action: 'add', customer: '金润', product: '大包芝士碎', brand: '', specification: '', unit: '包', quantity: '2', price: '' },
+      { action: 'add', customer: '金润', product: '虾味火锅饺', brand: '', specification: '', unit: '袋', quantity: '1', price: '' },
+    ];
+    const imageModel = async image => {
+      const marker = /#(\d+)\s*$/.exec(image.content.toString('latin1'));
+      return { operations: Number(marker?.[1] ?? 0) === 0 ? seed : conflicting };
+    };
+    const api = await start(db, { imageModel });
+    try {
+      const token = await login(api, 'a');
+      const initial = await read(api, token);
+      const seedImage = await upload(api, token, initial, imageBytes(0), '金润种子.png');
+      const seeded = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(initial, ''), materialIds: [seedImage] } });
+      assert.equal(seeded.status, 202, JSON.stringify(seeded.data));
+      const seededTurn = await waitForAgent(api, token, seeded.data.turnId);
+      assert.equal(seededTurn.status, 'completed', JSON.stringify(seededTurn.events.filter(event => event.kind === 'end')));
+      const before = await read(api, token);
+      const row = before.customers.find(customer => customer.customer === '金润').items.find(item => item.product === '大包芝士碎');
+      assert.deepEqual([row.quantity, row.unit], ['1', '包']);
+
+      const image = await upload(api, token, before, imageBytes(1), '金润冲突.png');
+      const submitted = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(before, ''), materialIds: [image] } });
+      assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+      const turn = await waitForAgent(api, token, submitted.data.turnId);
+      assert.equal(turn.status, 'completed', JSON.stringify(turn.events.filter(event => event.kind === 'end')));
+      const questions = turn.events.find(event => event.kind === 'questions')?.payload.questions ?? [];
+      assert.equal(questions.length, 1, JSON.stringify(questions));
+      assert.equal(questions[0].customer, '金润');
+      assert.match(questions[0].text, /金润/);
+      assert.match(questions[0].text, /大包芝士碎/);
+      assert.match(questions[0].text, /1 包/);
+      assert.match(questions[0].text, /2 包/);
+      assert.deepEqual(questions[0].options, ['改成 2 包', '加上 2 包', '保留原明细']);
+
+      const after = await read(api, token);
+      const items = after.customers.find(customer => customer.customer === '金润').items.filter(item => item.product);
+      assert.deepEqual(items.map(item => [item.product, item.quantity, item.unit]), [
+        ['大包芝士碎', '1', '包'], ['虾味火锅饺', '1', '袋'],
+      ], '冲突行保留原数量，新货正常入单');
+      const account = await accountId(db);
+      const tools = await toolEvents(db, submitted.data.turnId, account);
+      assert.ok(JSON.stringify(tools).includes('edit.duplicate_product_ambiguity'), '应记录同款冲突的裁决码');
+
+      const answer = '保留原明细';
+      const answered = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { draftId: after.id, revision: after.revision, text: answer, materialIds: [], requestId: randomUUID(),
+          direct: { intent: 'draft', turnId: submitted.data.turnId, answer } } });
+      assert.equal(answered.status, 202, JSON.stringify(answered.data));
+      const closed = await waitForAgent(api, token, answered.data.turnId);
+      assert.equal(closed.status, 'completed', JSON.stringify(closed.events.filter(event => event.kind === 'end')));
+      assert.equal(closed.events.some(event => event.kind === 'questions' && event.payload.questions.length), false,
+        '点选保留原明细后不应残留旧追问');
+      const final = await read(api, token);
+      const finalItems = final.customers.find(customer => customer.customer === '金润').items.filter(item => item.product);
+      assert.deepEqual(finalItems.map(item => [item.product, item.quantity, item.unit]), [
+        ['大包芝士碎', '1', '包'], ['虾味火锅饺', '1', '袋'],
+      ]);
+    } finally {
+      await api.stop();
+    }
+  });
+
+test('7.1-fix-1 treats an all-duplicate continued screenshot as a gentle no-op', { timeout: 60_000 },
+  async t => {
+    const db = await isolatedDatabase(t);
+    const operation = { action: 'add', customer: '金润', product: '大包芝士碎', brand: '', specification: '',
+      unit: '包', quantity: '1', price: '' };
+    const imageModel = async () => ({ operations: [operation] });
+    const api = await start(db, { imageModel });
+    try {
+      const token = await login(api, 'a');
+      const initial = await read(api, token);
+      const first = await upload(api, token, initial, imageBytes(0), '金润1.png');
+      const seeded = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(initial, ''), materialIds: [first] } });
+      assert.equal(seeded.status, 202, JSON.stringify(seeded.data));
+      const seededTurn = await waitForAgent(api, token, seeded.data.turnId);
+      assert.equal(seededTurn.status, 'completed', JSON.stringify(seededTurn.events.filter(event => event.kind === 'end')));
+      const before = await read(api, token);
+
+      // 不同二进制摘要模拟微调截屏范围后的重复截图。
+      const second = await upload(api, token, before, imageBytes(9), '金润2.png');
+      const submitted = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(before, ''), materialIds: [second] } });
+      assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+      const turn = await waitForAgent(api, token, submitted.data.turnId);
+      assert.equal(turn.status, 'completed', JSON.stringify(turn.events.filter(event => event.kind === 'end')));
+      assert.equal(turn.events.some(event => event.kind === 'questions' && event.payload.questions.length), false);
+      const after = await read(api, token);
+      assert.equal(after.revision, before.revision, '整图重复不应递增修订');
+      assert.match(JSON.stringify(turn.events), /图片内容均已在草稿中，未重复录入/);
+    } finally {
+      await api.stop();
+    }
+  });
+
+test('7.1-fix-1 keeps the direct image-order API returning 422 image_needs_review on duplicates', { timeout: 60_000 },
+  async t => {
+    const db = await isolatedDatabase(t);
+    const operation = { action: 'add', customer: '金润', product: '大包芝士碎', brand: '', specification: '',
+      unit: '包', quantity: '1', price: '' };
+    const imageModel = async () => ({ operations: [operation] });
+    const api = await start(db, { imageModel });
+    try {
+      const token = await login(api, 'a');
+      const draft = await read(api, token);
+      const first = await upload(api, token, draft, imageBytes(0), '直连1.png');
+      const created = await api.request('/v1/image-orders', { method: 'POST', token,
+        body: { requestId: randomUUID(), draftId: draft.id, revision: draft.revision, materialId: first } });
+      assert.equal(created.status, 200, JSON.stringify(created.data));
+      const after = created.data.draft;
+
+      const second = await upload(api, token, after, imageBytes(1), '直连2.png');
+      const duplicate = await api.request('/v1/image-orders', { method: 'POST', token,
+        body: { requestId: randomUUID(), draftId: after.id, revision: after.revision, materialId: second } });
+      assert.equal(duplicate.status, 422, JSON.stringify(duplicate.data));
+      assert.equal(duplicate.data.error, 'image_needs_review');
+    } finally {
+      await api.stop();
+    }
+  });

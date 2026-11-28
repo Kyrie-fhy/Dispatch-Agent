@@ -106,13 +106,22 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     if (typeof customer.partyId === 'string' && !uuidPattern.test(customer.partyId)) {
       throw new HttpError(400, 'invalid_customer', '请重新选择已有客户');
     }
+    let sourceMaterialIds: string[] | undefined;
+    if (customer.sourceMaterialIds !== undefined) {
+      if (!Array.isArray(customer.sourceMaterialIds) || customer.sourceMaterialIds.length > 20
+        || customer.sourceMaterialIds.some(id => typeof id !== 'string' || !uuidPattern.test(id))) {
+        throw new HttpError(400, 'invalid_draft', '草稿的来源截图不正确');
+      }
+      sourceMaterialIds = [...new Set(customer.sourceMaterialIds)];
+    }
     const fields = [customer.id, customer.customer];
     const items = customer.items.map(draftItemFields);
     for (const item of items) fields.push(...Object.values(itemFields(item)));
     if (!fields.every(value => value === null || cleanText(value, 200))) {
       throw new HttpError(400, 'invalid_draft', '草稿字段过长或包含无效字符');
     }
-    return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }) };
+    return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }),
+      ...(sourceMaterialIds?.length ? { sourceMaterialIds } : {}) };
   });
   return { draft: { id, revision: draft.revision, customers }, requestId: body.requestId,
     ...(repriceLineIds?.length ? { repriceLineIds } : {}),

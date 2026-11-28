@@ -3,7 +3,8 @@ import { emptyItem, isDraft, isObject, ItemInput, OrderLine, preview, readState 
 import { Account, accountFor, checkOpening, deliveredBalance, emptyLedger, Ledger, localDay, OpeningPreview,
   parseAmount, Party, planReceipt, readLedger, Receipt, ReceiptPreview, settlementTotals, Sheet, sheetBalance, tripBalance } from './settlement';
 
-export interface CustomerDraft { id: string; customer: string; items: ItemInput[]; partyId?: string | null }
+export interface CustomerDraft { id: string; customer: string; items: ItemInput[]; partyId?: string | null;
+  sourceMaterialIds?: string[] }
 export interface TripDraft { id: string; revision: number; customers: CustomerDraft[] }
 export interface CustomerOrder extends CustomerDraft { items: OrderLine[]; totalCents: number }
 export interface TripVersion {
@@ -167,10 +168,21 @@ function unique(ids: string[]): boolean {
   return ids.length === new Set(ids).size;
 }
 
+export function mergeSourceMaterialIds(...groups: (string[] | undefined)[]): string[] | undefined {
+  const merged = [...new Set(groups.flatMap(group => group ?? []))].slice(0, 20);
+  return merged.length ? merged : undefined;
+}
+
+function validSourceMaterialIds(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.length <= 20
+    && value.every(id => typeof id === 'string' && !!id));
+}
+
 function isCustomers(value: unknown): value is CustomerDraft[] {
   if (!Array.isArray(value) || !value.length) return false;
   const valid = value.every(customer => isObject(customer) && isDraft({ ...customer, revision: 0 })
-    && (customer.partyId === undefined || customer.partyId === null || (typeof customer.partyId === 'string' && !!customer.partyId)));
+    && (customer.partyId === undefined || customer.partyId === null || (typeof customer.partyId === 'string' && !!customer.partyId))
+    && validSourceMaterialIds(customer.sourceMaterialIds));
   return valid && unique(value.map(customer => customer.id)) && unique(value.flatMap(customer => customer.items.map((item: ItemInput) => item.id)));
 }
 

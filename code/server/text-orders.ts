@@ -3,7 +3,7 @@ import { Pool, PoolClient } from 'pg';
 import { resolveCustomerMention } from '../miniprogram/core/memory';
 import { emptyItem, isObject, ItemInput } from '../miniprogram/core/orders';
 import { textFields, textOrderLimit, validTextField } from '../miniprogram/core/text-order';
-import { CustomerDraft, TripDraft } from '../miniprogram/core/trips';
+import { CustomerDraft, mergeSourceMaterialIds, TripDraft } from '../miniprogram/core/trips';
 import { missingDraft, readAccount, readAccountResult, readParties, readWorkspace, Workspace, workspaceDraft, writeAccount } from './account-workspace';
 import { applyCatalogToDraft, loadCatalog } from './catalog';
 import { clearCatalogIdentity, itemIdentityChanged } from './draft-input';
@@ -112,9 +112,19 @@ export function isExactImageDuplicate(existing: ItemInput, incoming: Partial<Fie
   return true;
 }
 
+function withoutSourceMaterialIds(customers: CustomerDraft[]): CustomerDraft[] {
+  return customers.map(({ sourceMaterialIds, ...customer }) => customer);
+}
+
 function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>, text: string | undefined,
-  agent: boolean, conflicts: ProductConflict[], skippedDuplicates: SkippedDuplicate[]): TripDraft | null {
+  agent: boolean, conflicts: ProductConflict[], skippedDuplicates: SkippedDuplicate[],
+  materialId?: string): TripDraft | null {
   const image = text === undefined;
+  const attachSource = (owner: CustomerDraft) => {
+    if (!image || !materialId) return;
+    const merged = mergeSourceMaterialIds(owner.sourceMaterialIds, [materialId]);
+    if (merged) owner.sourceMaterialIds = merged;
+  };
   const partyChoice = (owner: CustomerDraft, name: string) => {
     if (agent) return owner.partyId === null || (name && !partyNames.size) ? null : undefined;
     return !name || partyNames.has(normalized(name)) ? undefined : null;
@@ -223,6 +233,7 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
         }
         // 图片通道的同款完全重复（续截重叠）自动跳过，不阻断同图后续新货。
         if (image && isExactImageDuplicate(duplicate, fields)) {
+          attachSource(owner);
           skippedDuplicates.push({ customer: customerLabel, product, brand: fields.brand ?? '',
             specification: fields.specification ?? '', unit: fields.unit ?? '', quantity: fields.quantity ?? '' });
           continue;
@@ -237,9 +248,10 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
       const item = { ...emptyItem(blank < 0 ? randomUUID() : owner.items[blank].id), unit: '', price: null, ...fields };
       if (blank < 0) owner.items.push(item);
       else owner.items[blank] = item;
+      attachSource(owner);
     }
   }
-  if (JSON.stringify(next.customers) === JSON.stringify(draft.customers)) {
+  if (JSON.stringify(withoutSourceMaterialIds(next.customers)) === JSON.stringify(withoutSourceMaterialIds(draft.customers))) {
     if (conflicts.length || skippedDuplicates.length) return null;
     needsReview(image ? '图片没有新增可填写的内容，请核对草稿。' : '这段文字没有新增可填写的内容，请核对草稿。');
   }
@@ -248,11 +260,12 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
 
 class OrderReview extends Error {}
 
-export function mergeOrder(draft: TripDraft, output: unknown, partyNames: Set<string>, text?: string, agent = false) {
+export function mergeOrder(draft: TripDraft, output: unknown, partyNames: Set<string>, text?: string, agent = false,
+  materialId?: string) {
   const conflicts: ProductConflict[] = [];
   const skippedDuplicates: SkippedDuplicate[] = [];
   try {
-    const next = prepareOrder(draft, output, partyNames, text, agent, conflicts, skippedDuplicates);
+    const next = prepareOrder(draft, output, partyNames, text, agent, conflicts, skippedDuplicates, materialId);
     if (next) return { draft: next, issues: [], conflicts, skippedDuplicates, allSkipped: false };
     if (!conflicts.length && skippedDuplicates.length) {
       return { draft: null, issues: [], conflicts, skippedDuplicates, allSkipped: true };
@@ -367,7 +380,8 @@ export class TextOrders {
         }
         output = await this.model({ text: input.text, current });
       }
-      const merged = mergeOrder(snapshot.draft, output, snapshot.partyNames, image ? undefined : input.text, Boolean(hooks));
+      const merged = mergeOrder(snapshot.draft, output, snapshot.partyNames, image ? undefined : input.text, Boolean(hooks),
+        image ? input.materialId : undefined);
       if (!merged.draft) {
         // 整图均为续截重复或仅剩冲突行时不写工作区、不递增 revision，原样回传分流结果。
         return { issues: merged.issues, conflicts: merged.conflicts,

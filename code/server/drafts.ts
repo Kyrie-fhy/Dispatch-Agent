@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { nullablePrice } from '../miniprogram/core/orders';
-import { emptyTrip, TripDraft } from '../miniprogram/core/trips';
+import { emptyTrip, mergeSourceMaterialIds, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
 import { loadCatalog } from './catalog';
 import { setAccount, transaction } from './database';
@@ -156,10 +156,16 @@ export class DraftStore {
       }
       const oldLines = new Map(current.customers.flatMap(customer => customer.items.map(item =>
         [item.id, { item, partyId: customer.partyId, customerId: customer.id }] as const)));
-      const customers = draft.customers.map(customer => ({ ...customer, items: customer.items.map(item => {
-        const prior = oldLines.get(item.id);
-        return reconcileManualItem(item, prior?.item, prior?.partyId === customer.partyId && prior?.customerId === customer.id);
-      }) }));
+      const sourceMaterialIdsById = new Map(current.customers.map(customer => [customer.id, customer.sourceMaterialIds]));
+      const customers = draft.customers.map(customer => {
+        const { sourceMaterialIds: _clientSourceMaterialIds, ...fields } = customer;
+        // 客户端不能借手动保存新增或改写来源截图；只继承服务端草稿里同一位客户已有记录。
+        const sourceMaterialIds = mergeSourceMaterialIds(sourceMaterialIdsById.get(customer.id));
+        return { ...fields, ...(sourceMaterialIds ? { sourceMaterialIds } : {}), items: fields.items.map(item => {
+          const prior = oldLines.get(item.id);
+          return reconcileManualItem(item, prior?.item, prior?.partyId === customer.partyId && prior?.customerId === customer.id);
+        }) };
+      });
       // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库、熟客价与成交价，
       // 唯一对上规格就自动带价；仍对不上则刷新最新的参考价提示。
       // 撤销删除恢复的行在服务端已不存在，只能凭客户端明确点名的 repriceLineIds 重查，

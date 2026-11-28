@@ -290,6 +290,18 @@
               </view>
               <view wx:for="{{draftSummary.unnamedCustomers}}" wx:for-item="unnamed" wx:key="id" class="inline-customer-row">
                 <text class="inline-customer-label">{{unnamed.label}}</text>
+                <view class="unnamed-context">
+                  <view wx:if="{{unnamed.materialIds.length}}" class="unnamed-thumbs">
+                    <view wx:for="{{unnamed.materialIds}}" wx:for-item="materialId" wx:for-index="photoIndex"
+                      wx:key="*this" class="unnamed-thumb" data-group="unnamed" data-id="{{materialId}}" bindtap="previewThumb">
+                      <image wx:if="{{materialThumbs[materialId]}}" class="unnamed-thumb-image" mode="aspectFill"
+                        src="{{materialThumbs[materialId]}}" />
+                      <text wx:else class="unnamed-thumb-text num">图 {{photoIndex + 1}}</text>
+                    </view>
+                    <text class="unnamed-thumb-hint">点图看原单</text>
+                  </view>
+                  <text class="unnamed-items-summary">{{unnamed.itemsSummary}}</text>
+                </view>
                 <view class="inline-customer-line">
                   <input class="inline-customer-input" value="{{inlineCustomerDrafts[unnamed.id]}}" placeholder="输入客户店名"
                     confirm-type="done" data-customer="{{unnamed.id}}" bindinput="editInlineCustomerName"
@@ -654,6 +666,18 @@
           <button class="card-btn-ghost sheet-close" bindtap="closeCustomerSheet">关闭</button>
         </view>
         <text class="sheet-tip">{{customerSheetRender.label}}：{{memoryCustomers.length ? '填上店名，或直接点下面的常用熟客。' : '输入这家店的店名，保存后直接按新客户记。'}}</text>
+        <view class="unnamed-context">
+          <view wx:if="{{customerSheetRender.materialIds.length}}" class="unnamed-thumbs">
+            <view wx:for="{{customerSheetRender.materialIds}}" wx:for-item="materialId" wx:for-index="photoIndex"
+              wx:key="*this" class="unnamed-thumb" data-group="unnamed" data-id="{{materialId}}" bindtap="previewThumb">
+              <image wx:if="{{materialThumbs[materialId]}}" class="unnamed-thumb-image" mode="aspectFill"
+                src="{{materialThumbs[materialId]}}" />
+              <text wx:else class="unnamed-thumb-text num">图 {{photoIndex + 1}}</text>
+            </view>
+            <text class="unnamed-thumb-hint">点图看原单</text>
+          </view>
+          <text class="unnamed-items-summary">{{customerSheetRender.itemsSummary}}</text>
+        </view>
         <input class="drawer-price-input sheet-name-input" value="{{customerSheet ? customerSheet.value : customerSheetRender.value}}" placeholder="输入客户店名"
           confirm-type="done" data-customer="{{customerSheetRender.id}}" bindinput="editSheetCustomerName"
           bindconfirm="saveCustomerSheet" />

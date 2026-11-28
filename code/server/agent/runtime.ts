@@ -5,7 +5,7 @@ import { isObject, nullablePrice } from '../../miniprogram/core/orders';
 import { resolveCustomerMention, type CustomerDirectory } from '../../miniprogram/core/memory';
 import { spokenNumbers } from '../../miniprogram/core/spoken-numbers';
 import { textOrderQuestions } from '../../miniprogram/core/text-order';
-import { previewTrip, resolveCustomerChoices, type TripDraft } from '../../miniprogram/core/trips';
+import { mergeSourceMaterialIds, previewTrip, resolveCustomerChoices, type TripDraft } from '../../miniprogram/core/trips';
 import { readAccount, readParties, readWorkspace, workspaceDraft, writeAccount } from '../account-workspace';
 import { applyCatalogToDraft, loadCatalog } from '../catalog';
 import { readSaveDraft } from '../draft-input';
@@ -504,6 +504,9 @@ export class AgentRuntime {
       }
       if (sibling) {
         sibling.items.push(...customer.items);
+        const sourceMaterialIds = mergeSourceMaterialIds(sibling.sourceMaterialIds, customer.sourceMaterialIds);
+        if (sourceMaterialIds) sibling.sourceMaterialIds = sourceMaterialIds;
+        else delete sibling.sourceMaterialIds;
         draft.customers = draft.customers.filter(entry => entry !== customer);
         lines.push(`${spoken} → ${mention.canonicalName}（并入同一家）`);
       } else {

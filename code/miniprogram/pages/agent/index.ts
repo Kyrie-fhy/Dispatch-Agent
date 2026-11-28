@@ -74,7 +74,7 @@ type SheetPreviewCustomer = ReturnType<typeof tripView>['customers'][number] & {
 type SheetPreview = Omit<ReturnType<typeof tripView>, 'customers'> & {
   id: string; pendingPrices: number; allPending: boolean; displayTotal: string;
   customers: SheetPreviewCustomer[] };
-type CustomerSheet = { id: string; label: string; value: string };
+type CustomerSheet = { id: string; label: string; value: string; materialIds: string[]; itemsSummary: string };
 const draftConflicts = ['draft_changed', 'draft_confirmed', 'draft_not_found', 'preview_not_found', 'material_draft_changed'];
 const choiceConflicts = ['draft_changed', 'draft_confirmed', 'draft_not_found', 'agent_busy', 'customer_already_linked',
   'customer_not_linked', 'draft_customer_not_found'];
@@ -97,6 +97,33 @@ function sameName(left: string, right: string): boolean {
   const clean = (value: string) => value.replace(/[！-～]/g, character => String.fromCharCode(character.charCodeAt(0) - 0xfee0))
     .trim().replace(/\s+/g, ' ').toLowerCase();
   return clean(left) === clean(right);
+}
+
+function normalizeSimilarCustomerName(value: string): string {
+  return value.replace(/[,，.。()（）\s]/g, '').toLowerCase();
+}
+
+function findSimilarDraftCustomer(draft: TripDraft, draftCustomerId: string, candidateName: string) {
+  const target = normalizeSimilarCustomerName(candidateName.trim());
+  if (!target) return null;
+  for (const entry of draft.customers) {
+    if (entry.id === draftCustomerId || !entry.customer.trim()) continue;
+    const existing = normalizeSimilarCustomerName(entry.customer);
+    if (!existing) continue;
+    if (existing === target) return entry;
+    const shorter = existing.length <= target.length ? existing : target;
+    const longer = existing.length <= target.length ? target : existing;
+    if (shorter.length >= 2 && longer.includes(shorter)) return entry;
+  }
+  return null;
+}
+
+function customerItemsSummary(items: readonly ItemInput[]): string {
+  const valid = items.filter(line => line.product || line.quantity || line.price || line.brand || line.specification);
+  if (!valid.length) return '暂无货品明细';
+  const names = valid.slice(0, 3).map(line =>
+    `${lineNameOnly(line)}${line.quantity ? ` ${line.quantity}${line.unit || ''}` : ''}`);
+  return `${names.join('、')}${valid.length > 3 ? '… ' : ' '}共 ${valid.length} 样`;
 }
 
 function shortDate(issuedAt: string): string {
@@ -348,7 +375,9 @@ function draftSummary(draft: TripDraft, pending: number, choiceCount = 0, catalo
   const alertText = [pendingCount ? `${pendingCount} 样待填价` : '',
     discontinuedCount ? `${discontinuedCount} 样已下架，请查库存` : ''].filter(Boolean).join(' · ');
   const unnamedCustomers = draft.customers.flatMap((customer, index) => customer.customer.trim()
-    ? [] : [{ id: customer.id, label: `第 ${index + 1} 位客户` }]);
+    ? [] : [{ id: customer.id, label: `第 ${index + 1} 位客户`,
+      materialIds: (customer.sourceMaterialIds ?? []).slice(0, 3),
+      itemsSummary: customerItemsSummary(customer.items) }]);
   const unnamedLineCounts: Record<string, number> = {};
   for (const customer of draft.customers) {
     unnamedLineCounts[customer.id] = customer.items.filter(line =>
@@ -1172,7 +1201,9 @@ Page({
     const customer = this.draft?.customers.find(entry => entry.id === id);
     if (!customer) return;
     this.showCustomerSheet({ id, label: customer.customer.trim() || '未命名客户',
-      value: this.data.inlineCustomerDrafts[id] ?? customer.customer });
+      value: this.data.inlineCustomerDrafts[id] ?? customer.customer,
+      materialIds: (customer.sourceMaterialIds ?? []).slice(0, 3),
+      itemsSummary: customerItemsSummary(customer.items) });
   },
 
   closeCustomerSheet(): void {
@@ -1356,17 +1387,39 @@ Page({
     });
   },
 
-  pickQuickCustomer(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
+  confirmSimilarCustomer(draftCustomerId: string, targetName: string): Promise<boolean> {
+    const draft = this.draft;
+    const trimmed = targetName.trim();
+    if (!draft || !trimmed) return Promise.resolve(true);
+    const similar = findSimilarDraftCustomer(draft, draftCustomerId, trimmed);
+    if (!similar || typeof wx.showModal !== 'function') return Promise.resolve(true);
+    return new Promise(resolve => {
+      wx.showModal({
+        title: '疑似已有同名门店',
+        content: `本趟已有「${similar.customer.trim()}」，确定这单也要记成「${trimmed}」吗？`,
+        confirmText: '确认保存',
+        cancelText: '返回核对',
+        success: result => resolve(result.confirm === true),
+        fail: () => resolve(false),
+      });
+    });
+  },
+
+  async pickQuickCustomer(event: WechatMiniprogram.TouchEvent): Promise<void> {
     const draftCustomerId = String(event.currentTarget.dataset.customer ?? '');
     const customerId = String(event.currentTarget.dataset.party ?? '');
     if (!draftCustomerId || !customerId) return;
+    const name = this.memory?.customers.find(customer => customer.id === customerId)?.name
+      ?? this.data.quickCustomers.find(customer => customer.id === customerId)?.name ?? '';
+    if (!(await this.confirmSimilarCustomer(draftCustomerId, name))) return;
     return this.associateCustomer(draftCustomerId, customerId);
   },
 
-  pickCustomerForUnnamed(event: WechatMiniprogram.PickerChange): Promise<void> | undefined {
+  async pickCustomerForUnnamed(event: WechatMiniprogram.PickerChange): Promise<void> {
     const draftCustomerId = String(event.currentTarget.dataset.customer ?? '');
     const customer = this.memory?.customers[Number(event.detail.value)];
     if (!draftCustomerId || !customer) return;
+    if (!(await this.confirmSimilarCustomer(draftCustomerId, customer.name))) return;
     return this.associateCustomer(draftCustomerId, customer.id);
   },
 
@@ -1388,6 +1441,7 @@ Page({
     }
     const draft = this.draft;
     if (!draft || !agentSession.token || this.data.busy) return;
+    if (!(await this.confirmSimilarCustomer(draftCustomerId, trimmed))) return;
     const matched = (this.memory?.customers ?? []).find(customer => sameName(customer.name, trimmed));
     if (matched) {
       await this.choose({ draftCustomerId, choice: 'existing', customerId: matched.id, remember: false });
@@ -2256,7 +2310,8 @@ Page({
       const customer = draft.customers.find(entry => entry.id === first.id);
       this.setData({ priceDrawerError: '' });
       this.showCustomerSheet({ id: first.id, label: '未命名客户',
-        value: this.data.inlineCustomerDrafts[first.id] ?? customer?.customer ?? '' });
+        value: this.data.inlineCustomerDrafts[first.id] ?? customer?.customer ?? '',
+        materialIds: first.materialIds, itemsSummary: first.itemsSummary });
       this.notify('先填上店名就能出单');
       return;
     }
@@ -2703,6 +2758,8 @@ Page({
     for (const turn of this.turns) for (const id of turn.materialIds ?? []) collect(id);
     for (const image of this.data.readyImages) collect(image.id);
     for (const item of this.data.attachments) if (!item.thumbPath) collect(item.id);
+    for (const unnamed of this.data.draftSummary?.unnamedCustomers ?? []) for (const id of unnamed.materialIds) collect(id);
+    for (const id of this.data.customerSheetRender?.materialIds ?? []) collect(id);
     const batch = ids.slice(0, 3);
     if (!batch.length) return;
     const generation = this.generation;
@@ -2726,6 +2783,15 @@ Page({
     } else if (group === 'ready') {
       for (const item of this.data.readyImages) {
         const path = this.data.materialThumbs[item.id];
+        if (path) paths.push(path);
+      }
+    } else if (group === 'unnamed') {
+      for (const unnamed of this.data.draftSummary?.unnamedCustomers ?? []) for (const id of unnamed.materialIds) {
+        const path = this.data.materialThumbs[id];
+        if (path) paths.push(path);
+      }
+      for (const id of this.data.customerSheetRender?.materialIds ?? []) {
+        const path = this.data.materialThumbs[id];
         if (path) paths.push(path);
       }
     } else if (group) {

@@ -14,7 +14,7 @@ import { readCommand, readId, readPreviewInput, uuidPattern, validSheetKey } fro
 import { catalogPriceUpdate, loadCatalog, suggestCatalogChoices, summarizeCatalog, type CatalogPriceUpdate } from './catalog';
 import { catalogKey, customerPriceKey, disambiguateCatalogMatch, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { sameOrSimilarProduct } from './text-orders';
-import type { CustomerDraft } from '../miniprogram/core/trips';
+import { mergeSourceMaterialIds, type CustomerDraft } from '../miniprogram/core/trips';
 
 export interface AliasCommand {
   requestId: string;
@@ -534,6 +534,9 @@ export class MemoryStore {
         if (sibling) {
           const items = input.merge === 'keep_existing' ? customer.items.filter(item => !overlap.includes(item)) : customer.items;
           sibling.items.push(...items);
+          const sourceMaterialIds = mergeSourceMaterialIds(sibling.sourceMaterialIds, customer.sourceMaterialIds);
+          if (sourceMaterialIds) sibling.sourceMaterialIds = sourceMaterialIds;
+          else delete sibling.sourceMaterialIds;
           pricedCustomer = sibling;
           draft.customers = draft.customers.filter(entry => entry !== customer);
         } else {

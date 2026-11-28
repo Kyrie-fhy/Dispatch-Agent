@@ -1911,7 +1911,8 @@ test('6.5-10 fills a missing customer name inline and drops the stale prompt', a
   await page.onShow();
   await page.login();
   assert.equal(page.data.draftSummary.unnamedCustomers.length, 1);
-  assert.deepEqual(page.data.draftSummary.unnamedCustomers[0], { id: customerId, label: '第 1 位客户' });
+  assert.deepEqual(page.data.draftSummary.unnamedCustomers[0], { id: customerId, label: '第 1 位客户',
+    materialIds: [], itemsSummary: '水饺 2箱 共 1 样' });
   assert.equal(page.data.draftSummary.customers[0].unnamed, true);
   assert.equal(page.data.turns[0].questions.length, 0, '旧店名文本追问由实时待填店名卡承接');
   assert.equal(page.data.turns[0].showNameCard, true, '未命名客户由结构化待填店名卡承接');
@@ -4946,4 +4947,176 @@ test('7.1-fix-4B remembers a delivery price without rolling back the saved sheet
   assert.ok(wxml.includes('同时记住为「{{sheet.customer}}」的熟客价'));
   assert.ok(wxss.includes('.editor-remember'));
   assert.ok(wxss.includes('min-height: 76rpx'));
+});
+
+// ---- 7.1-fix-5 补店名截图溯源与撞店防呆 ----
+
+function unnamedScreenshotDraft() {
+  const draft = order();
+  const customer = draft.customers[0];
+  Object.assign(customer, { customer: '', sourceMaterialIds: ['m-1', 'm-2', 'm-3', 'm-4'] });
+  delete customer.partyId;
+  const base = { ...customer.items[0], brand: '', specification: '', price: '10' };
+  customer.items = [
+    { ...base, id: 'line-s1', product: '虾滑', quantity: '1', unit: '箱' },
+    { ...base, id: 'line-s2', product: '鱼豆腐', quantity: '1', unit: '袋' },
+    { ...base, id: 'line-s3', product: '撒尿牛丸', quantity: '1', unit: '袋' },
+    { ...base, id: 'line-s4', product: '蟹棒', quantity: '2', unit: '袋' },
+    { ...base, id: 'line-s5', product: '豆皮', quantity: '1', unit: '箱' },
+  ];
+  return draft;
+}
+
+test('7.1-fix-5 shows source screenshots and a three-item summary for unnamed customers', async t => {
+  const draft = unnamedScreenshotDraft();
+  const { page, setDraft } = setup(t, order());
+  setDraft(draft);
+  const downloads = [];
+  const previews = [];
+  Object.assign(global.wx, {
+    downloadFile: request => {
+      downloads.push(request);
+      const id = /materials\/([^/]+)\/content/.exec(request.url)?.[1] ?? 'unknown';
+      setTimeout(() => request.success({ statusCode: 200, tempFilePath: `/tmp/${id}.jpg` }), 1);
+    },
+    previewImage: spec => previews.push(spec),
+  });
+  await page.onShow();
+  await page.login();
+  const customer = draft.customers[0];
+  const unnamed = page.data.draftSummary.unnamedCustomers[0];
+  assert.deepEqual(unnamed.materialIds, ['m-1', 'm-2', 'm-3'], '卡片最多展示三张来源截图');
+  assert.equal(unnamed.itemsSummary, '虾滑 1箱、鱼豆腐 1袋、撒尿牛丸 1袋… 共 5 样');
+  await until(() => page.data.materialThumbs['m-1'] && page.data.materialThumbs['m-2']
+    && page.data.materialThumbs['m-3']);
+  assert.equal(downloads.length, 3, '只为卡片展示的三张来源图拉缩略图');
+
+  page.openCustomerSheet(tap({ customer: customer.id }));
+  assert.deepEqual(page.data.customerSheet.materialIds, ['m-1', 'm-2', 'm-3']);
+  assert.equal(page.data.customerSheet.itemsSummary, unnamed.itemsSummary);
+  page.previewThumb(tap({ group: 'unnamed', id: 'm-1' }));
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0].current, '/tmp/m-1.jpg');
+  assert.deepEqual([...previews[0].urls].sort(), ['/tmp/m-1.jpg', '/tmp/m-2.jpg', '/tmp/m-3.jpg']);
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const wxss = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxss'), 'utf8');
+  assert.ok(wxml.includes('unnamed-context'));
+  assert.ok(wxml.includes('data-group="unnamed"'));
+  assert.ok(wxml.includes('unnamed-items-summary'));
+  assert.ok(wxml.includes('点图看原单'));
+  assert.ok(wxss.includes('.unnamed-context'));
+  assert.ok(wxss.includes('.unnamed-thumb'));
+  assert.equal(wxml.includes('size="mini"'), false);
+  assert.equal(wxml.includes('cover-view'), false);
+  const noComments = wxss.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.equal(/\*/.test(noComments), false, 'WXSS 不得使用通配符 * 选择器');
+});
+
+function similarShopDraft() {
+  const draft = order();
+  Object.assign(draft.customers[0], { customer: '金润订单，结算(4)', partyId: null });
+  const base = { ...draft.customers[0].items[0], brand: '', specification: '', price: '10' };
+  draft.customers.push({ id: 'draft-new-shop', customer: '', partyId: null, items: [
+    { ...base, id: 'line-new-shop', product: '虾滑', quantity: '1', unit: '箱' },
+  ] });
+  return draft;
+}
+
+test('7.1-fix-5 asks before saving a shop name that collides with this trip', async t => {
+  const draft = similarShopDraft();
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(draft);
+  let current = draft;
+  let modal = null;
+  const puts = [];
+  global.wx.showModal = spec => { modal = spec; };
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({ draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [{ id: 'p-strong', name: '强记面馆' }], mentions: [], prices: [] });
+      return true;
+    }
+    if (request.method === 'PUT' && request.path === `/drafts/${draft.id}`) {
+      puts.push(request.data);
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.draftSummary.unnamedCustomers.length, 1);
+
+  page.openCustomerSheet(tap({ customer: 'draft-new-shop' }));
+  page.editSheetCustomerName({ detail: { value: '金润' } });
+  const cancelled = page.saveCustomerSheet();
+  assert.ok(modal, '疑似撞店时必须二次确认');
+  assert.equal(modal.title, '疑似已有同名门店');
+  assert.match(modal.content, /金润订单，结算\(4\)/);
+  assert.match(modal.content, /金润/);
+  assert.ok(modal.confirmText.length <= 4);
+  assert.ok(modal.cancelText.length <= 4);
+  modal.success({ confirm: false });
+  await cancelled;
+  assert.equal(puts.length, 0, '点返回核对不写草稿');
+  assert.equal(page.data.customerSheet.id, 'draft-new-shop', '取消后保留补店名弹层');
+  assert.equal(page.data.customerSheet.value, '金润');
+
+  const saved = page.saveCustomerSheet();
+  assert.equal(modal.title, '疑似已有同名门店');
+  modal.success({ confirm: true });
+  await saved;
+  assert.equal(puts.length, 1, '点确认保存才提交');
+  assert.equal(puts[0].customers.find(customer => customer.id === 'draft-new-shop').customer, '金润');
+  assert.equal(page.data.customerSheet, null);
+});
+
+test('7.1-fix-5 asks before pinning a quick customer whose name collides with this trip', async t => {
+  const draft = similarShopDraft();
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(draft);
+  let current = draft;
+  let modal = null;
+  const choices = [];
+  global.wx.showModal = spec => { modal = spec; };
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({ draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [{ id: 'p-jinrun', name: '金润' }, { id: 'p-strong', name: '强记面馆' }], mentions: [], prices: [] });
+      return true;
+    }
+    if (request.path === '/agent/customer-choice') {
+      choices.push(request.data);
+      current = { ...current, revision: current.revision + 1, customers: current.customers.map(customer =>
+        customer.id === request.data.draftCustomerId
+          ? { ...customer, customer: '金润', partyId: request.data.customerId } : customer) };
+      setDraft(current);
+      request.ok({ revision: current.revision, remembered: null });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.draftSummary.unnamedCustomers.length, 1);
+  assert.ok(page.data.quickCustomers.some(customer => customer.name === '金润'));
+
+  const cancelled = page.pickQuickCustomer(tap({ customer: 'draft-new-shop', party: 'p-jinrun' }));
+  assert.ok(modal, '点选撞名熟客也必须二次确认');
+  assert.equal(modal.title, '疑似已有同名门店');
+  assert.ok(modal.confirmText.length <= 4);
+  modal.success({ confirm: false });
+  await cancelled;
+  assert.equal(choices.length, 0, '取消后不关联熟客');
+
+  const picked = page.pickQuickCustomer(tap({ customer: 'draft-new-shop', party: 'p-jinrun' }));
+  modal.success({ confirm: true });
+  await picked;
+  assert.equal(choices.length, 1);
+  assert.equal(choices[0].draftCustomerId, 'draft-new-shop');
+  assert.equal(choices[0].customerId, 'p-jinrun');
+  assert.equal(page.data.draftSummary.unnamedCustomers.length, 0);
 });

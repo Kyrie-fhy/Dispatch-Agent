@@ -500,3 +500,98 @@ test('7.1-fix-1 keeps the direct image-order API returning 422 image_needs_revie
       await api.stop();
     }
   });
+
+async function putCustomers(api, token, draft, customers) {
+  const result = await api.request(`/v1/drafts/${draft.id}`, { method: 'PUT', token,
+    body: { requestId: randomUUID(), revision: draft.revision, customers } });
+  assert.equal(result.status, 200, JSON.stringify(result.data));
+  return result.data.draft;
+}
+
+async function createParty(api, token, name) {
+  const result = await api.request('/v1/customers', { method: 'POST', token,
+    body: { requestId: randomUUID(), name } });
+  assert.equal(result.status, 201, JSON.stringify(result.data));
+  return result.data.customer.id;
+}
+
+const screenshotLine = (product, unit = '箱') => ({ action: 'add', customer: '', product, brand: '',
+  specification: '', unit, quantity: '1', price: '' });
+
+test('7.1-fix-5 stamps the source screenshot on an unnamed image customer and keeps it through manual saves',
+  { timeout: 60_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    const imageModel = async () => ({ operations: [screenshotLine('虾滑')] });
+    const api = await start(db, { imageModel });
+    try {
+      const token = await login(api, 'a');
+      const draft = await read(api, token);
+      const materialId = await upload(api, token, draft, imageBytes(21), '无名客户.png');
+      const imported = await api.request('/v1/image-orders', { method: 'POST', token,
+        body: { requestId: randomUUID(), draftId: draft.id, revision: draft.revision, materialId } });
+      assert.equal(imported.status, 200, JSON.stringify(imported.data));
+      const after = imported.data.draft;
+      const unnamed = after.customers.find(customer => !customer.customer.trim());
+      assert.ok(unnamed, '图片识别为未命名客户');
+      assert.deepEqual(unnamed.sourceMaterialIds, [materialId], '未命名客户应记下来源截图');
+
+      const customers = after.customers.map(({ sourceMaterialIds, ...customer }) =>
+        customer.id === unnamed.id ? { ...customer, customer: '金润',
+          items: customer.items.map((item, index) => index === 0 ? { ...item, price: '12' } : item) } : customer);
+      const saved = await putCustomers(api, token, after, customers);
+      const renamed = saved.customers.find(customer => customer.id === unnamed.id);
+      assert.equal(renamed.customer, '金润');
+      assert.equal(renamed.items[0].price, '12');
+      assert.deepEqual(renamed.sourceMaterialIds, [materialId], '手动改店名/改价不得弄丢来源截图');
+
+      const forged = randomUUID();
+      const forgedCustomers = saved.customers.map(customer => customer.id === unnamed.id
+        ? { ...customer, sourceMaterialIds: [forged] } : customer);
+      const forgedSaved = await putCustomers(api, token, saved, forgedCustomers);
+      assert.deepEqual(forgedSaved.customers.find(customer => customer.id === unnamed.id).sourceMaterialIds,
+        [materialId], '服务端不采信客户端伪造的来源截图编号');
+    } finally {
+      await api.stop();
+    }
+  });
+
+test('7.1-fix-5 merges source screenshots when linking into an existing customer of the same trip',
+  { timeout: 60_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    const imageModel = async () => ({ operations: [screenshotLine('馄饨', '袋')] });
+    const api = await start(db, { imageModel });
+    try {
+      const token = await login(api, 'a');
+      const partyId = await createParty(api, token, '王记餐饮');
+      const draft = await read(api, token);
+      const materialId = await upload(api, token, draft, imageBytes(22), '王记馄饨.png');
+      const imported = await api.request('/v1/image-orders', { method: 'POST', token,
+        body: { requestId: randomUUID(), draftId: draft.id, revision: draft.revision, materialId } });
+      assert.equal(imported.status, 200, JSON.stringify(imported.data));
+      const after = imported.data.draft;
+      const incoming = after.customers.find(customer => !customer.customer.trim());
+      assert.ok(incoming);
+      assert.deepEqual(incoming.sourceMaterialIds, [materialId]);
+
+      const customers = after.customers.map(({ sourceMaterialIds, ...customer }) =>
+        customer.id === incoming.id ? { ...customer, customer: '王记' } : customer);
+      customers.push({ id: randomUUID(), customer: '王记餐饮', partyId,
+        items: [{ id: randomUUID(), product: '水饺', brand: '', specification: '', unit: '箱',
+          quantity: '1', price: '10' }] });
+      const prepared = await putCustomers(api, token, after, customers);
+      assert.deepEqual(prepared.customers.find(customer => customer.id === incoming.id).sourceMaterialIds,
+        [materialId], '保存新兄弟客户时仍继承原客户来源截图');
+
+      const chosen = await api.request('/v1/agent/customer-choice', { method: 'POST', token,
+        body: { requestId: randomUUID(), draftId: prepared.id, revision: prepared.revision,
+          draftCustomerId: incoming.id, choice: 'existing', customerId: partyId, remember: false } });
+      assert.equal(chosen.status, 200, JSON.stringify(chosen.data));
+      const merged = await read(api, token);
+      assert.equal(merged.customers.length, 1);
+      assert.equal(merged.customers[0].partyId, partyId);
+      assert.deepEqual(merged.customers[0].items.map(item => item.product).sort(), ['水饺', '馄饨']);
+      assert.deepEqual(merged.customers[0].sourceMaterialIds, [materialId], '合单后来源截图自动合并去重不丢失');
+    } finally {
+      await api.stop();
+    }
+  });

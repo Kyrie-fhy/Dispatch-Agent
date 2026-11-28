@@ -1,7 +1,12 @@
 const assert = require('node:assert/strict');
 const { createHash, randomUUID } = require('node:crypto');
 const { test } = require('node:test');
-const { turnTimeoutMs } = require('../../code/server-dist/server/agent/runtime');
+const { imageConflictQuestions, turnTimeoutMs } = require('../../code/server-dist/server/agent/runtime');
+const { exportCatalogCsv } = require('../../code/server-dist/miniprogram/core/catalog');
+const { emptyTrip } = require('../../code/server-dist/miniprogram/core/trips');
+const { CatalogStore } = require('../../code/server-dist/server/catalog');
+const { mergeOrder } = require('../../code/server-dist/server/text-orders');
+const { prepareEdits } = require('../../code/server-dist/server/agent/edit');
 const { isolatedDatabase, start, login, read, agentInput, waitForAgent } = require('./harness-cases.test.cjs');
 
 const pause = ms => new Promise(done => setTimeout(done, ms));
@@ -518,6 +523,211 @@ async function createParty(api, token, name) {
 const screenshotLine = (product, unit = '箱') => ({ action: 'add', customer: '', product, brand: '',
   specification: '', unit, quantity: '1', price: '' });
 
+const namedImageLine = (product, quantity = '1') => ({ ...screenshotLine(product, '袋'), customer: '金润', quantity });
+
+test('7.1 Round 1 merge distinguishes an existing catalog row from a filled placeholder in the same image', () => {
+  const before = emptyTrip(randomUUID);
+  const fish = namedImageLine('鱼饼');
+  const merge = (draft, operations, catalog) => mergeOrder(draft, { operations }, new Set(), undefined, true, undefined, catalog);
+  const sameImage = merge(before, [fish, fish]);
+  assert.equal(sameImage.draft.customers[0].items.length, 1);
+  assert.equal(sameImage.conflicts.length, 1);
+  assert.deepEqual(sameImage.skippedDuplicates, []);
+
+  const variant = { productId: '092', productCode: '092', variantId: '092/1', variantCode: '1',
+    product: '夹心鱼饼', brand: '', specification: '2.5kg',
+    packaging: '2.5kg', unit: '袋', status: 'active', priceCents: 3800, aliases: [] };
+  Object.assign(sameImage.draft.customers[0].items[0], { product: variant.product, specification: variant.specification,
+    catalogProductId: variant.productId, catalogVariantId: variant.variantId, price: '38.00' });
+  const continued = merge(sameImage.draft, [{ ...fish, price: '38' }, namedImageLine('虾滑')], [variant]);
+  assert.equal(continued.skippedDuplicates.length, 1);
+  assert.deepEqual(continued.draft.customers[0].items.map(row => row.product), ['夹心鱼饼', '虾滑']);
+  const repeated = merge(sameImage.draft, [fish, fish], [variant]);
+  assert.equal(repeated.skippedDuplicates.length, 1);
+  assert.equal(repeated.conflicts.length, 1);
+  for (const change of [{ quantity: '2' }, { price: '49' }]) {
+    const conflict = merge(sameImage.draft, [{ ...fish, ...change }], [variant]);
+    assert.equal(conflict.conflicts[0].product, '夹心鱼饼');
+    assert.deepEqual(conflict.skippedDuplicates, []);
+  }
+});
+
+async function submitTurn(api, token, body) {
+  const submitted = await api.request('/v1/agent/turns', { method: 'POST', token, body });
+  assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+  const turn = await waitForAgent(api, token, submitted.data.turnId);
+  assert.equal(turn.status, 'completed', JSON.stringify(turn.events.filter(event => event.kind === 'end')));
+  return { id: submitted.data.turnId, turn,
+    questions: turn.events.find(event => event.kind === 'questions')?.payload.questions ?? [] };
+}
+
+async function sendImage(api, token, draft, index) {
+  const material = await upload(api, token, draft, imageBytes(index), `金润${index}.png`);
+  return submitTurn(api, token, agentInput(draft, '', [material]));
+}
+
+async function previewImageDraft(api, token, draft) {
+  const preview = await api.request('/v1/trips/preview', { method: 'POST', token,
+    body: { requestId: randomUUID(), draftId: draft.id, revision: draft.revision } });
+  assert.equal(preview.status, 200, JSON.stringify(preview.data));
+  return preview.data.preview;
+}
+
+test('7.1 Round 1 skips a catalog-renamed overlap without charging the fish cake twice', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const fish = namedImageLine('鱼饼');
+  const api = await start(db, { imageModel: async image => ({ operations: image.content.equals(imageBytes(30))
+    ? [fish] : [fish, namedImageLine('虾味火锅饺')] }) });
+  try {
+    const token = await login(api, 'a');
+    await createParty(api, token, '金润');
+    const catalogLine = (productCode, product, priceCents) => ({ productCode, variantCode: '1', category: '冻品',
+      product, brand: '', specification: '2.5kg', packaging: '2.5kg', flavorOrGrade: null,
+      unit: '袋', priceCents, status: 'active', aliases: [] });
+    await new CatalogStore(db.owner).importCsv('dev:a', exportCatalogCsv([
+      catalogLine('092', '夹心鱼饼', 3800), catalogLine('093', '虾味火锅饺', 1200),
+    ]));
+    await sendImage(api, token, await read(api, token), 30);
+    const seed = await read(api, token);
+    const [row] = seed.customers[0].items;
+    assert.deepEqual([row.product, row.price], ['夹心鱼饼', '38.00']);
+    assert.ok(row.catalogProductId);
+
+    const overlap = await sendImage(api, token, seed, 31);
+    assert.deepEqual(overlap.questions, []);
+    assert.match(changeLines(overlap.turn).join(' '), /已自动跳过 1 条截图重复行（如 鱼饼）/);
+    const after = await read(api, token);
+    assert.deepEqual(after.customers[0].items.map(item => [item.product, item.quantity, item.price]), [
+      ['夹心鱼饼', '1', '38.00'], ['虾味火锅饺', '1', '12.00'],
+    ]);
+    assert.equal((await previewImageDraft(api, token, after)).totalCents, 5000);
+  } finally {
+    await api.stop();
+  }
+});
+
+test('7.1 Round 1 asks about two identical lines from independent messages in one image', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const api = await start(db, { imageModel: async () => ({ operations: [namedImageLine('鱼饼'), namedImageLine('鱼饼')] }) });
+  try {
+    const token = await login(api, 'a');
+    await createParty(api, token, '金润');
+    const { turn, questions } = await sendImage(api, token, await read(api, token), 32);
+    assert.equal(questions.length, 1);
+    assert.match(questions[0].text, /鱼饼/);
+    assert.deepEqual(questions[0].options, ['保留原明细']);
+    assert.doesNotMatch(changeLines(turn).join(' '), /已自动跳过/);
+  } finally {
+    await api.stop();
+  }
+});
+
+test('7.1 Round 1 keeps every unanswered conflict after selecting retain, replace or add', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const api = await start(db, {
+    imageModel: async image => {
+      if (image.content.equals(imageBytes(33))) return { operations: [namedImageLine('鱼饼'), namedImageLine('虾味火锅饺')] };
+      return { operations: image.content.equals(imageBytes(34))
+        ? [namedImageLine('鱼饼', '2'), namedImageLine('虾味火锅饺', '3'), namedImageLine('鸡块')]
+        : [namedImageLine('鱼饼', '2'), namedImageLine('虾味火锅饺', '5'), namedImageLine('虾滑')] };
+    },
+    agentModel: async messages => {
+      const { text, customers } = JSON.parse(messages.at(-1).content);
+      const [, product, action, quantity] = /^(鱼饼|虾味火锅饺) (改成|加上) (\d+) 袋$/.exec(text);
+      const row = customers[0].items.find(item => item.product === product);
+      const next = action === '加上' ? Number(row.quantity) + Number(quantity) : Number(quantity);
+      return { role: 'assistant', content: null, tool_calls: [{ id: 'quantity', type: 'function', function: {
+        name: 'edit_draft', arguments: JSON.stringify({ operations: [{ action: 'update', target: row.target, quantity: String(next) }] }),
+      } }] };
+    },
+  });
+  try {
+    const token = await login(api, 'a');
+    await createParty(api, token, '金润');
+    const answer = async (parent, text) => submitTurn(api, token, { ...agentInput(await read(api, token), text),
+      direct: { intent: 'draft', turnId: parent.id, answer: text } });
+    const assertQuestions = ({ questions }) => {
+      assert.equal(questions.length, 2, JSON.stringify(questions));
+      const options = questions.flatMap(question => question.options);
+      assert.equal(options.length, 6);
+      assert.equal(new Set(options).size, options.length);
+      assert.ok(options.every(option => option.length <= 100));
+    };
+
+    await sendImage(api, token, await read(api, token), 33);
+    const conflicted = await sendImage(api, token, await read(api, token), 34);
+    assertQuestions(conflicted);
+    const retained = await answer(conflicted, '保留「鱼饼」原明细');
+    assert.deepEqual(retained.questions, [conflicted.questions[1]]);
+    assert.equal(retained.turn.events.find(event => event.kind === 'end').payload.text, '已保留 金润原明细。');
+    assert.deepEqual((await answer(retained, '虾味火锅饺 加上 3 袋')).questions, []);
+
+    const further = await sendImage(api, token, await read(api, token), 35);
+    assertQuestions(further);
+    const changed = await answer(further, '鱼饼 改成 2 袋');
+    assert.deepEqual(changed.questions, [further.questions[1]]);
+    assert.deepEqual((await answer(changed, '保留「虾味火锅饺」原明细')).questions, []);
+    const items = (await read(api, token)).customers[0].items;
+    assert.deepEqual(items.map(item => [item.product, item.quantity]),
+      [['鱼饼', '2'], ['虾味火锅饺', '4'], ['鸡块', '1'], ['虾滑', '1']]);
+  } finally {
+    await api.stop();
+  }
+});
+
+test('7.1 Round 1 disambiguates across shops and keeps long conflict options unique and valid UTF-8', () => {
+  const fish = { customer: '甲店', product: '鱼饼', brand: '', specification: '', unit: '袋', quantity: '2',
+    existingRow: { quantity: '1', unit: '袋' } };
+  const questions = imageConflictQuestions([fish, { ...fish, customer: '乙店' },
+    ...[1, 2, 3].map(index => ({ ...fish, product: '鱼'.repeat(89) + '𠀀'.repeat(33) + index }))]);
+  assert.deepEqual(questions.slice(0, 2).map(question => question.options.at(-1)),
+    ['保留「甲店·鱼饼」原明细', '保留「乙店·鱼饼」原明细']);
+  const options = questions.flatMap(question => question.options);
+  assert.equal(options.length, new Set(options).size);
+  assert.ok(options.every(option => option.length <= 100 && Buffer.from(option).toString() === option));
+});
+
+test('7.1 Round 1 grounds prefixed image quantity edits in the selected product', () => {
+  const draft = mergeOrder(emptyTrip(randomUUID), { operations: [namedImageLine('虾味火锅饺'), namedImageLine('加州鱼饼')] },
+    new Set(), undefined, true).draft;
+  const questions = imageConflictQuestions(draft.customers[0].items.map(existingRow => ({
+    ...existingRow, customer: '金润', quantity: '2', existingRow,
+  })));
+  const previous = { text: '金润 虾味火锅饺 加州鱼饼', payload: { questions } };
+  for (const [option, quantity] of [[questions[1].options[0], '2'], [questions[1].options[1], '3']]) {
+    const edit = prepareEdits(draft, { operations: [{ action: 'update', target: 2, quantity }] }, [], option, previous);
+    assert.equal(edit.draft?.customers[0].items[1].quantity, quantity);
+    const other = prepareEdits(draft, { operations: [{ action: 'update', target: 1, quantity }] }, [], option, previous);
+    assert.equal(other.draft, undefined);
+  }
+});
+
+test('7.1 Round 1 withholds an image-only price on a continued screenshot for an empty catalog', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const fish = namedImageLine('鱼饼');
+  const api = await start(db, { imageModel: async image => ({ operations: image.content.equals(imageBytes(36))
+    ? [fish] : [fish, { ...namedImageLine('虾滑'), price: '49' }] }) });
+  try {
+    const token = await login(api, 'a');
+    await createParty(api, token, '金润');
+    await sendImage(api, token, await read(api, token), 36);
+    const seed = await read(api, token);
+    seed.customers[0].items[0].price = '38';
+    const priced = await putCustomers(api, token, seed, seed.customers);
+    const continued = await sendImage(api, token, priced, 37);
+    assert.deepEqual(continued.questions, []);
+    const draft = await read(api, token);
+    const fresh = draft.customers[0].items.find(item => item.product === '虾滑');
+    assert.deepEqual([fresh.price, fresh.priceSource, fresh.priceHint],
+      [null, null, '图片疑似标价 ¥49（未自动填入，请核对）']);
+    const tools = await toolEvents(db, continued.id, await accountId(db));
+    assert.ok(tools.some(tool => tool.result.decisions?.some(decision => decision.ruleId === 'catalog.image_price_withheld')));
+    assert.equal((await previewImageDraft(api, token, draft)).totalCents, 3800);
+  } finally {
+    await api.stop();
+  }
+});
+
 test('7.1-fix-5 stamps the source screenshot on an unnamed image customer and keeps it through manual saves',
   { timeout: 60_000 }, async t => {
     const db = await isolatedDatabase(t);
@@ -550,6 +760,45 @@ test('7.1-fix-5 stamps the source screenshot on an unnamed image customer and ke
       const forgedSaved = await putCustomers(api, token, saved, forgedCustomers);
       assert.deepEqual(forgedSaved.customers.find(customer => customer.id === unnamed.id).sourceMaterialIds,
         [materialId], '服务端不采信客户端伪造的来源截图编号');
+    } finally {
+      await api.stop();
+    }
+  });
+
+test('7.1 Round 1 undo restores only source screenshots belonging to the current account and draft',
+  { timeout: 60_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    const api = await start(db, { imageModel: async () => ({ operations: [screenshotLine('虾滑')] }) });
+    try {
+      const token = await login(api, 'a');
+      const other = await login(api, 'b');
+      const foreignAccount = await upload(api, other, await read(api, other), imageBytes(40), '他人图片.png');
+      const partyId = await createParty(api, token, '金润');
+      const before = await read(api, token);
+      const oldDraft = await putCustomers(api, token, before, [{ id: randomUUID(), customer: '金润', partyId,
+        items: [{ id: randomUUID(), product: '鱼饼', brand: '', specification: '', unit: '袋', price: '38', quantity: '1' }] }]);
+      const foreignDraft = await upload(api, token, oldDraft, imageBytes(41), '上一趟图片.png');
+      const preview = await previewImageDraft(api, token, oldDraft);
+      const post = (path, fields) => api.request(path, { method: 'POST', token, body: { requestId: randomUUID(), ...fields } });
+      assert.equal((await post('/v1/trips/confirm', { previewId: preview.previewId })).status, 200);
+      assert.equal((await post('/v1/trips/next-draft', { draftId: oldDraft.id })).status, 200);
+      const next = await read(api, token);
+      const source = await upload(api, token, next, imageBytes(42), '本趟来源图.png');
+      const imported = await post('/v1/image-orders', { draftId: next.id, revision: next.revision, materialId: source });
+      assert.equal(imported.status, 200, JSON.stringify(imported.data));
+      const { draft } = imported.data;
+      const [unnamed] = draft.customers;
+      assert.equal(unnamed.customer, '');
+      assert.deepEqual(unnamed.sourceMaterialIds, [source]);
+      const deleted = await putCustomers(api, token, draft, [{ id: randomUUID(), customer: '', items: [
+        { id: randomUUID(), product: '', brand: '', specification: '', unit: '箱', price: null, quantity: '' },
+      ] }]);
+      assert.equal(deleted.customers.some(customer => customer.id === unnamed.id), false);
+      const undo = await putCustomers(api, token, deleted, [{
+        ...unnamed, sourceMaterialIds: [foreignDraft, ...unnamed.sourceMaterialIds, foreignAccount, randomUUID()],
+      }]);
+      assert.deepEqual(undo.customers[0].sourceMaterialIds, unnamed.sourceMaterialIds);
+      assert.deepEqual(undo.customers[0].items, unnamed.items);
     } finally {
       await api.stop();
     }

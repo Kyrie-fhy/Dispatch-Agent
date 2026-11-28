@@ -61,7 +61,7 @@ type TodoGroup = { key: 'missingUnit' | 'missingQuantity' | 'pendingPrice'; titl
 type LineEdit = { quantity: string; unit: string };
 type UndoDeleteBar = { text: string; lineId: string };
 type DeletedLine = { draftCustomerId: string; customer: string; partyId: string | null;
-  lineIndex: number; line: ItemInput };
+  lineIndex: number; line: ItemInput; sourceMaterialIds?: string[] };
 type DrawerVoiceTarget = '' | 'row' | 'batch';
 type DrawerVoicePhase = '' | '准备录音' | '录音中' | '正在识别';
 type PriceEditSheet = { draftCustomerId: string; lineId: string; customerName: string; productName: string;
@@ -1898,7 +1898,8 @@ Page({
     if (!line) return;
     this.resetUndoDelete();
     this.deletedLine = { draftCustomerId: customer.id, customer: customer.customer,
-      partyId: customer.partyId ?? null, lineIndex, line: { ...line } };
+      partyId: customer.partyId ?? null, lineIndex, line: { ...line },
+      sourceMaterialIds: customer.sourceMaterialIds?.slice() };
     const customers = draft.customers
       .map(entry => entry.id === customer.id
         ? { ...entry, items: entry.items.filter(item => item.id !== lineId) }
@@ -1962,7 +1963,8 @@ Page({
           // 门店已被删行带走时重建该门店，并移除自动补出的空占位客户。
           const kept = customers.filter(entry => entry.customer.trim() || entry.items.some(item => !isPlaceholder(item)));
           customers = [...kept, { id: snapshot.draftCustomerId, customer: snapshot.customer,
-            partyId: snapshot.partyId, items: [{ ...restoredLine }] }];
+            partyId: snapshot.partyId, items: [{ ...restoredLine }],
+            ...(snapshot.sourceMaterialIds?.length ? { sourceMaterialIds: snapshot.sourceMaterialIds } : {}) }];
         }
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers,
           ...(autoPriced ? { repriceLineIds: [snapshot.line.id],
@@ -2258,8 +2260,10 @@ Page({
           const unchanged = row.inputUnit.trim() === row.originalUnit.trim()
             && row.inputSpecification.trim() === row.originalSpecification.trim();
           const body: Record<string, unknown> = { requestId: newId(), unitPriceCents: yuanToCents(row.price.trim()) };
-          if (row.catalogVariantId && unchanged) body.catalogVariantId = row.catalogVariantId;
-          else {
+          if (row.catalogVariantId && unchanged) {
+            Object.assign(body, { catalogVariantId: row.catalogVariantId, expectedProduct: row.product,
+              expectedBrand: row.brand, expectedSpecification: row.originalSpecification, expectedUnit: row.originalUnit });
+          } else {
             body.product = row.product;
             body.brand = row.brand;
             body.specification = row.inputSpecification.trim();

@@ -266,3 +266,50 @@ test('customer self-service through authenticated API and isolated PostgreSQL', 
     await api.stop();
   }
 });
+
+test('remembering an old price rejects a changed snapshot even when the catalog variant ID is reused',
+  { timeout: 60_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    const api = await start(db);
+    try {
+      const token = await login(api, 'a');
+      const post = (path, fields) => api.request(path, { method: 'POST', token, body: command(fields) });
+      const { customer } = expect(await post(customersPath, { name: '熟客店' }), 201);
+      const path = `${customersPath}/${customer.id}`;
+      const catalog = new CatalogStore(db.owner);
+      const old = catalogRow('092', '', '2.5kg', { product: '夹心鱼饼', priceCents: 3800 });
+      const latest = { ...old, packaging: '5kg', specification: '5kg', unit: '箱', priceCents: 15000 };
+      const variant = async () => expect(await api.request(searchPath, { token }), 200).variants[0];
+
+      await catalog.importCsv('dev:a', exportCatalogCsv([old]));
+      const { variantId } = await variant();
+      const save = fields => post(`${path}/prices`, { catalogVariantId: variantId, unitPriceCents: 3800, ...fields });
+      const oldSnapshot = { expectedProduct: old.product, expectedBrand: '', expectedSpecification: '2.5kg', expectedUnit: '袋' };
+      const previous = expect(await save(oldSnapshot), 200).price;
+      await catalog.importCsv('dev:a', exportCatalogCsv([latest]));
+      const changed = await variant();
+      assert.deepEqual([changed.variantId, changed.specification, changed.unit, changed.priceCents],
+        [variantId, '5kg', '箱', 15000]);
+      const readPrices = async () => expect(await api.request(path, { token }), 200).regularPrices;
+      for (const snapshot of [
+        oldSnapshot,
+        { product: old.product, brand: '', specification: '2.5kg', unit: '袋' },
+        { expectedUnit: '袋' }, { expectedSpecification: '2.5kg' },
+        { expectedBrand: '旧牌' }, { expectedProduct: '旧货' },
+        { expectedUnit: '箱', unit: '袋' },
+      ]) {
+        expect(await save({ ...snapshot, unitPriceCents: 3900 }), 409, 'catalog_variant_changed');
+      }
+      const [unchanged] = await readPrices();
+      assert.deepEqual([unchanged.id, unchanged.priceCents, unchanged.specification, unchanged.unit, unchanged.catalogPriceCents],
+        [previous.id, 3800, '2.5kg', '袋', null]);
+      const current = expect(await save({ expectedProduct: latest.product, expectedBrand: '',
+        expectedSpecification: '５ 公斤', expectedUnit: '箱', unitPriceCents: 14900 }), 200).price;
+      assert.equal(current.id, previous.id);
+      const [updated] = await readPrices();
+      assert.deepEqual([updated.priceCents, updated.specification, updated.unit, updated.catalogPriceCents],
+        [14900, '5kg', '箱', 15000]);
+    } finally {
+      await api.stop();
+    }
+  });

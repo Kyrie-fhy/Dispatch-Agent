@@ -400,6 +400,19 @@ function isContiguousSuffix(needle: readonly string[], haystack: readonly string
   return needle.length > 0 && start >= 0 && needle.every((token, offset) => token === haystack[start + offset]);
 }
 
+function isOrderedSubsequence(needle: readonly string[], haystack: readonly string[]): boolean {
+  let index = 0;
+  for (const token of haystack) {
+    if (needle[index] === token) index++;
+  }
+  return index === needle.length;
+}
+
+function sameProductEnding(query: readonly string[], term: readonly string[]): boolean {
+  return query.length > 0 && term.length > 0 && query[query.length - 1] === term[term.length - 1]
+    && isOrderedSubsequence(query, term);
+}
+
 const specNumbers = (value: string) => value.match(/\d+(?:[./-]\d+)*/g) ?? [];
 
 function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]): CatalogMatch {
@@ -407,6 +420,7 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
   const name = specKey(item.product);
   if (item.catalogProductId || item.catalogVariantId || hanLength(name) < 2) return unmatched;
   const spec = parseSpecTokens(item.specification);
+  const productHardSpecs = parseSpecTokens(item.product).hardSpecs;
   const brand = catalogKey(item.brand);
   const keysByVariant = catalog.map(variant => ({ variant, keys: variantKeys(variant) }));
   const sounds = new Map<string, string>();
@@ -424,6 +438,7 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
   const brands = [...new Set(keysByVariant.flatMap(({ keys }) => [...keys.brands]))];
   if (!brand && brands.some(key => sameSound(name, key))) return unmatched;
   const scope = keysByVariant.filter(({ keys }) => hardSpecsMatch(keys, spec)
+    && productHardSpecs.every(token => keys.hardDetails.has(token))
     && (!brand || brandRestFor(brand, keys.brands, sameSound) !== null));
   const variantModifiers = (keys: ReturnType<typeof variantKeys>) => {
     const rest = brand ? brandRestFor(brand, keys.brands, sameSound) ?? '' : '';
@@ -478,7 +493,7 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
           const sameNumbers = queryNumbers === JSON.stringify(specNumbers(term));
           let value = pinyinSimilarity(query, term);
           // A near match can suggest a choice even when its numeric details forbid automatic pricing.
-          if (sameNumbers && value >= 0.84) highConfidenceHit = true;
+          if (sameNumbers && value >= 0.84 && sameProductEnding(queryTokens, termTokens)) highConfidenceHit = true;
           if (hanLength(query) >= 2 && nameModifiers.length === 0 && distinctSounds.size >= 1 && sameNumbers
             && queryTokens.length >= 2 && isContiguousSubarray(queryTokens, termTokens)
             && queryTokens.some(token => distinctSounds.has(token))) {
@@ -580,8 +595,13 @@ export function disambiguateCatalogMatch(item: MatchFields, match: CatalogMatch,
   if (!customerId) return match;
   const unit = catalogKey(item.unit);
   if (match.status !== 'ambiguous' && (match.status !== 'unit_mismatch' || unit)) return match;
-  let pool = match.candidates.filter((variant): variant is CatalogVariant & { unit: string } =>
-    variant.status === 'active' && variant.unit !== null);
+  const hardSpecs = [...parseSpecTokens(item.product).hardSpecs, ...parseSpecTokens(item.specification).hardSpecs];
+  let pool = match.candidates.filter((variant): variant is CatalogVariant & { unit: string } => {
+    if (variant.status !== 'active' || variant.unit === null) return false;
+    if (!hardSpecs.length) return true;
+    const { hardDetails } = variantKeys(variant);
+    return hardSpecs.every(token => hardDetails.has(token));
+  });
   let unitSynonym: { from: string; to: string } | undefined;
   if (unit) {
     const exact = pool.filter(variant => variant.unit === unit);
@@ -596,13 +616,20 @@ export function disambiguateCatalogMatch(item: MatchFields, match: CatalogMatch,
   }
   if (!pool.length) return match;
   const byRegular = pool.filter(variant => lookupCustomerPrice(customerPrices, customerId, variant, variant.variantId));
-  const remembered = byRegular.length ? byRegular : pool.filter(variant => lookupDeliveredPrice(sales, customerId, {
+  const byHistory = pool.map(variant => ({ variant, result: lookupDeliveredPrice(sales, customerId, {
     catalogVariantId: variant.variantId, productName: variant.product, brand: variant.brand,
     spec: variant.specification, unit: variant.unit,
-  }).status === 'matched');
+  }) })).filter(entry => entry.result.status !== 'no_match');
+  if (byHistory.length > 1 || byHistory[0]?.result.status === 'conflict') return match;
+  const remembered = byRegular.length ? byRegular : byHistory.map(entry => entry.variant);
   if (remembered.length !== 1) return match;
+  const [variant] = remembered;
+  if (match.matchMethod === 'similar') {
+    const query = toFuzzyPinyinTokens(specKey(item.product));
+    if (![...variantKeys(variant).names].some(name => sameProductEnding(query, toFuzzyPinyinTokens(name)))) return match;
+  }
   return {
-    status: 'active', variant: remembered[0],
+    status: 'active', variant,
     ...(unitSynonym ? { unitSynonym } : {}),
     ...(match.matchMethod ? { matchMethod: match.matchMethod } : {}),
     autoMatchedNote: '按熟客常买款匹配', customerDisambiguated: true,

@@ -157,10 +157,16 @@ export class DraftStore {
       const oldLines = new Map(current.customers.flatMap(customer => customer.items.map(item =>
         [item.id, { item, partyId: customer.partyId, customerId: customer.id }] as const)));
       const sourceMaterialIdsById = new Map(current.customers.map(customer => [customer.id, customer.sourceMaterialIds]));
+      const restoredMaterialIds = [...new Set(draft.customers.flatMap(customer =>
+        sourceMaterialIdsById.has(customer.id) ? [] : customer.sourceMaterialIds ?? []))];
+      const allowedMaterials = new Set(restoredMaterialIds.length ? (await client.query<{ id: string }>(
+        'SELECT id FROM dispatch.materials WHERE account_id = $1 AND draft_id = $2 AND id = ANY($3::uuid[])',
+        [accountId, draft.id, restoredMaterialIds])).rows.map(({ id }) => id) : []);
       const customers = draft.customers.map(customer => {
-        const { sourceMaterialIds: _clientSourceMaterialIds, ...fields } = customer;
-        // 客户端不能借手动保存新增或改写来源截图；只继承服务端草稿里同一位客户已有记录。
-        const sourceMaterialIds = mergeSourceMaterialIds(sourceMaterialIdsById.get(customer.id));
+        const { sourceMaterialIds: requested, ...fields } = customer;
+        // 已有客户继承服务端记录，撤销重建的客户只能恢复本草稿的材料。
+        const sourceMaterialIds = mergeSourceMaterialIds(sourceMaterialIdsById.has(customer.id)
+          ? sourceMaterialIdsById.get(customer.id) : requested?.filter(id => allowedMaterials.has(id)));
         return { ...fields, ...(sourceMaterialIds ? { sourceMaterialIds } : {}), items: fields.items.map(item => {
           const prior = oldLines.get(item.id);
           return reconcileManualItem(item, prior?.item, prior?.partyId === customer.partyId && prior?.customerId === customer.id);

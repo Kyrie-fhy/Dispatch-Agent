@@ -674,7 +674,7 @@ test('catalog draft writes distinguish raw quotes, guarded model output and cata
   ]);
   assert.deepEqual(result.changes.map(row => row.input.product), ['虾圆仔', '春蔬饺', '香酥卷', '临时品', '临时肠']);
   const copy = structuredClone(draft);
-  assert.deepEqual(await applyCatalogToDraft(client, 'account', draft, before, []), { lines: [], changes: [] });
+  assert.deepEqual(await applyCatalogToDraft(client, 'account', draft, before, [], '小店报单'), { lines: [], changes: [] });
   assert.deepEqual(draft, copy);
 });
 
@@ -903,6 +903,20 @@ test('catalog applies delivered pricing to image lines with no unit and traces u
   assert.deepEqual(suggestCatalogChoices(draft, catalog), []);
 });
 
+test('catalog withholds image guesses even when the account has no variants or saved prices', async () => {
+  const before = draftWith(item('鱼饼', { price: '38', priceSource: 'manual', quantity: '1' }));
+  const draft = structuredClone(before);
+  draft.customers[0].items.push(item('虾滑', { price: '49', quantity: '1' }));
+  const client = { async query() { return { rows: [] }; } };
+  const result = await applyCatalogToDraft(client, 'account', draft, before, []);
+  const [previous, incoming] = state(draft);
+  assert.deepEqual([previous.price, previous.priceSource], ['38', 'manual']);
+  assert.deepEqual([incoming.price, incoming.priceSource, incoming.priceHint],
+    [null, null, '图片疑似标价 ¥49（未自动填入，请核对）']);
+  assert.ok(result.decisions.some(decision => decision.ruleId === 'catalog.image_price_withheld'));
+  assert.equal(previewTrip(draft, true).totalCents, 3800);
+});
+
 test('image draft resolves known customer variants and records pricing decisions in isolated PostgreSQL', { timeout: 60_000 }, async t => {
   const db = await isolatedDatabase(t);
   const customer = '熟客店';
@@ -1121,9 +1135,6 @@ test('image prices are reference hints when catalog pricing cannot fill the line
   for (const row of draft.customers[0].items.filter(row => row.price === null)) assert.match(row.priceHint, /图片疑似标价 ¥49/);
   assert.match(draft.customers[0].items[3].priceHint, /库内仅记/);
   assert.equal(previewTrip(draftWith(draft.customers[0].items[0]), true).totalCents, 0);
-  const legacy = draftWith(recognized);
-  await applyCatalogToDraft(client, 'account', legacy, before, []);
-  assert.equal(state(legacy)[0].price, '49');
 });
 
 test('Harness catalog scorer authorizes each line independently of fixture expectations and amount lists', () => {

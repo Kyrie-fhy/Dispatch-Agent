@@ -75,22 +75,42 @@ function issueQuestions(issues: unknown[] = []): Question[] {
 }
 
 export function imageConflictQuestions(conflicts: readonly ProductConflict[]): Question[] {
-  return conflicts.map(conflict => {
-    const label = [conflict.brand, conflict.product, conflict.specification].filter(Boolean).join(' ');
+  const labels = conflicts.map(conflict => [conflict.brand, conflict.product, conflict.specification].filter(Boolean).join(' '));
+  const usedOptions = new Set<string>();
+  return conflicts.map((conflict, index) => {
+    const label = labels[index];
     const existingUnit = conflict.existingRow.unit || conflict.unit;
     const incomingUnit = conflict.unit || conflict.existingRow.unit;
     const existingDesc = conflict.existingRow.quantity
       ? `${conflict.existingRow.quantity}${existingUnit ? ` ${existingUnit}` : ''}` : '未填数量';
     const incomingDesc = conflict.quantity
       ? `${conflict.quantity}${incomingUnit ? ` ${incomingUnit}` : ''}` : '未填数量';
-    if (/^[1-9]\d*$/.test(conflict.quantity) && incomingUnit && conflict.quantity !== conflict.existingRow.quantity) {
+    const quantityOptions = [`改成 ${conflict.quantity} ${incomingUnit}`, `加上 ${conflict.quantity} ${incomingUnit}`];
+    const multi = conflicts.length > 1;
+    const canChange = /^[1-9]\d*$/.test(conflict.quantity) && incomingUnit
+      && conflict.quantity !== conflict.existingRow.quantity && quantityOptions[0].length <= (multi ? 84 : 100);
+    const prefixLimit = canChange ? Math.min(93, 99 - quantityOptions[0].length) : 93;
+    const name = labels.some((other, i) => other === label && conflicts[i].customer !== conflict.customer)
+      ? `${conflict.customer}·${label}` : label;
+    const clippedName = (limit: number) => name.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
+    const optionsFor = (prefix: string) => [
+      ...(canChange ? quantityOptions.map(option => multi ? `${prefix} ${option}` : option) : []),
+      multi ? `保留「${prefix}」原明细` : '保留原明细',
+    ];
+    let options = optionsFor(clippedName(prefixLimit));
+    for (let number = index + 1; options.some(option => usedOptions.has(option)); number++) {
+      const suffix = `（${number}）`;
+      options = optionsFor(clippedName(prefixLimit - suffix.length) + suffix);
+    }
+    for (const option of options) usedOptions.add(option);
+    if (canChange) {
       return { customer: conflict.customer,
         text: `「${conflict.customer} · ${label}」草稿里已有 ${existingDesc}，新图是 ${incomingDesc}，要怎么处理？`,
-        options: [`改成 ${conflict.quantity} ${incomingUnit}`, `加上 ${conflict.quantity} ${incomingUnit}`, '保留原明细'] };
+        options };
     }
     return { customer: conflict.customer,
       text: `「${conflict.customer} · ${label}」草稿里已有 ${existingDesc}，新图信息不完整或有差异（${incomingDesc}），请核对后直接修改或保留原明细。`,
-      options: ['保留原明细'] };
+      options };
   });
 }
 
@@ -244,6 +264,13 @@ export class AgentRuntime {
       }
       const previous = context.previous;
       const directAnswer = input.direct?.intent === 'draft' ? input.direct.answer : undefined;
+      const matchedQuestions = directAnswer && previous
+        ? previous.payload.questions.filter(question => question.options.includes(directAnswer)) : [];
+      const matchedQuestion = matchedQuestions.length === 1 ? matchedQuestions[0] : undefined;
+      const imageConflictAnswer = Boolean(matchedQuestion?.options.some(
+        option => option === '保留原明细' || /^保留「[\s\S]+」原明细$/.test(option)));
+      const keepImageLine = imageConflictAnswer && directAnswer !== undefined
+        && (directAnswer === '保留原明细' || /^保留「[\s\S]+」原明细$/.test(directAnswer));
       const confirmation = previous?.confirmation;
       const selectedConfirmation = directAnswer && confirmation && previous.payload.questions.some(
         question => matchesConfirmation(question, confirmation) && question.options.includes(directAnswer));
@@ -336,6 +363,7 @@ export class AgentRuntime {
       let allImagesSkipped = false;
       if (input.materialIds.length) {
         await begin('merge');
+        const imageConflicts: ProductConflict[] = [];
         for (const image of images) {
           const result = await this.tool(run, 'import_image', { materialId: image.id }, image.recognized);
           if ('added' in result && typeof result.added === 'number') {
@@ -350,20 +378,21 @@ export class AgentRuntime {
             } else if ('skippedHint' in result && typeof result.skippedHint === 'string' && result.skippedHint) {
               run.lines.push(result.skippedHint);
             }
-            if ('conflictQuestions' in result && Array.isArray(result.conflictQuestions)) {
-              run.questions.push(...result.conflictQuestions as Question[]);
+            if ('conflicts' in result && result.conflicts) {
+              imageConflicts.push(...result.conflicts);
             }
           } else if ('issues' in result) run.questions.push(...issueQuestions(result.issues));
         }
+        run.questions.push(...imageConflictQuestions(imageConflicts));
         await step('merge', run.questions.length ? 'needs_input' : 'done', run.lines.join('；') || '没有新增明细');
       }
 
       if (intent.draft) {
         await begin('edit');
         const beforeEdit = run.revision;
-        if (directAnswer === '保留原明细'
-            && previous?.payload.questions.some(question => question.options.includes('保留原明细'))) {
-          run.lines.push('已保留原明细');
+        if (keepImageLine) {
+          const customer = directAnswer !== '保留原明细' && matchedQuestion?.customer;
+          run.lines.push(customer ? `已保留 ${customer}原明细` : '已保留原明细');
         } else if (selectedConfirmation && confirmation && previous) {
           if (directAnswer === confirmation.accept) {
             await this.applyEdit(run, confirmation.operations, previous.text, true);
@@ -388,6 +417,15 @@ export class AgentRuntime {
             !(recognized.has(question.customer) && question.options.includes('新建客户')));
         }
         if (run.revision !== input.revision) run.questions.push(...await this.requiredQuestions(run));
+        if (imageConflictAnswer && previous) {
+          const resolved = keepImageLine || run.revision !== input.revision;
+          const remaining = previous.payload.questions.filter(question =>
+            question.options.length && (!resolved || question !== matchedQuestion));
+          if (remaining.length) {
+            questionSource = previous.payload.sourceText ?? previous.text;
+            run.questions.push(...remaining);
+          }
+        }
         if (!answering && previous) {
           const carried = previous.payload.questions.filter(question => !confirmation || !matchesConfirmation(question, confirmation));
           if (carried.length) {
@@ -447,9 +485,9 @@ export class AgentRuntime {
       if (run.questions.length) await this.store.append(key, 'questions', { questions: run.questions, sourceText: questionSource });
       const onlyImagesSkipped = allImagesSkipped && !input.text && input.materialIds.length > 0
         && run.revision === input.revision && !run.questions.length;
-      const onlyKeptExisting = run.revision === input.revision && run.lines.length === 1 && run.lines[0] === '已保留原明细';
+      const onlyKeptExisting = keepImageLine && run.revision === input.revision && run.lines.length === 1;
       const summary = onlyImagesSkipped ? '图片内容均已在草稿中，未重复录入。'
-        : onlyKeptExisting ? '已保留原明细。'
+        : onlyKeptExisting ? `${run.lines[0]}。`
         : run.lines.length ? '草稿已更新。' : '草稿没有变化。';
       await this.store.finish(key, 'completed', [replyText, summary].filter(Boolean).join('\n'));
     } catch (error) {
@@ -827,13 +865,12 @@ export class AgentRuntime {
           run.customerLinks.push(...linked.links);
           const added = lineCount(result.draft) - lineCount(before);
           const skippedHint = skippedDuplicateHint(result.skippedDuplicates ?? []);
-          const conflictQuestions = imageConflictQuestions(result.conflicts ?? []);
           await this.traceTool(run, name, args, { outcome: 'applied', added, revision: run.revision,
             skippedDuplicates: result.skippedDuplicates?.length ?? 0, conflicts: result.conflicts?.length ?? 0,
             ...(priced?.changes.length ? { catalog: priced.changes } : {}),
             ...(decisions.length ? { decisions } : {}) });
           return { added, ...(skippedHint ? { skippedHint } : {}),
-            ...(conflictQuestions.length ? { conflictQuestions } : {}) };
+            ...(result.conflicts?.length ? { conflicts: result.conflicts } : {}) };
         }
         const skippedHint = skippedDuplicateHint(result.skippedDuplicates ?? []);
         if (result.allSkipped) {
@@ -845,7 +882,7 @@ export class AgentRuntime {
         if (result.conflicts?.length) {
           await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,
             conflicts: result.conflicts.length, ...(decisions.length ? { decisions } : {}) });
-          return { added: 0, conflictQuestions: imageConflictQuestions(result.conflicts),
+          return { added: 0, conflicts: result.conflicts,
             ...(skippedHint ? { skippedHint } : {}) };
         }
         await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,

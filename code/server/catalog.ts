@@ -197,7 +197,10 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   const variants = catalog ?? await loadCatalog(client, accountId);
   const partyIds = [...new Set(changed.flatMap(({ customer }) => customer.partyId ? [customer.partyId] : []))];
   const customerPrices = await readCustomerPrices(client, accountId, partyIds);
-  if (!variants.length && !customerPrices.length) return { lines, changes };
+  if (!variants.length && !customerPrices.length
+    && !(sourceText === undefined && changed.some(({ item }) => nullablePrice(item.price) !== null))) {
+    return { lines, changes };
+  }
   const sales = variants.length ? await readHistoricalSales(client, accountId, partyIds) : [];
   const directory = sourceText ? await readDirectory(client, accountId) : undefined;
   const normalizedSource = sourceText === undefined ? undefined : catalogKey(normalizeCatalogSpec(sourceText));

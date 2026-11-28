@@ -452,6 +452,37 @@ test('unique high-confidence names price only compatible units and preserve expl
   assert.equal(priceFor(line({ product }), [{ ...rows[0], status: 'discontinued' }]).price, null);
 });
 
+test('similar catalog names can omit an internal syllable but cannot change the product type', () => {
+  const rows = variants([record({ original: '', product: '锁鲜撒尿牛肉丸', unit: '袋', price: '15' })]);
+  const wrong = line({ product: '锁鲜撒尿牛肉饼', unit: '袋', quantity: '1' });
+  const match = matchCatalogItem(wrong, rows);
+  assert.notEqual(match.status, 'active');
+  const priced = priceFor(wrong, rows);
+  assert.deepEqual([priced.product, priced.price], [wrong.product, null]);
+  const [variant] = rows;
+  assert.equal(disambiguateCatalogMatch(wrong, match, 'one', [], [{ customerId: 'one',
+    catalogVariantId: variant.variantId, ...customerPriceKey(variant), priceCents: 1500 }]), match);
+  const shortened = priceFor(line({ ...wrong, product: '锁鲜撒尿牛丸' }), rows);
+  assert.deepEqual([shortened.catalogStatus, shortened.product, shortened.price], ['active', '锁鲜撒尿牛肉丸', '15.00']);
+});
+
+test('embedded hard specs exclude incompatible familiar variants even from fuzzy candidates', () => {
+  const rows = variants([record({ original: '', brand: '', product: '夹心鱼饼', packaging: '2.5kg', unit: '袋' })]);
+  const [variant] = rows;
+  const prices = [{ id: 'saved', customerId: 'one', catalogVariantId: variant.variantId,
+    ...customerPriceKey(variant), priceCents: 3700, updatedAt: '2026-01-01T00:00:00Z' }];
+  const input = line({ product: '夹心鱼饼500g', unit: '袋', quantity: '1' });
+  const match = matchCatalogItem(input, rows);
+  assert.equal(match.status, 'unmatched');
+  assert.deepEqual(match.candidates, []);
+  assert.equal(priceFor(input, rows, 'one', [], prices).price, null);
+
+  const legacy = { status: 'ambiguous', candidates: rows };
+  for (const reported of [input, { ...input, product: '夹心鱼饼', specification: '500g' }]) {
+    assert.equal(disambiguateCatalogMatch(reported, legacy, 'one', [], prices), legacy);
+  }
+});
+
 test('customer memory resolves unique active variants by saved price before completed sales', () => {
   const rows = variants([
     record({ code: 'A', original: '', brand: '安井', product: '开花肠', packaging: '2.5kg', unit: '袋' }),
@@ -491,6 +522,12 @@ test('customer memory resolves unique active variants by saved price before comp
   const ambiguous = matchCatalogItem(open, rows);
   assert.equal(disambiguateCatalogMatch(open, ambiguous, null, [], [regular(rows[0])]), ambiguous);
   assert.equal(disambiguateCatalogMatch(open, ambiguous, 'one', [sale(rows[0]), sale(rows[1])]), ambiguous);
+  const priceConflict = [sale(rows[0]), sale(rows[1]), sale(rows[1], { linePosition: 1, unitPriceCents: 3900 })];
+  assert.equal(lookupDeliveredPrice(priceConflict, 'one', { catalogVariantId: rows[1].variantId,
+    productName: rows[1].product, brand: rows[1].brand, spec: rows[1].specification, unit: rows[1].unit }).status, 'conflict');
+  assert.equal(disambiguateCatalogMatch(open, ambiguous, 'one', priceConflict), ambiguous);
+  assert.equal(disambiguateCatalogMatch(open, ambiguous, 'one', priceConflict.slice(1), [regular(rows[0])]), ambiguous);
+  assert.equal(resolveCatalogAutoPrice(open, ambiguous, 'one', priceConflict).price, null);
   assert.equal(disambiguateCatalogMatch(open, ambiguous, 'one', [sale(rows[0])], [regular(rows[0]), regular(rows[1])]), ambiguous);
   assert.equal(disambiguateCatalogMatch(open, ambiguous, 'one', [sale(rows[6])], [regular(rows[6])]), ambiguous);
   const wrongUnit = line({ product: '鱼籽包', brand: '海欣', unit: '袋' });

@@ -506,7 +506,8 @@ Page({
         this.setData({ priceError: '该规格未标计价单位，请按库外货品定价' });
         return;
       }
-      body = { requestId: newId(), unitPriceCents, catalogVariantId: variant.variantId };
+      body = { requestId: newId(), unitPriceCents, catalogVariantId: variant.variantId, expectedProduct: variant.product,
+        expectedBrand: variant.brand, expectedSpecification: variant.specification, expectedUnit: variant.unit };
     } else {
       const product = this.data.priceProduct.trim();
       const unit = this.data.priceUnit.trim();
@@ -572,7 +573,9 @@ Page({
     const token = agentSession.token;
     if (!customer || !entry || !token || this.data.busy) return;
     const body = entry.catalogVariantId
-      ? { requestId: newId(), unitPriceCents: entry.unitPriceCents, catalogVariantId: entry.catalogVariantId }
+      ? { requestId: newId(), unitPriceCents: entry.unitPriceCents, catalogVariantId: entry.catalogVariantId,
+        expectedProduct: entry.productName, expectedBrand: entry.brand, expectedSpecification: entry.specification,
+        expectedUnit: entry.unit }
       : { requestId: newId(), unitPriceCents: entry.unitPriceCents, product: entry.productName,
         brand: entry.brand, specification: entry.specification, unit: entry.unit };
     return this.run(async () => {

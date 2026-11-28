@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
+import { matchCatalogItem, type CatalogVariant } from '../miniprogram/core/catalog';
 import { resolveCustomerMention } from '../miniprogram/core/memory';
-import { emptyItem, isObject, ItemInput } from '../miniprogram/core/orders';
+import { emptyItem, isObject, ItemInput, yuanToCents } from '../miniprogram/core/orders';
 import { textFields, textOrderLimit, validTextField } from '../miniprogram/core/text-order';
 import { CustomerDraft, mergeSourceMaterialIds, TripDraft } from '../miniprogram/core/trips';
 import { missingDraft, readAccount, readAccountResult, readParties, readWorkspace, Workspace, workspaceDraft, writeAccount } from './account-workspace';
@@ -108,7 +109,7 @@ export function isExactImageDuplicate(existing: ItemInput, incoming: Partial<Fie
   const specification = normalizedOrEmpty(incoming.specification);
   if (specification && normalizedOrEmpty(existing.specification) !== specification) return false;
   const price = normalizedOrEmpty(incoming.price);
-  if (price && normalizedOrEmpty(existing.price) !== price) return false;
+  if (price && yuanToCents(normalizedOrEmpty(existing.price)) !== yuanToCents(price)) return false;
   return true;
 }
 
@@ -118,7 +119,7 @@ function withoutSourceMaterialIds(customers: CustomerDraft[]): CustomerDraft[] {
 
 function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>, text: string | undefined,
   agent: boolean, conflicts: ProductConflict[], skippedDuplicates: SkippedDuplicate[],
-  materialId?: string): TripDraft | null {
+  materialId?: string, catalog?: readonly CatalogVariant[]): TripDraft | null {
   const image = text === undefined;
   const attachSource = (owner: CustomerDraft) => {
     if (!image || !materialId) return;
@@ -150,6 +151,8 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
   let unnamedImageCustomer: CustomerDraft | undefined;
   // Resolve short supplements against the original rows, before applying any changes in this response.
   const original = targetRows(draft);
+  const preExistingItemIds = new Set(original.map(({ item }) => item.id));
+  const skippedItemIds = new Set<string>();
   const compact = (value: string) => normalized(value).toLowerCase().replace(/\s/g, '');
   const source = compact(text ?? '');
   const referenceScore = ({ customer, item }: typeof original[number]) =>
@@ -225,14 +228,24 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
         owner.partyId = partyChoice(owner, customer);
       }
       if (image && !customer) unnamedImageCustomer = owner;
-      const duplicate = owner.items.find(item => sameOrSimilarProduct(item, fields));
+      const match = image && catalog?.length && product
+        ? matchCatalogItem({ ...emptyItem(''), unit: '', ...fields }, catalog) : undefined;
+      const variant = match && 'variant' in match ? match.variant : undefined;
+      const catalogFields = variant ? { ...fields, product: variant.product, brand: variant.brand,
+        specification: variant.specification, unit: variant.unit ?? fields.unit ?? '' } : undefined;
+      const matchesCatalog = (item: ItemInput) => Boolean(variant && catalogFields && preExistingItemIds.has(item.id)
+        && item.catalogProductId === variant.productId && normalized(item.unit) === normalized(catalogFields.unit));
+      const duplicate = owner.items.find(item => sameOrSimilarProduct(item, fields) || matchesCatalog(item));
       if (duplicate && product) {
         const customerLabel = owner.customer || '未填写客户';
+        const comparable = catalogFields && matchesCatalog(duplicate) ? catalogFields : fields;
         if (!agent) {
           needsReview(`「${customerLabel} · ${product}」草稿里已有同款，请补充品牌/规格/单位，或直接修改现有明细。`);
         }
         // 图片通道的同款完全重复（续截重叠）自动跳过，不阻断同图后续新货。
-        if (image && isExactImageDuplicate(duplicate, fields)) {
+        if (image && preExistingItemIds.has(duplicate.id) && !skippedItemIds.has(duplicate.id)
+          && isExactImageDuplicate(duplicate, comparable)) {
+          skippedItemIds.add(duplicate.id);
           attachSource(owner);
           skippedDuplicates.push({ customer: customerLabel, product, brand: fields.brand ?? '',
             specification: fields.specification ?? '', unit: fields.unit ?? '', quantity: fields.quantity ?? '' });
@@ -240,14 +253,18 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
         }
         // 文字通道同款，或图片通道同款异数/缺数/缺单位/异价：只拦冲突行，其余新货继续入单。
         const { price, ...existingRow } = fieldsOf(duplicate);
-        conflicts.push({ customer: customerLabel, product, brand: fields.brand ?? '', specification: fields.specification ?? '',
-          unit: fields.unit ?? '', quantity: fields.quantity ?? '', existingRow: { id: duplicate.id, ...existingRow } });
+        conflicts.push({ customer: customerLabel, product: comparable.product ?? product, brand: comparable.brand ?? '',
+          specification: comparable.specification ?? '', unit: comparable.unit ?? '', quantity: fields.quantity ?? '',
+          existingRow: { id: duplicate.id, ...existingRow } });
         continue;
       }
       const blank = owner.items.findIndex(isPlaceholder);
       const item = { ...emptyItem(blank < 0 ? randomUUID() : owner.items[blank].id), unit: '', price: null, ...fields };
       if (blank < 0) owner.items.push(item);
-      else owner.items[blank] = item;
+      else {
+        preExistingItemIds.delete(item.id);
+        owner.items[blank] = item;
+      }
       attachSource(owner);
     }
   }
@@ -261,11 +278,11 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
 class OrderReview extends Error {}
 
 export function mergeOrder(draft: TripDraft, output: unknown, partyNames: Set<string>, text?: string, agent = false,
-  materialId?: string) {
+  materialId?: string, catalog?: readonly CatalogVariant[]) {
   const conflicts: ProductConflict[] = [];
   const skippedDuplicates: SkippedDuplicate[] = [];
   try {
-    const next = prepareOrder(draft, output, partyNames, text, agent, conflicts, skippedDuplicates, materialId);
+    const next = prepareOrder(draft, output, partyNames, text, agent, conflicts, skippedDuplicates, materialId, catalog);
     if (next) return { draft: next, issues: [], conflicts, skippedDuplicates, allSkipped: false };
     if (!conflicts.length && skippedDuplicates.length) {
       return { draft: null, issues: [], conflicts, skippedDuplicates, allSkipped: true };
@@ -360,7 +377,8 @@ export class TextOrders {
         if (textDigest) await checkDuplicate(client, account, input.draftId, textDigest);
         const picture = image ? await readOrderImage(client, account, input.draftId, input.materialId) : null;
         const partyNames = new Set((await readParties(client, account)).map(party => normalized(party.name)));
-        return { draft, partyNames, picture } as const;
+        const catalog = image ? await loadCatalog(client, account) : undefined;
+        return { draft, partyNames, picture, catalog } as const;
       });
       if (snapshot.replay) return snapshot.replay;
       let output: unknown;
@@ -381,7 +399,7 @@ export class TextOrders {
         output = await this.model({ text: input.text, current });
       }
       const merged = mergeOrder(snapshot.draft, output, snapshot.partyNames, image ? undefined : input.text, Boolean(hooks),
-        image ? input.materialId : undefined);
+        image ? input.materialId : undefined, snapshot.catalog);
       if (!merged.draft) {
         // 整图均为续截重复或仅剩冲突行时不写工作区、不递增 revision，原样回传分流结果。
         return { issues: merged.issues, conflicts: merged.conflicts,
@@ -412,8 +430,8 @@ export class TextOrders {
               customer.customer = mention.canonicalName;
               customer.partyId = mention.customerId;
             }
-            await applyCatalogToDraft(client, account, draft, before, catalog, image ? undefined : input.text);
           }
+          if (catalog.length || image) await applyCatalogToDraft(client, account, draft, before, catalog, image ? undefined : input.text);
         }
         await client.query('UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3 WHERE account_id = $1',
           [account, draft.revision, JSON.stringify(draft.customers)]);

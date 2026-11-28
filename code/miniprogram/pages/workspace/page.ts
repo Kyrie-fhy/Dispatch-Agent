@@ -834,8 +834,10 @@ Page({
       && validTextPrice(price) && Boolean(line);
     const afterSave = remember && line && partyId && price !== null ? async (_generation: number, token: string) => {
       const body: Record<string, unknown> = { requestId: newId(), unitPriceCents: yuanToCents(price) };
-      if (line.catalogVariantId) body.catalogVariantId = line.catalogVariantId;
-      else {
+      if (line.catalogVariantId) {
+        Object.assign(body, { catalogVariantId: line.catalogVariantId, expectedProduct: line.product,
+          expectedBrand: line.brand || '', expectedSpecification: line.specification || '', expectedUnit: line.unit });
+      } else {
         body.product = line.product;
         body.brand = line.brand || '';
         body.specification = line.specification || '';

@@ -147,6 +147,20 @@ function readExternalPriceItem({ product, unit, brand = '', specification = '' }
   return { product, brand, specification, unit };
 }
 
+function readCatalogPriceSnapshot(body: Record<string, unknown>) {
+  const fields = [
+    ['product', 'expectedProduct', 'normalizedProduct'],
+    ['brand', 'expectedBrand', 'normalizedBrand'],
+    ['specification', 'expectedSpecification', 'normalizedSpec'],
+    ['unit', 'expectedUnit', 'normalizedUnit'],
+  ] as const;
+  return fields.flatMap(([field, expected, key]) => [body[expected], body[field]].flatMap(value => {
+    if (value === undefined) return [];
+    if (value !== '' && !validSheetKey(value)) throw invalidCustomerPrice();
+    return [[key, customerPriceKey({ product: '', unit: '', [field]: value })[key]] as const];
+  }));
+}
+
 async function saveCustomerPrice(client: PoolClient, accountId: string, customerId: string, catalogVariantId: string | null,
   key: ReturnType<typeof customerPriceKey>, unitPriceCents: number) {
   const conflict = catalogVariantId
@@ -367,7 +381,10 @@ export class MemoryStore {
       const catalog = new Map((await loadCatalog(client, accountId)).map(variant => [variant.variantId, variant]));
       const regularPrices = prices.map(price => {
         const { id, catalogVariantId, priceCents, updatedAt } = price;
-        const variant = catalogVariantId ? catalog.get(catalogVariantId) : undefined;
+        const current = catalogVariantId ? catalog.get(catalogVariantId) : undefined;
+        const key = current && customerPriceKey({ ...current, unit: current.unit ?? '' });
+        const variant = key && key.normalizedProduct === price.normalizedProduct && key.normalizedBrand === price.normalizedBrand
+          && key.normalizedSpec === price.normalizedSpec && key.normalizedUnit === price.normalizedUnit ? current : undefined;
         return { id, catalogVariantId, priceCents, updatedAt,
           product: variant?.product ?? price.normalizedProduct, brand: variant?.brand ?? price.normalizedBrand,
           specification: variant?.specification ?? price.normalizedSpec, unit: variant ? variant.unit : price.normalizedUnit,
@@ -404,7 +421,9 @@ export class MemoryStore {
     const target = body.catalogVariantId === undefined
       ? { catalogVariantId: null, item: readExternalPriceItem(body) }
       : { catalogVariantId: readId(body.catalogVariantId, '货品规格编号') };
-    const command = { action: 'upsert-customer-price', customerId, ...target, unitPriceCents };
+    const snapshot = target.catalogVariantId === null ? [] : readCatalogPriceSnapshot(body);
+    const command = { action: 'upsert-customer-price', customerId, ...target, unitPriceCents,
+      ...(snapshot.length ? { snapshot } : {}) };
     return writeAccount(this.pool, accountId, requestId, command, async client => {
       await readCustomer(client, accountId, customerId);
       const { catalogVariantId } = target;
@@ -414,6 +433,10 @@ export class MemoryStore {
       } else {
         const variant = (await loadCatalog(client, accountId)).find(entry => entry.variantId === catalogVariantId);
         if (!variant) throw new HttpError(404, 'catalog_variant_not_found', '未找到本账号的货品规格');
+        const current = customerPriceKey({ ...variant, unit: variant.unit ?? '' });
+        if (snapshot.some(([key, expected]) => current[key] !== expected)) {
+          throw new HttpError(409, 'catalog_variant_changed', '该货品在货品库中的规格或单位已变更，请按最新规格重新定价');
+        }
         if (variant.unit === null) {
           throw new HttpError(400, 'missing_unit_for_customer_price', '该货品规格未标计价单位，请先补单位或按库外货品定价');
         }

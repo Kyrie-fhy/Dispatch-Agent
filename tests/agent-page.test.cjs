@@ -4283,7 +4283,9 @@ test('7.1 P0 keeps the undo snapshot after a failed restore and reprices auto-pr
     priceSource: 'customer_price', catalogProductId: 'product-1', catalogVariantId: 'variant-1',
     catalogStatus: 'active' };
   customer.items[0] = line;
-  const { page, handle, setDraft } = setup(t, draft);
+  Object.assign(customer, { customer: '', sourceMaterialIds: ['source-first', 'source-second'] });
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(draft);
   const toasts = [];
   global.wx.showToast = spec => toasts.push(spec);
   let current = draft;
@@ -4318,12 +4320,14 @@ test('7.1 P0 keeps the undo snapshot after a failed restore and reprices auto-pr
   assert.deepEqual(puts.at(-1).repriceLineIds, [line.id]);
   assert.deepEqual(puts.at(-1).repriceVariants, { [line.id]: 'variant-1' },
     '手选规格随撤销一起交服务端核验恢复');
+  assert.deepEqual(puts.at(-1).customers[0].sourceMaterialIds, customer.sourceMaterialIds);
 
   await page.undoDeleteLine();
   assert.equal(puts.length, 3, '允许在倒计时内重试撤销');
   assert.equal(page.data.undoDeleteBar, null);
   assert.equal(page.deletedLine, null);
   assert.equal(toasts.at(-1).title, '已撤销删除');
+  assert.deepEqual(page.data.draftSummary.unnamedCustomers[0].materialIds, customer.sourceMaterialIds);
 });
 
 test('7.1 P0 keeps the undo entry when the refresh after a successful delete fails', async t => {
@@ -4715,6 +4719,12 @@ test('7.1-fix-4B opens a self-service customers page from profile and covers the
   assert.equal(priceBodies.length, 1);
   assert.equal(priceBodies[0].catalogVariantId, 'v1');
   assert.equal(priceBodies[0].unitPriceCents, 16800);
+  const expectedSnapshot = { expectedProduct: '水饺', expectedBrand: '安井', expectedSpecification: '1kg', expectedUnit: '箱' };
+  assert.deepEqual(priceBodies[0], { requestId: priceBodies[0].requestId, catalogVariantId: 'v1',
+    unitPriceCents: 16800, ...expectedSnapshot });
+  await customersPage.useHistoryPrice(tap({ key: customersPage.data.detailHistory[0].key }));
+  assert.deepEqual(priceBodies[1], { requestId: priceBodies[1].requestId, catalogVariantId: 'v1',
+    unitPriceCents: 18000, ...expectedSnapshot });
 
   customersPage.deletePrice(tap({ id: 'p1', label: '水饺' }));
   assert.equal(modal.confirmText, '确认删除');
@@ -4807,7 +4817,9 @@ test('7.1-fix-4B shows the price guide for any filled row and remembers prices f
   assert.equal(rememberBodies.length, 1);
   assert.equal(rememberBodies[0].unitPriceCents, 7500);
   assert.equal(rememberBodies[0].catalogVariantId, 'v-quick');
-  assert.equal(rememberBodies[0].product, undefined);
+  assert.deepEqual(rememberBodies[0], { requestId: rememberBodies[0].requestId, catalogVariantId: 'v-quick',
+    unitPriceCents: 7500, expectedProduct: line.product, expectedBrand: line.brand,
+    expectedSpecification: line.specification, expectedUnit: line.unit });
 });
 
 test('7.1-fix-4B creates the customer before remembering a price from the single-line sheet', async t => {
@@ -4927,6 +4939,9 @@ test('7.1-fix-4B remembers a delivery price without rolling back the saved sheet
   assert.equal(rememberBodies.length, 1);
   assert.equal(rememberBodies[0].unitPriceCents, 9000);
   assert.equal(rememberBodies[0].catalogVariantId, 'v-delivery');
+  assert.deepEqual(rememberBodies[0], { requestId: rememberBodies[0].requestId, catalogVariantId: 'v-delivery',
+    unitPriceCents: 9000, expectedProduct: currentLines[0].product, expectedBrand: currentLines[0].brand,
+    expectedSpecification: currentLines[0].specification, expectedUnit: currentLines[0].unit });
   assert.equal(delivery.data.sheet.lines[0].price, '90');
   assert.equal(toasts.at(-1).title, '已保存并记住熟客价');
 

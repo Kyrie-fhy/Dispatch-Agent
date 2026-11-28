@@ -457,6 +457,18 @@ test('admin reads two accounts, images, prompts and full harness events without 
     assert.equal((await waitForAgent(api, tokenA, imageTurn.data.turnId)).status, 'completed');
 
     draft = await read(api, tokenA);
+    // 图片通道不再直接信任模型识别的单价，需人工在草稿中确认补价后才计入正式单总额。
+    assert.equal(draft.customers[0].items[0].price, null);
+    const priced = await api.request(`/v1/drafts/${draft.id}`, {
+      method: 'PUT', token: tokenA,
+      body: {
+        requestId: randomUUID(), revision: draft.revision,
+        customers: draft.customers.map(customer => customer.customer === '李记'
+          ? { ...customer, items: customer.items.map(item => ({ ...item, price: '45' })) } : customer),
+      },
+    });
+    assert.equal(priced.status, 200, JSON.stringify(priced.data));
+    draft = priced.data.draft;
     const textTurn = await api.request('/v1/agent/turns', { method: 'POST', token: tokenA,
       body: agentInput(draft, '老王订两箱水饺，82元一箱') });
     assert.equal(textTurn.status, 202);

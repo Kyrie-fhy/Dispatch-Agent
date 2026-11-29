@@ -5883,13 +5883,22 @@ test('7.1-r3-3 marks due totals in red, keeps pending amber and splits source ta
     '底部汇总金额仅在缺价时使用待填价色');
 
   assert.match(wxssRule(wxss, '.sheet-customer-due-label'), /color:\s*var\(--danger\)/);
+  assert.match(wxssRule(wxss, '.sheet-customer-due-label'), /font-size:\s*28rpx/);
   assert.match(wxssRule(wxss, '.sheet-customer-total'), /color:\s*var\(--danger\)/);
+  assert.match(wxssRule(wxss, '.sheet-customer-total'), /font-size:\s*38rpx/);
   assert.match(wxssRule(wxss, '.sheet-customer-total.pending-price'), /color:\s*var\(--warning\)/);
+  assert.match(wxssRule(wxss, '.sheet-customer-foot-label'), /font-size:\s*30rpx/);
   assert.match(wxssRule(wxss, '.sheet-customer-foot-amount'), /color:\s*var\(--danger\)/);
+  assert.match(wxssRule(wxss, '.sheet-customer-foot-amount'), /font-size:\s*36rpx/);
   assert.match(wxssRule(wxss, '.sheet-customer-foot-amount.pending-price'), /color:\s*var\(--warning\)/);
   assert.match(wxssRule(wxss, '.sheet-shop-due-label'), /color:\s*var\(--danger\)/);
+  assert.match(wxssRule(wxss, '.sheet-shop-due-label'), /font-size:\s*28rpx/);
   assert.match(wxssRule(wxss, '.sheet-shop-total'), /color:\s*var\(--danger\)/);
+  assert.match(wxssRule(wxss, '.sheet-shop-total'), /font-size:\s*36rpx/);
   assert.match(wxssRule(wxss, '.sheet-shop-total.pending-price'), /color:\s*var\(--warning\)/);
+  assert.ok(wxml.includes('<view wx:if="{{!confirmed && canClearTrip}}" class="trip-clear-bar">'),
+    '清除本趟移出顶部白卡，改为白卡下方独立轻条且空白态隐藏');
+  assert.match(wxssRule(wxss, '.trip-clear-btn'), /background:\s*transparent/, '清除本趟轻条采用无红底框样式防误触');
 
   const history = wxssRule(wxss, '.price-tag-history');
   assert.match(history, /background:\s*#EFF6FF/, '熟客价标签用浅靛蓝底');

@@ -146,8 +146,6 @@
           <view class="trip-pill-foot">
             <text wx:if="{{draftSummary && draftSummary.hasLines}}" class="trip-pill-todo num {{draftSummary.hasTodo ? 'warn' : ''}}">{{draftSummary.todoText}}</text>
             <text wx:else class="trip-pill-todo num">传截图或说话即可开始</text>
-            <button class="pill-btn pill-btn-clear" disabled="{{!canClearTrip || busy || polling}}"
-              bindtap="confirmClearDraft">清除本趟</button>
           </view>
         </block>
         <block wx:else>
@@ -170,6 +168,10 @@
             </view>
           </view>
         </block>
+      </view>
+      <view wx:if="{{!confirmed && canClearTrip}}" class="trip-clear-bar">
+        <button class="trip-clear-btn" disabled="{{!canClearTrip || busy || polling}}"
+          bindtap="confirmClearDraft">清除本趟</button>
       </view>
     </view>
 

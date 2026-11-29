@@ -5585,3 +5585,92 @@ test('7.1-polish-2A clears stale notice on confirm and lets temporary notices ex
   await new Promise(resolve => setTimeout(resolve, 4100));
   assert.equal(page.data.notice, '', '瞬态提示 4 秒后自动清除');
 });
+
+test('7.1-polish-2B guards button centering and digit input spacing across delivery MVP pages', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pages = ['agent', 'customers', 'trip-delivery', 'trip-picking', 'history', 'profile'];
+  const violations = [];
+  for (const name of pages) {
+    const wxml = read(`pages/${name}/index.wxml`).replace(/<!--[\s\S]*?-->/g, '');
+    const wxss = read(`pages/${name}/index.wxss`);
+    const staticButtonClasses = new Set();
+    for (const tag of wxml.match(/<button\b[^>]*>/g) ?? []) {
+      const attribute = /class\s*=\s*["']([^"']*)["']/.exec(tag);
+      if (!attribute) continue;
+      for (const token of attribute[1].replace(/\{\{[\s\S]*?\}\}/g, ' ').trim().split(/\s+/)) {
+        if (/^[A-Za-z_][\w-]*$/.test(token)) staticButtonClasses.add(token);
+      }
+    }
+    const rules = [...wxss.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(match => ({ selector: match[1], body: match[2] }));
+    for (const className of staticButtonClasses) {
+      for (const rule of rules) {
+        if (!new RegExp(`\\.${escape(className)}(?![\\w-])`).test(rule.selector)) continue;
+        if (!/line-height:\s*1(?:\.0+)?\s*;/.test(rule.body)) continue;
+        if (!/(?:^|[;{\s])height\s*:/.test(rule.body)) continue;
+        if (!/display:\s*(?:inline-)?flex\s*;/.test(rule.body)) {
+          violations.push(`${name}: .${className} 固定高度且 line-height:1 时必须显式 display:flex`);
+        }
+      }
+    }
+  }
+  assert.deepEqual(violations, []);
+
+  const digitFiles = ['agent/index.wxml', 'customers/index.wxml', 'trip-delivery/index.wxml', 'workspace/sheet.wxml'];
+  for (const file of digitFiles) {
+    const wxml = read(`pages/${file}`).replace(/<!--[\s\S]*?-->/g, '');
+    for (const tag of wxml.match(/<input\b[^>]*>/g) ?? []) {
+      if (/type\s*=\s*["']digit["']/.test(tag)) {
+        assert.match(tag, /cursor-spacing\s*=\s*["']\d+["']/, `${file} 的 digit 输入框缺少 cursor-spacing`);
+      }
+    }
+  }
+
+  const customersWxml = read('pages/customers/index.wxml');
+  for (const tag of customersWxml.match(/<input\b[^>]*>/g) ?? []) {
+    assert.match(tag, /cursor-spacing\s*=/, '熟客档案页所有输入框都要给键盘留间距');
+  }
+});
+
+test('7.1-polish-2B clears the regular price input and keeps the keyboard open', async t => {
+  const { pageFor, handle } = setup(t, order());
+  const page = pageFor('customers');
+  agentSession.token = token;
+  handle(request => {
+    if (request.path !== '/customers/c1') return false;
+    request.ok({ customer: { id: 'c1', name: '王记餐饮' }, aliases: [], recentHistory: [],
+      regularPrices: [{ id: 'p1', catalogVariantId: 'v1', product: '水饺', brand: '安井',
+        specification: '1kg', unit: '箱', priceCents: 17500, updatedAt: '2026-11-20T12:00:00.000Z',
+        catalogPriceCents: 19000, catalogStatus: 'active' }] });
+    return true;
+  });
+  await page.readDetail('c1');
+  page.openEditPrice(tap({ id: 'p1' }));
+  assert.equal(page.data.priceModalOpen, true);
+  assert.equal(page.data.priceValue, '175.00');
+  assert.equal(page.data.priceValueFocus, false, '打开弹窗时不主动弹出键盘');
+
+  page.clearPriceValue();
+  assert.equal(page.data.priceValue, '');
+  assert.equal(page.data.priceError, '');
+  assert.equal(page.data.priceValueFocus, true, '清空后保持输入焦点，数字键盘不收起');
+
+  page.onPriceValueBlur();
+  assert.equal(page.data.priceValueFocus, false);
+
+  page.setData({ priceValue: '168', priceValueFocus: true, busy: true });
+  page.clearPriceValue();
+  assert.equal(page.data.priceValue, '168', '保存中不允许清空熟客单价');
+  page.setData({ busy: false });
+  page.closePriceModal();
+  assert.equal(page.data.priceValueFocus, false);
+
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const pageWxml = read('pages/customers/index.wxml');
+  const pageWxss = read('pages/customers/index.wxss');
+  assert.ok(pageWxml.includes('catchtap="clearPriceValue"'));
+  assert.ok(pageWxml.includes('bindconfirm="savePrice"'));
+  assert.ok(pageWxml.includes('focus="{{priceValueFocus}}"'));
+  assert.match(pageWxss, /\.modal-close\s*\{[^}]*display:\s*flex\s*;/);
+  assert.match(pageWxss, /\.input-clear-btn\s*\{[^}]*width:\s*64rpx[^}]*height:\s*64rpx/);
+});

@@ -108,6 +108,7 @@ Page({
     priceUnit: '',
     priceValue: '',
     priceError: '',
+    priceValueFocus: false,
   },
   generation: 0,
   searchRun: 0,
@@ -291,7 +292,8 @@ Page({
   backToList(): void {
     if (this.data.busy) return;
     this.setData({ selectedCustomer: null, detailLoaded: false, detailError: '', newAlias: '', aliasError: '',
-      detailAliases: [], detailPrices: [], detailHistory: [], priceModalOpen: false, priceError: '' });
+      detailAliases: [], detailPrices: [], detailHistory: [], priceModalOpen: false, priceError: '',
+      priceValueFocus: false });
   },
 
   goAssistant(): void {
@@ -389,7 +391,7 @@ Page({
     if (!this.data.selectedCustomer || this.data.busy) return;
     this.setData({ priceModalOpen: true, priceMode: 'catalog', editingPriceId: '', priceSearch: '',
       priceResults: [], selectedVariant: null, priceProduct: '', priceBrand: '', priceSpecification: '',
-      priceUnit: '', priceValue: '', priceError: '' });
+      priceUnit: '', priceValue: '', priceError: '', priceValueFocus: false });
     return this.searchCatalog('');
   },
 
@@ -400,7 +402,7 @@ Page({
     const catalogMode = Boolean(price.catalogVariantId);
     this.setData({
       priceModalOpen: true, priceMode: catalogMode ? 'catalog' : 'external', editingPriceId: price.id,
-      priceSearch: '', priceResults: [], priceError: '',
+      priceSearch: '', priceResults: [], priceError: '', priceValueFocus: false,
       selectedVariant: catalogMode ? {
         variantId: price.catalogVariantId as string, product: price.product, brand: price.brand,
         specification: price.specification, unit: price.unit,
@@ -413,7 +415,7 @@ Page({
 
   closePriceModal(): void {
     if (this.data.busy) return;
-    this.setData({ priceModalOpen: false, priceError: '' });
+    this.setData({ priceModalOpen: false, priceError: '', priceValueFocus: false });
   },
 
   switchPriceMode(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
@@ -481,6 +483,15 @@ Page({
     this.setData({ priceValue: event.detail.value, priceError: '' });
   },
 
+  onPriceValueBlur(): void {
+    if (this.data.priceValueFocus) this.setData({ priceValueFocus: false });
+  },
+
+  clearPriceValue(): void {
+    if (this.data.busy) return;
+    this.setData({ priceValue: '', priceError: '', priceValueFocus: true });
+  },
+
   savePrice(): Promise<void> | undefined {
     const customer = this.data.selectedCustomer;
     const token = agentSession.token;
@@ -523,7 +534,7 @@ Page({
       try {
         await workspaceRequest('POST', `/customers/${encodeURIComponent(customer.id)}/prices`, token, body);
         if (generation !== this.generation || token !== agentSession.token) return;
-        this.setData({ priceModalOpen: false, priceError: '' });
+        this.setData({ priceModalOpen: false, priceError: '', priceValueFocus: false });
         await this.readDetail(customer.id);
         await this.loadList();
         if (typeof wx.showToast === 'function') wx.showToast({ title: '已保存熟客价', icon: 'success' });

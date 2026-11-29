@@ -11,3 +11,42 @@
   height: 360rpx;
   margin-top: 16rpx;
 }
+/* ---- 7.1-polish-2B 单据行单价内嵌一键清除 ---- */
+.price-input-box {
+  position: relative;
+  width: 100%;
+  box-sizing: border-box;
+}
+.price-input-box > input {
+  box-sizing: border-box;
+  width: 100%;
+  padding-right: 76rpx;
+}
+.input-clear-btn {
+  position: absolute;
+  top: 50%;
+  right: 10rpx;
+  z-index: 2;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 64rpx;
+  height: 64rpx;
+  border-radius: 50%;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.input-clear-btn:active { background: var(--canvas-sub); }
+.input-clear-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36rpx;
+  height: 36rpx;
+  background: var(--canvas-sub);
+  border-radius: 50%;
+  color: var(--ink-3);
+  font-size: 28rpx;
+  font-weight: 600;
+  line-height: 1;
+}

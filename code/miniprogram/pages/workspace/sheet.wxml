@@ -108,7 +108,7 @@
     <view class="section-title">{{sheetAction === 'opening' ? '补录旧欠款' : '记收款'}}</view>
     <view wx:if="{{sheetAction === 'receipt'}}" class="hint">当前可抵扣 ¥{{sheet.available}}</view>
     <label for="sheet-amount">金额（元）</label>
-    <input id="sheet-amount" type="digit" value="{{payment.amount}}" maxlength="14" data-field="amount" bindinput="editPayment" disabled="{{busy}}" />
+    <input id="sheet-amount" type="digit" value="{{payment.amount}}" maxlength="14" cursor-spacing="28" data-field="amount" bindinput="editPayment" disabled="{{busy}}" />
     <block wx:if="{{sheetAction === 'opening'}}">
       <picker mode="date" value="{{payment.day}}" data-field="day" bindchange="editPayment" disabled="{{busy}}">
         <view class="link">发生日期 {{payment.day}}</view>
@@ -133,12 +133,20 @@
             <view>
               <label for="received-{{item.id}}">实收数量（{{item.unit}}）</label>
               <input id="received-{{item.id}}" type="number" maxlength="16" value="{{fieldEdit.receivedQuantity}}"
-                data-field="receivedQuantity" bindinput="editDeliveryField" disabled="{{busy}}" />
+                cursor-spacing="28" data-field="receivedQuantity" bindinput="editDeliveryField" disabled="{{busy}}" />
             </view>
             <view>
               <label for="price-{{item.id}}">单价（元）</label>
-              <input id="price-{{item.id}}" type="digit" maxlength="18" value="{{fieldEdit.price}}"
-                data-field="price" bindinput="editDeliveryField" disabled="{{busy}}" placeholder="待补价" />
+              <view class="price-input-box">
+                <input id="price-{{item.id}}" type="digit" maxlength="18" value="{{fieldEdit.price}}"
+                  cursor-spacing="28" focus="{{deliveryPriceFocus}}" confirm-type="done" data-field="price"
+                  bindinput="editDeliveryField" bindconfirm="saveFieldEdit" bindblur="onDeliveryPriceBlur"
+                  disabled="{{busy}}" placeholder="待补价" />
+                <view wx:if="{{fieldEdit.price && !busy}}" class="input-clear-btn" aria-label="清空单价"
+                  catchtap="clearDeliveryPrice">
+                  <text class="input-clear-icon">×</text>
+                </view>
+              </view>
             </view>
             <view class="field-actions">
               <button class="btn-primary field-btn" bindtap="saveFieldEdit" disabled="{{busy}}">保存</button>

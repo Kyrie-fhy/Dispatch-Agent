@@ -794,6 +794,16 @@ test('delivery MVP shows unpriced totals and edits existing lines with a retry b
   assert.equal(page.data.sheetNeedsRefresh, false);
 
   page.beginFieldEdit(tap({ id: first.id }));
+  page.editDeliveryField(input({ field: 'price' }, '12.34'));
+  page.toggleDeliveryRememberPrice();
+  assert.equal(page.data.fieldEdit.rememberRegular, true);
+  page.clearDeliveryPrice();
+  assert.equal(page.data.fieldEdit.price, '');
+  assert.equal(page.data.deliveryPriceFocus, true, '清空后保持输入焦点');
+  assert.equal(page.data.fieldEdit.rememberRegular, false, '清空单价同时取消记住熟客价');
+  page.onDeliveryPriceBlur();
+  assert.equal(page.data.deliveryPriceFocus, false);
+
   page.editDeliveryField(input({ field: 'receivedQuantity' }, '3'));
   page.editDeliveryField(input({ field: 'price' }, '12.34'));
   const saving = page.saveFieldEdit();
@@ -835,5 +845,11 @@ test('delivery MVP shows unpriced totals and edits existing lines with a retry b
   assert.equal(page.data.sheet.deliveryCompleted, true);
   page.beginFieldEdit(tap({ id: first.id }));
   assert.equal(page.data.fieldEdit, null);
+
+  const sheetWxml = require('node:fs').readFileSync(require.resolve('../code/dist/pages/workspace/sheet.wxml'), 'utf8');
+  assert.ok(sheetWxml.includes('catchtap="clearDeliveryPrice"'));
+  assert.ok(sheetWxml.includes('cursor-spacing="28"'));
+  assert.ok(sheetWxml.includes('focus="{{deliveryPriceFocus}}"'));
+  assert.ok(sheetWxml.includes('bindconfirm="saveFieldEdit"'));
   assertIdle();
 });

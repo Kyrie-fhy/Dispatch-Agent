@@ -119,41 +119,55 @@
     <view wx:if="{{draftSummary || deliverySummary}}" class="trip-pill-wrap">
       <view class="trip-pill">
         <block wx:if="{{!confirmed}}">
-          <view wx:if="{{draftSummary && draftSummary.hasLines}}" class="trip-pill-main" data-tab="all" bindtap="openOrderSheet">
-            <view class="trip-pill-dot {{draftSummary.hasTodo ? 'warn' : 'ok'}}" />
-            <view class="trip-pill-text">
-              <view class="trip-pill-line">
-                <text class="trip-pill-count num">{{draftSummary.customerCount}} 家 · {{draftSummary.lineCount}} 样</text>
-                <text wx:if="{{draftSummary.hasKnownAmount}}" class="trip-pill-amount num">{{draftSummary.knownTotalLabel}}</text>
+          <view wx:if="{{draftSummary && draftSummary.hasLines}}" class="trip-pill-top">
+            <view class="trip-pill-main" data-tab="all" bindtap="openOrderSheet">
+              <view class="trip-pill-dot {{draftSummary.hasTodo ? 'warn' : 'ok'}}" />
+              <view class="trip-pill-text">
+                <view class="trip-pill-line">
+                  <text class="trip-pill-count num">{{draftSummary.customerCount}} 家 · {{draftSummary.lineCount}} 样</text>
+                  <text wx:if="{{draftSummary.hasKnownAmount}}" class="trip-pill-amount num">{{draftSummary.knownTotalLabel}}</text>
+                </view>
               </view>
-              <text class="trip-pill-todo num {{draftSummary.hasTodo ? 'warn' : ''}}">{{draftSummary.todoText}}</text>
+            </view>
+            <view class="trip-pill-actions">
+              <button wx:if="{{draftSummary.pendingCount}}" class="pill-btn pill-btn-warn" data-tab="pending"
+                bindtap="openOrderSheet">填价</button>
+              <button class="pill-btn pill-btn-primary" data-tab="all" bindtap="openOrderSheet">单据本 ›</button>
             </view>
           </view>
-          <view wx:else class="trip-pill-main">
-            <view class="trip-pill-dot" />
-            <view class="trip-pill-text">
-              <text class="trip-pill-count">本趟还没记货</text>
-              <text class="trip-pill-todo">传截图或说话即可开始</text>
+          <view wx:else class="trip-pill-top">
+            <view class="trip-pill-main">
+              <view class="trip-pill-dot" />
+              <view class="trip-pill-text">
+                <text class="trip-pill-count">本趟还没记货</text>
+              </view>
             </view>
           </view>
-          <view wx:if="{{draftSummary && draftSummary.hasLines}}" class="trip-pill-actions">
-            <button wx:if="{{draftSummary.pendingCount}}" class="pill-btn pill-btn-warn" data-tab="pending"
-              bindtap="openOrderSheet">填价</button>
-            <button class="pill-btn pill-btn-primary" data-tab="all" bindtap="openOrderSheet">单据本 ›</button>
+          <view class="trip-pill-foot">
+            <text wx:if="{{draftSummary && draftSummary.hasLines}}" class="trip-pill-todo num {{draftSummary.hasTodo ? 'warn' : ''}}">{{draftSummary.todoText}}</text>
+            <text wx:else class="trip-pill-todo num">传截图或说话即可开始</text>
+            <button class="pill-btn pill-btn-clear" disabled="{{!canClearTrip || busy || polling}}"
+              bindtap="confirmClearDraft">清除本趟</button>
           </view>
         </block>
         <block wx:else>
-          <view class="trip-pill-main" bindtap="openDelivery">
-            <view class="trip-pill-dot ok" />
-            <view class="trip-pill-text">
-              <text class="trip-pill-count num">{{deliverySummary ? deliverySummary.pillTitle : ''}}</text>
-              <text class="trip-pill-todo num">{{deliverySummary ? deliverySummary.pillSub : ''}}</text>
+          <view class="trip-pill-top">
+            <view class="trip-pill-main" bindtap="openDelivery">
+              <view class="trip-pill-dot ok" />
+              <view class="trip-pill-text">
+                <text class="trip-pill-count num">{{deliverySummary ? deliverySummary.pillTitle : ''}}</text>
+                <text class="trip-pill-todo num">{{deliverySummary ? deliverySummary.pillSub : ''}}</text>
+              </view>
             </view>
           </view>
-          <view class="trip-pill-actions">
-            <button wx:if="{{deliverySummary && deliverySummary.allDelivered}}" class="pill-btn pill-btn-primary"
-              bindtap="nextTrip">开始下一趟</button>
-            <button wx:else class="pill-btn pill-btn-primary" bindtap="openDelivery">送货单 ›</button>
+          <view class="trip-pill-foot">
+            <text class="trip-pill-todo num">{{deliverySummary && deliverySummary.allDelivered ? '本趟已全部送达' : '逐店核对后确认送达'}}</text>
+            <view class="trip-pill-actions">
+              <button class="pill-btn {{deliverySummary && deliverySummary.allDelivered ? 'pill-btn-ghost' : 'pill-btn-primary'}}"
+                bindtap="openDelivery">送货单 ›</button>
+              <button class="pill-btn {{deliverySummary && deliverySummary.allDelivered ? 'pill-btn-primary' : 'pill-btn-ghost'}}"
+                disabled="{{busy || polling}}" bindtap="nextTrip">开始下一趟</button>
+            </view>
           </view>
         </block>
       </view>
@@ -214,7 +228,8 @@
                 class="bubble-pic {{picture.thumbPath ? '' : 'is-loading'}}"
                 data-group="{{turn.id}}" data-id="{{picture.id}}" data-local="{{picture.thumbPath}}"
                 bindtap="previewThumb">
-                <image wx:if="{{picture.thumbPath}}" class="bubble-pic-image" mode="aspectFill" src="{{picture.thumbPath}}" />
+                <image wx:if="{{picture.thumbPath}}" class="bubble-pic-image" mode="aspectFill"
+                  src="{{picture.thumbPath}}" data-id="{{picture.id}}" binderror="onThumbError" />
                 <view wx:else class="bubble-pic-skeleton"><text class="bubble-pic-label">{{picture.label}}</text></view>
               </view>
             </view>
@@ -329,7 +344,7 @@
                     <view wx:for="{{unnamed.materialIds}}" wx:for-item="materialId" wx:for-index="photoIndex"
                       wx:key="*this" class="unnamed-thumb" data-group="unnamed" data-id="{{materialId}}" bindtap="previewThumb">
                       <image wx:if="{{materialThumbs[materialId]}}" class="unnamed-thumb-image" mode="aspectFill"
-                        src="{{materialThumbs[materialId]}}" />
+                        src="{{materialThumbs[materialId]}}" data-id="{{materialId}}" binderror="onThumbError" />
                       <text wx:else class="unnamed-thumb-text num">图 {{photoIndex + 1}}</text>
                     </view>
                     <text class="unnamed-thumb-hint">点图看原单</text>
@@ -468,7 +483,7 @@
             <text wx:if="{{draftSummary}}" class="sheet-sub num">{{draftSummary.customerCount}} 家门店 · {{draftSummary.lineCount}} 样货 · {{draftSummary.hasKnownAmount ? '已算 ' + draftSummary.knownTotalLabel : (draftSummary.pendingCount ? '待填价' : '已算 ¥0.00')}}</text>
           </view>
           <button wx:if="{{orderSheetStep === 'list' && draftSummary && draftSummary.hasLines}}" class="sheet-clear-btn"
-            bindtap="confirmClearDraft">一键清空</button>
+            disabled="{{!canClearTrip || busy || polling}}" bindtap="confirmClearDraft">清除本趟</button>
           <button class="sheet-close-icon" aria-label="关闭订单本" bindtap="requestCloseOrderSheet">
             <image class="sheet-close-image" src="/pages/agent/icons/close.svg" />
           </button>
@@ -749,7 +764,7 @@
             <view wx:for="{{customerSheetRender.materialIds}}" wx:for-item="materialId" wx:for-index="photoIndex"
               wx:key="*this" class="unnamed-thumb" data-group="unnamed" data-id="{{materialId}}" bindtap="previewThumb">
               <image wx:if="{{materialThumbs[materialId]}}" class="unnamed-thumb-image" mode="aspectFill"
-                src="{{materialThumbs[materialId]}}" />
+                src="{{materialThumbs[materialId]}}" data-id="{{materialId}}" binderror="onThumbError" />
               <text wx:else class="unnamed-thumb-text num">图 {{photoIndex + 1}}</text>
             </view>
             <text class="unnamed-thumb-hint">点图看原单</text>
@@ -826,29 +841,15 @@
       <text wx:elif="{{voicePhase}}" class="voice-status">{{voicePhase}}</text>
       <text wx:if="{{notice}}" class="notice">{{notice}}</text>
       <text wx:if="{{error}}" class="error">{{error}}</text>
-      <view wx:if="{{!confirmed && (uploadRows.length || readyImages.length)}}" class="file-list">
-        <view wx:for="{{readyImages}}" wx:key="id" class="file">
-          <view class="file-thumb" data-group="ready" data-id="{{item.id}}" bindtap="previewThumb">
-            <image wx:if="{{materialThumbs[item.id]}}" class="file-thumb-image" mode="aspectFill"
-              src="{{materialThumbs[item.id]}}" />
-            <text wx:else class="file-thumb-text">图</text>
-          </view>
-          <text class="file-name">{{item.name}}</text>
-          <button class="file-btn" data-id="{{item.id}}" bindtap="attachReady">附上</button>
-        </view>
-        <view wx:for="{{uploadRows}}" wx:key="requestId" class="file">
-          <text class="file-name">{{item.name}}</text>
-          <button wx:if="{{item.local}}" class="file-btn" disabled="{{busy || polling}}" data-key="{{item.requestId}}" bindtap="resumeImage">继续上传</button>
-          <button wx:else class="file-btn" disabled="{{busy || polling}}" data-key="{{item.requestId}}" data-album="yes" bindtap="chooseImage">重选原图</button>
-        </view>
-      </view>
       <text wx:if="{{uploadLabel}}" class="voice-status num">{{pendingMaterial}} {{uploadLabel}}</text>
-      <scroll-view wx:if="{{!confirmed && (attachments.length || uploadQueue.length)}}" scroll-x class="thumb-strip">
+      <scroll-view wx:if="{{!confirmed && (attachments.length || uploadQueue.length || readyImages.length || uploadRows.length)}}"
+        scroll-x="{{true}}" scroll-y="{{false}}" enable-flex="{{true}}" show-scrollbar="{{false}}" class="thumb-strip">
         <view class="thumb-strip-inner">
           <view wx:for="{{attachments}}" wx:key="id" class="thumb-card">
             <view class="thumb-hit" data-group="input" data-id="{{item.id}}" data-local="{{item.thumbPath}}"
               bindtap="previewThumb">
-              <image wx:if="{{item.thumbPath}}" class="thumb-image" mode="aspectFill" src="{{item.thumbPath}}" />
+              <image wx:if="{{item.thumbPath}}" class="thumb-image" mode="aspectFill" src="{{item.thumbPath}}"
+                data-id="{{item.id}}" binderror="onThumbError" />
               <view wx:else class="thumb-placeholder"><text class="thumb-placeholder-text">图 {{index + 1}}</text></view>
             </view>
             <text class="thumb-num num">{{index + 1}}</text>
@@ -872,6 +873,22 @@
             <button class="thumb-remove" aria-label="移除图片" data-local="{{item.localId}}" bindtap="removeUploadItem">
               <text class="thumb-remove-text">×</text>
             </button>
+          </view>
+          <view wx:for="{{readyImages}}" wx:key="id" wx:for-item="image" class="thumb-card thumb-card-ready"
+            data-id="{{image.id}}" bindtap="attachReady">
+            <view class="thumb-hit">
+              <image wx:if="{{materialThumbs[image.id]}}" class="thumb-image" mode="aspectFill"
+                src="{{materialThumbs[image.id]}}" data-id="{{image.id}}" binderror="onThumbError" />
+              <view wx:else class="thumb-placeholder"><text class="thumb-placeholder-text">图</text></view>
+            </view>
+            <text class="thumb-ready-tag">点此附上</text>
+          </view>
+          <view wx:for="{{uploadRows}}" wx:key="requestId" wx:for-item="row" class="thumb-card-row">
+            <text class="thumb-row-name">{{row.name}}</text>
+            <button wx:if="{{row.local}}" class="thumb-row-btn" disabled="{{busy || polling}}"
+              data-key="{{row.requestId}}" bindtap="resumeImage">继续上传</button>
+            <button wx:else class="thumb-row-btn" disabled="{{busy || polling}}"
+              data-key="{{row.requestId}}" data-album="yes" bindtap="chooseImage">重选原图</button>
           </view>
           <view wx:if="{{attachments.length + uploadQueue.length < imageLimit}}" class="thumb-add"
             bindtap="openImageMenu">

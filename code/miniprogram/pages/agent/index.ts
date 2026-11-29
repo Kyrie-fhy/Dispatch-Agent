@@ -499,7 +499,7 @@ Page({
     readyImages: [] as Attachment[], uploadRows: [] as (MaterialSource & { id?: string; local: boolean })[],
     draftSummary: null as ReturnType<typeof draftSummary> | null, issuedCard: false, revokeFailed: false,
     deliverySummary: null as ReturnType<typeof deliverySummaryView> | null, navTitle: '录单助手', focusInput: false, imageLimit,
-    voiceCorrectionHint: '',
+    voiceCorrectionHint: '', canClearTrip: false,
     choices: [] as ChoiceView[], memoryNames: [] as string[], rememberOff: {} as Record<string, boolean>,
     memoryFailed: false, notice: '', priceHints: {} as Record<string, PriceHint>, adoptableCount: 0,
     catalogChoices: [] as CatalogChoiceView[],
@@ -556,6 +556,7 @@ Page({
   activeUploads: new Set<string>(),
   thumbPromises: new Map<string, Promise<string | undefined>>(),
   thumbFailures: new Set<string>(),
+  thumbErrorRetried: new Set<string>(),
   thumbLoading: false,
 
   onShow(): Promise<void> | undefined {
@@ -695,6 +696,7 @@ Page({
     this.activeUploads.clear();
     this.thumbPromises.clear();
     this.thumbFailures.clear();
+    this.thumbErrorRetried.clear();
     this.thumbLoading = false;
     this.draft = null;
     this.turns = [];
@@ -706,7 +708,7 @@ Page({
     this.memory = null;
     this.setData({ signedIn: false, busy: false, polling: false, confirmed: false, draftsAvailable: false,
       error: '', text: '', turns: [], attachments: [], uploadQueue: [], materialThumbs: {},
-      readyImages: [], uploadRows: [], pendingMaterial: '',
+      readyImages: [], uploadRows: [], pendingMaterial: '', canClearTrip: false,
       authGate: '', activationCode: '', disabledMessage: '',
       scrollTo: '', draftSummary: null, deliverySummary: null, navTitle: '录单助手', focusInput: false,
       issuedCard: false, voiceRetry: false, inputMode: 'text', revokeFailed: !!this.retiredToken,
@@ -874,9 +876,16 @@ Page({
       this.resetUndoDelete();
       this.lineTouch = null;
       this.clearTempNotice();
+      // 换趟才丢弃缩略图；本趟录单确认出单只是切送货态，保留原图避免气泡图闪烁重下。
+      if (!sameTrip) {
+        this.thumbFailures.clear();
+        this.thumbErrorRetried.clear();
+      }
     }
     this.setData({ confirmed: draftConfirmed, draftsAvailable: true, polling: !!active,
-      ...(changedMode || !sameTrip ? { text: '', attachments: [], uploadQueue: [], materialThumbs: {}, readyImages: [], uploadRows: [],
+      ...(changedMode || !sameTrip ? { text: '', attachments: [], uploadQueue: [],
+        materialThumbs: sameTrip && changedMode ? this.data.materialThumbs : {},
+        readyImages: [], uploadRows: [],
         pendingMaterial: '', voiceRetry: false, inputMode: 'text', voiceCorrectionHint: '',
         orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
         orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false, activeJumpCustomerId: '', customerSheet: null, customerSheetRender: null,
@@ -974,7 +983,7 @@ Page({
     this.setData({ turns, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
       deliverySummary, draftSummary: draftInfo, navTitle, choices, memoryNames, priceHints, adoptableCount,
       catalogChoices, memoryCustomers, quickCustomers,
-      todoChecklist, todoTotalCount, todoTurnId, showPriceGuide });
+      todoChecklist, todoTotalCount, todoTurnId, showPriceGuide, canClearTrip: this.canClearTripNow(draftInfo) });
     if (scrollToLatest) this.setData({ scrollTo: 'latest' });
     applyNavTitle(navTitle);
     this.loadThumbs();
@@ -1026,6 +1035,7 @@ Page({
       this.voiceMeta = null;
       this.setData({ text, voiceCorrectionHint: '' });
     } else this.setData({ text });
+    this.syncCanClearTrip();
   },
 
   request<T>(path: string, input: object) {
@@ -2004,33 +2014,83 @@ Page({
     this.setData({ inputMode: 'text', focusInput: !this.data.busy, voiceCorrectionHint: '' });
   },
 
-  // ---- 7.1-5 单据本一键清空与左滑免确认删除 ----
+  // ---- 7.1-5 单据本一键清空与左滑免确认删除 / 7.1-r3-2 常驻清除本趟 ----
+
+  canClearTripNow(summary?: ReturnType<typeof draftSummary> | null): boolean {
+    const current = summary === undefined ? this.data.draftSummary : summary;
+    return Boolean(!this.data.confirmed && (current?.hasLines || this.turns.length ||
+      this.data.attachments.length || this.data.uploadQueue.length || this.data.readyImages.length ||
+      this.data.uploadRows.length || this.data.text.trim()));
+  },
+
+  syncCanClearTrip() {
+    const canClearTrip = this.canClearTripNow();
+    if (canClearTrip !== this.data.canClearTrip) this.setData({ canClearTrip });
+  },
 
   confirmClearDraft(): void {
     const draft = this.draft;
+    if (!draft || this.data.confirmed || this.data.busy || this.data.polling || !this.canClearTripNow()) return;
     const summary = this.data.draftSummary;
-    if (!draft || !summary || this.data.busy || this.data.polling) return;
-    if (typeof wx.showModal !== 'function') {
-      void this.clearDraft(draft);
+    // 仅输入框文字、待发图或上传队列时没有服务端记录，直接清零不打扰用户。
+    const hasServerRecord = Boolean(summary?.hasLines || this.turns.length);
+    if (!hasServerRecord || typeof wx.showModal !== 'function') {
+      void this.clearCurrentTrip();
       return;
     }
     wx.showModal({
-      title: '清空本趟全部货品',
-      content: `将清空当前 ${summary.customerCount} 家门店共 ${summary.lineCount} 样货品，清空后可重新传图录单，确定清空吗？`,
-      confirmText: '确认清空',
-      success: ({ confirm }) => { if (confirm) void this.clearDraft(draft); },
+      title: '清除本趟全部记录',
+      content: summary?.hasLines
+        ? `将清除当前 ${summary.customerCount} 家门店共 ${summary.lineCount} 样货品及全部对话记录，回到空白录单页，确定清除吗？`
+        : '将清除当前全部对话记录并回到空白录单页，确定清除吗？',
+      confirmText: '确认清除',
+      success: ({ confirm }) => { if (confirm) void this.clearCurrentTrip(); },
       fail: () => {},
     });
   },
 
-  clearDraft(draft: TripDraft): Promise<void> | undefined {
-    if (this.data.busy) return;
+  clearCurrentTrip(): Promise<void> | undefined {
+    const draft = this.draft;
+    if (!draft || this.data.confirmed || this.data.busy || this.data.polling) return;
+    const summary = this.data.draftSummary;
+    const hasServerRecord = Boolean(summary?.hasLines || this.turns.length);
+    const hadServerMaterials = hasServerRecord || this.data.attachments.length > 0 || this.data.readyImages.length > 0 ||
+      this.data.uploadRows.some(row => !row.local) ||
+      (summary?.unnamedCustomers ?? []).some(customer => customer.materialIds.length > 0);
+    // 清空前先推进本趟代次，正在进行的上传、轮询与缩略图回写都不再落回页面。
+    this.generation += 1;
+    this.pauseUpload = true;
+    this.activeUploads.clear();
+    this.discardVoice = true;
+    this.voiceCapture?.cancel();
+    this.voiceFile = null;
+    this.voiceMeta = null;
+    const staged = (() => {
+      try { return typeof wx.getStorageSync === 'function' ? stagedMaterials().filter(item => item.draftId === draft.id) : []; }
+      catch { return []; }
+    })();
+    if (staged.length) {
+      try { forgetStaged(staged); } catch { /* 本机暂存清理失败不影响清除 */ }
+    }
+    this.closeOrderSheet();
+    this.closeCustomerSheet();
+    this.closePriceEditSheet();
+    this.thumbFailures.clear();
+    this.thumbErrorRetried.clear();
+    this.setData({ text: '', attachments: [], uploadQueue: [], readyImages: [], uploadRows: [],
+      materialThumbs: {}, pendingMaterial: '', uploadLabel: '', voiceCorrectionHint: '', error: '', notice: '',
+      canClearTrip: false, focusInput: false, voicePhase: '', voiceRetry: false });
+    if (!hasServerRecord && !hadServerMaterials) {
+      // 纯本地草稿：从未提交过服务器，本页清零即可回到默认欢迎态。
+      this.render();
+      this.notify('已清除本趟记录');
+      return;
+    }
     return this.run(async () => {
       try {
         await this.request(`/drafts/${draft.id}/clear`, { revision: draft.revision });
-        this.closeOrderSheet();
-        await this.reload();
-        this.notify('已清空本趟货品');
+        await this.reload(true);
+        this.notify('已清除本趟记录');
       } catch (error) {
         await this.reloadAfterConflict(error, draftConflicts);
         throw error;
@@ -2865,6 +2925,7 @@ Page({
         order: ++this.imageOrder,
       }));
       this.setData({ uploadQueue: [...this.data.uploadQueue, ...items].slice(0, imageLimit) });
+      this.syncCanClearTrip();
       void this.drainUploads();
     });
   },
@@ -2923,10 +2984,12 @@ Page({
     if (!this.data.uploadQueue.some(entry => entry.localId === localId)) return;
     this.setData({ uploadQueue: this.data.uploadQueue.map(entry =>
       entry.localId === localId ? { ...entry, ...patch } : entry) });
+    this.syncCanClearTrip();
   },
 
   removeQueueItem(localId: string) {
     this.setData({ uploadQueue: this.data.uploadQueue.filter(entry => entry.localId !== localId) });
+    this.syncCanClearTrip();
   },
 
   retryUploadItem(event: WechatMiniprogram.TouchEvent) {
@@ -2948,9 +3011,11 @@ Page({
     }
   },
 
-  async ensureThumb(id: string): Promise<string | undefined> {
+  async ensureThumb(id: string, force = false): Promise<string | undefined> {
     const cached = id ? this.data.materialThumbs[id] : '';
     if (cached) return cached;
+    // 用户主动点图或坏图自愈时允许清掉失败标记再拉一次；正常批量加载仍受失败标记保护。
+    if (force && id) this.thumbFailures.delete(id);
     const existing = this.thumbPromises.get(id);
     if (existing) return existing;
     const token = agentSession.token;
@@ -2971,6 +3036,27 @@ Page({
     });
     this.thumbPromises.set(id, task);
     return task;
+  },
+
+  onThumbError(event: WechatMiniprogram.CustomEvent): void {
+    const id = String(event.currentTarget.dataset.id ?? '');
+    if (!id) return;
+    // 同一张图只自动自愈一次：坏图不进入无限重拉循环，用户仍可点图手动再试。
+    if (this.thumbErrorRetried.has(id)) return;
+    this.thumbErrorRetried.add(id);
+    this.thumbFailures.delete(id);
+    const thumbs = { ...this.data.materialThumbs };
+    delete thumbs[id];
+    this.setData({ materialThumbs: thumbs,
+      attachments: this.data.attachments.map(item => item.id === id ? { ...item, thumbPath: '' } : item) });
+    // 坏路径可能已被服务层缓存，清掉缓存再重拉一次，否则会拿回同一个坏文件。
+    clearMaterialPreviewCache();
+    const inflight = [...this.thumbPromises.keys()].filter(key => key !== id);
+    void this.ensureThumb(id, true).finally(() => {
+      for (const key of inflight) this.thumbFailures.delete(key);
+      if (this.visible) this.loadThumbs();
+    });
+    this.render();
   },
 
   loadThumbs(): void {
@@ -3047,7 +3133,7 @@ Page({
       return;
     }
     return this.run(async () => {
-      const path = await this.ensureThumb(materialId);
+      const path = await this.ensureThumb(materialId, true);
       if (!path) {
         this.notify('图片加载失败，请稍后重试');
         return;
@@ -3097,6 +3183,7 @@ Page({
       !this.data.attachments.some(attached => attached.id === item.id)),
       uploadRows: [...remote, ...local.filter(item => item.revision === currentDraft.revision &&
         !current.some(material => material.requestId === item.requestId)).map(item => ({ ...item, local: true }))] });
+    this.syncCanClearTrip();
     this.loadThumbs();
   },
 
@@ -3119,6 +3206,7 @@ Page({
     this.setData({ attachments,
       readyImages: this.data.readyImages.filter(item => item.id !== image.id) });
     if (!image.thumbPath) void this.ensureThumb(image.id);
+    this.syncCanClearTrip();
   },
 
   attachReady(event: WechatMiniprogram.TouchEvent) {
@@ -3130,6 +3218,7 @@ Page({
   removeImage(event: WechatMiniprogram.TouchEvent) {
     if (this.data.busy) return;
     this.setData({ attachments: this.data.attachments.filter(item => item.id !== event.currentTarget.dataset.id) });
+    this.syncCanClearTrip();
   },
 
   toggleInputMode() {

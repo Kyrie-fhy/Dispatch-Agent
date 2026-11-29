@@ -4089,21 +4089,21 @@ test('7.1-5 clears the whole draft after a four-character confirmation', async t
   const draft = order();
   draft.customers[0].items.push({ ...draft.customers[0].items[0], id: 'line-tofu', product: '鱼豆腐',
     quantity: '3', unit: '袋', price: '9.8' });
-  const { page, requests, handle, setDraft } = setup(t, draft);
+  const fresh = { id: 'draft-fresh', revision: 0, customers: [{ id: 'draft-empty',
+    customer: '', items: [{ id: 'draft-empty-line', product: '', brand: '', specification: '', unit: '箱',
+      quantity: '', price: '' }] }] };
+  const { page, requests, handle, setDraft, setTurns } = setup(t, draft);
   const toasts = [];
   const modals = [];
   global.wx.showToast = spec => toasts.push(spec);
   global.wx.showModal = spec => modals.push(spec);
-  let current = draft;
   const clears = [];
   handle(request => {
     if (request.path === `/drafts/${draft.id}/clear`) {
       clears.push(request.data);
-      current = { ...current, revision: current.revision + 1, customers: [{ id: 'draft-empty',
-        customer: '', items: [{ id: 'draft-empty-line', product: '', brand: '', specification: '', unit: '箱',
-          quantity: '', price: '' }] }] };
-      setDraft(current);
-      request.ok({ draft: current });
+      setDraft(fresh);
+      setTurns([]);
+      request.ok({ draft: fresh });
       return true;
     }
     return false;
@@ -4115,10 +4115,10 @@ test('7.1-5 clears the whole draft after a four-character confirmation', async t
 
   page.confirmClearDraft();
   const modal = modals.at(-1);
-  assert.ok(modal, '一键清空必须先弹二次确认');
-  assert.equal(modal.title, '清空本趟全部货品');
-  assert.equal(modal.content, '将清空当前 1 家门店共 2 样货品，清空后可重新传图录单，确定清空吗？');
-  assert.equal(modal.confirmText, '确认清空');
+  assert.ok(modal, '清除本趟必须先弹二次确认');
+  assert.equal(modal.title, '清除本趟全部记录');
+  assert.equal(modal.content, '将清除当前 1 家门店共 2 样货品及全部对话记录，回到空白录单页，确定清除吗？');
+  assert.equal(modal.confirmText, '确认清除');
   assert.ok(modal.confirmText.length <= 4, 'confirmText 严格 ≤ 4 字');
   assert.equal(clears.length, 0, '未确认前不得清空');
 
@@ -4129,11 +4129,13 @@ test('7.1-5 clears the whole draft after a four-character confirmation', async t
   assert.ok(clears[0].requestId, '清空请求同样带幂等号');
   assert.equal(requests.filter(request => request.path === `/drafts/${draft.id}/clear`).length, 1);
   assert.equal(page.data.orderSheetOpen, false, '清空后回到助手页重新传图录单');
+  assert.equal(page.draft.id, 'draft-fresh', '清空后换发全新 draft_id');
+  assert.deepEqual(page.data.turns, [], '清空后对话回到默认欢迎态');
   assert.equal(page.data.draftSummary.hasLines, false);
   assert.equal(page.data.priceDrawerDirty, false);
   assert.equal(page.data.swipedLineId, '');
   assert.equal(page.data.undoDeleteBar, null);
-  assert.equal(toasts.at(-1).title, '已清空本趟货品');
+  assert.equal(toasts.at(-1).title, '已清除本趟记录');
 });
 
 test('7.1-5 swipes a line open, deletes without a modal and restores it within three seconds', async t => {
@@ -5547,8 +5549,10 @@ test('7.1-polish-2A clears the delivery price, promotes the delivery buttons and
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const agentWxml = read('pages/agent/index.wxml');
   const deliveryWxml = read('pages/trip-delivery/index.wxml');
-  assert.ok(agentWxml.includes('class="pill-btn pill-btn-primary" bindtap="openDelivery"'),
-    '送货中顶部胶囊升主色');
+  assert.ok(agentWxml.includes("deliverySummary && deliverySummary.allDelivered ? 'pill-btn-ghost' : 'pill-btn-primary'"),
+    '送货中未送完时送货单为顶部主色');
+  assert.ok(agentWxml.includes("deliverySummary && deliverySummary.allDelivered ? 'pill-btn-primary' : 'pill-btn-ghost'"),
+    '全部送达后开始下一趟升主色');
   assert.ok(agentWxml.includes("deliverySummary && deliverySummary.allDelivered ? 'card-btn-secondary' : 'card-btn-primary'}}\" bindtap=\"openDelivery\""),
     '空对话送货引导卡未全部送达时去送货单为主色');
   assert.ok(agentWxml.includes('class="card-btn-primary" bindtap="openDelivery" disabled="{{busy}}">去送货单</button>'),
@@ -5673,4 +5677,191 @@ test('7.1-polish-2B clears the regular price input and keeps the keyboard open',
   assert.ok(pageWxml.includes('focus="{{priceValueFocus}}"'));
   assert.match(pageWxss, /\.modal-close\s*\{[^}]*display:\s*flex\s*;/);
   assert.match(pageWxss, /\.input-clear-btn\s*\{[^}]*width:\s*64rpx[^}]*height:\s*64rpx/);
+});
+
+// ---- 7.1-r3-2 对话缩略图修复、横向缩略图条与常驻清除本趟 ----
+
+function wxssRule(wxss, selector) {
+  const start = wxss.indexOf(`\n${selector} {`);
+  assert.ok(start >= 0, `缺少样式 ${selector}`);
+  return wxss.slice(start, wxss.indexOf('}', start));
+}
+
+test('7.1-r3-2 guards an explicit single-picture width and a zero-gap three-column grid', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const wxss = read('pages/agent/index.wxss');
+  const wxml = read('pages/agent/index.wxml');
+  const single = wxssRule(wxss, '.pics-single');
+  assert.match(single, /width:\s*280rpx/, '单图气泡必须有固定宽度，不能塌成 0');
+  assert.equal(/width:\s*100%/.test(single), false, '单图不再依赖无文字父容器的 100% 宽');
+  const singlePic = wxssRule(wxss, '.pics-single .bubble-pic');
+  assert.match(singlePic, /width:\s*280rpx/);
+  assert.match(singlePic, /height:\s*280rpx/);
+  assert.match(wxssRule(wxss, '.bubble-pic'), /box-sizing:\s*border-box/, '图片边框计入 3 列宽度');
+  const grid = wxssRule(wxss, '.pics-grid');
+  const gridPic = wxssRule(wxss, '.pics-grid .bubble-pic');
+  assert.match(grid, /width:\s*364rpx/);
+  assert.match(gridPic, /width:\s*116rpx/);
+  assert.match(gridPic, /height:\s*116rpx/);
+  // 116 × 3 + 8 × 2 = 364rpx：多图严格 3 列整排，不折成 2 列。
+  assert.equal(116 * 3 + 8 * 2, 364);
+  assert.match(wxssRule(wxss, '.bubble-pics:first-child'), /margin-top:\s*0/, '只有图片的气泡不再留多余顶部间距');
+  for (const image of ['bubble-pic-image', 'unnamed-thumb-image', 'thumb-image']) {
+    assert.ok(wxml.includes(`class="${image}"`), `缺少 ${image}`);
+  }
+  assert.ok(wxml.includes('binderror="onThumbError"'), '对话、待补店名与缩略图条统一挂接坏图自愈');
+});
+
+test('7.1-r3-2 revives a failed thumbnail on manual preview and heals a broken image only once', async t => {
+  const draft = order();
+  const { page, setTurns } = setup(t, draft);
+  const attempts = {};
+  const downloads = [];
+  const previews = [];
+  Object.assign(global.wx, {
+    downloadFile: request => {
+      const id = /materials\/([^/]+)\/content/.exec(request.url)?.[1] ?? 'unknown';
+      downloads.push(id);
+      attempts[id] = (attempts[id] || 0) + 1;
+      const attempt = attempts[id];
+      setTimeout(() => {
+        if (id === 'm-manual' && attempt === 1) request.fail({ errMsg: 'downloadFile:fail offline' });
+        else request.success({ statusCode: 200, tempFilePath: `/tmp/${id}-${attempt}.jpg` });
+      }, 1);
+    },
+    previewImage: spec => previews.push(spec),
+  });
+  const turn = { id: 'turn-r3-pics', text: '', materialIds: ['m-manual', 'm-heal'], revision: draft.revision,
+    status: 'completed', events: [{ seq: 1, kind: 'end',
+      payload: { status: 'completed', text: '', revision: draft.revision } }] };
+  setTurns([turn]);
+  await page.onShow();
+  await page.login();
+  await until(() => page.thumbFailures.has('m-manual') && page.data.materialThumbs['m-heal']);
+  assert.equal(attempts['m-manual'], 1, '自动批量加载失败后不反复死拉');
+
+  await page.previewThumb(tap({ group: turn.id, id: 'm-manual' }));
+  assert.equal(attempts['m-manual'], 2, '用户主动点图允许清除失败标记重新下载');
+  assert.equal(page.data.materialThumbs['m-manual'], '/tmp/m-manual-2.jpg');
+  assert.equal(page.thumbFailures.has('m-manual'), false);
+  assert.equal(previews.at(-1).current, '/tmp/m-manual-2.jpg');
+
+  page.onThumbError({ currentTarget: { dataset: { id: 'm-heal' } } });
+  await until(() => page.data.materialThumbs['m-heal'] === '/tmp/m-heal-2.jpg');
+  assert.equal(attempts['m-heal'], 2, '坏路径被清掉后自动重拉一次');
+  assert.equal(downloads.filter(id => id === 'm-heal').length, 2);
+  page.onThumbError({ currentTarget: { dataset: { id: 'm-heal' } } });
+  await settle();
+  assert.equal(attempts['m-heal'], 2, '同一张图最多自愈 1 次，不进入死循环');
+});
+
+test('7.1-r3-2 keeps loaded thumbnails when the same trip switches from recording to delivery', async t => {
+  const draft = order();
+  const { page, setTurns, setConfirmed, setDraft } = setup(t, draft);
+  Object.assign(global.wx, {
+    downloadFile: request => {
+      const id = /materials\/([^/]+)\/content/.exec(request.url)?.[1] ?? 'unknown';
+      setTimeout(() => request.success({ statusCode: 200, tempFilePath: `/tmp/${id}.jpg` }), 1);
+    },
+  });
+  setTurns([{ id: 'turn-keep', text: '', materialIds: ['m-keep'], revision: draft.revision,
+    status: 'completed', events: [{ seq: 1, kind: 'end',
+      payload: { status: 'completed', text: '', revision: draft.revision } }] }]);
+  await page.onShow();
+  await page.login();
+  await until(() => page.data.materialThumbs['m-keep']);
+  const before = { ...page.data.materialThumbs };
+
+  setConfirmed(true);
+  await page.onShow();
+  assert.equal(page.data.confirmed, true);
+  assert.deepEqual(page.data.materialThumbs, before, '本趟出单切送货态保留缩略图，气泡图不闪烁重下');
+
+  setDraft({ ...emptyTrip(() => 'draft-next-trip'), revision: 0 });
+  setTurns([]);
+  setConfirmed(false);
+  await page.onShow();
+  assert.deepEqual(page.data.materialThumbs, {}, '换趟后丢弃上一趟缩略图');
+});
+
+test('7.1-r3-2 clears local-only input without a modal and keeps 清除本趟 / 开始下一趟 always reachable', async t => {
+  const blank = emptyTrip(() => 'draft-blank');
+  // setup 需要一张可预览的草稿造卡片；进页面前先换成空白草稿，验证真空白录单态。
+  const { page, requests, handle, setTurns, setDraft } = setup(t, order());
+  setDraft(blank);
+  const modals = [];
+  const toasts = [];
+  global.wx.showModal = spec => { modals.push(spec); };
+  global.wx.showToast = spec => toasts.push(spec);
+  const emptyCustomers = [{ id: 'd', customer: '',
+    items: [{ id: 'l', product: '', brand: '', specification: '', unit: '箱', quantity: '', price: '' }] }];
+  let clearCalls = 0;
+  handle(request => {
+    if (!/^\/drafts\/[^/]+\/clear$/.test(request.path)) return false;
+    clearCalls += 1;
+    const next = { id: `draft-fresh-${clearCalls}`, revision: 0, customers: emptyCustomers };
+    setDraft(next);
+    setTurns([]);
+    request.ok({ draft: next });
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.canClearTrip, false, '空白录单态清除按钮置灰');
+  assert.equal(page.data.draftSummary.hasLines, false);
+
+  page.editText({ detail: { value: '老王两箱水饺' } });
+  assert.equal(page.data.canClearTrip, true, '只有输入框文字也能清除本趟');
+  page.confirmClearDraft();
+  await settle();
+  assert.equal(modals.length, 0, '仅有输入文字不弹确认框');
+  assert.equal(clearCalls, 0, '纯本地文字不请求服务端清除');
+  assert.equal(page.data.text, '');
+  assert.equal(page.data.canClearTrip, false);
+  assert.equal(toasts.at(-1).title, '已清除本趟记录');
+
+  page.setData({ attachments: [{ id: 'm-pending', name: '待发.png', thumbPath: '/tmp/待发.jpg' }] });
+  page.syncCanClearTrip();
+  assert.equal(page.data.canClearTrip, true, '只有待发图也能清除本趟');
+  page.confirmClearDraft();
+  await settle();
+  assert.equal(modals.length, 0, '待发图没有对话或货品时同样不弹确认框');
+  assert.deepEqual(page.data.attachments, []);
+  assert.equal(page.data.canClearTrip, false);
+  assert.equal(clearCalls, 1, '已传到服务端的待发材料仍要调用服务端清除');
+  assert.equal(page.draft.id, 'draft-fresh-1', '清除后换发全新 draft_id');
+
+  // 有服务端对话记录时先二次确认，确认后才请求清除并换发新 draft_id。
+  setTurns([{ id: 'turn-r3-clear', text: '老王两箱水饺', materialIds: [], revision: page.draft.revision,
+    status: 'completed', events: [{ seq: 1, kind: 'end',
+      payload: { status: 'completed', text: '已记下', revision: page.draft.revision } }] }]);
+  await page.onShow();
+  assert.equal(page.data.canClearTrip, true, '有对话记录时可清除本趟');
+  page.setData({ text: '残留草稿文字',
+    attachments: [{ id: 'm-left', name: '残留.png', thumbPath: '/tmp/残留.jpg' }] });
+  page.confirmClearDraft();
+  const modal = modals.at(-1);
+  assert.ok(modal, '有服务端记录时必须二次确认');
+  assert.equal(modal.title, '清除本趟全部记录');
+  assert.equal(modal.content, '将清除当前全部对话记录并回到空白录单页，确定清除吗？');
+  assert.equal(modal.confirmText, '确认清除');
+  assert.ok(modal.confirmText.length <= 4);
+  assert.equal(clearCalls, 1, '未确认前不得请求服务端清除');
+  modal.success({ confirm: true });
+  await settle();
+  assert.equal(clearCalls, 2, '确认后请求服务端清除');
+  assert.equal(requests.filter(entry => entry.path === '/drafts/draft-fresh-1/clear').length, 1);
+  assert.equal(page.draft.id, 'draft-fresh-2', '清除后换发全新 draft_id');
+  assert.deepEqual(page.data.turns, [], '对话清空回默认欢迎态');
+  assert.equal(page.data.text, '');
+  assert.deepEqual(page.data.attachments, []);
+  assert.deepEqual(page.data.uploadQueue, []);
+  assert.equal(page.data.canClearTrip, false);
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('disabled="{{!canClearTrip || busy || polling}}"'), '常驻清除按钮在无效态置灰');
+  assert.ok(wxml.includes('bindtap="confirmClearDraft">清除本趟</button>'), '录单态顶部常驻清除本趟');
+  assert.ok(wxml.includes('bindtap="nextTrip">开始下一趟</button>'), '送货态顶部常驻开始下一趟');
+  assert.ok(wxml.includes('bindtap="openDelivery">送货单 ›</button>'), '送货态顶部同时保留送货单入口');
+  assert.ok(wxml.includes('>清除本趟</button>'), '订单本抽屉文案同步为清除本趟');
 });

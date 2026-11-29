@@ -5409,7 +5409,8 @@ test('7.1-polish-2A centers the three buttons, adds keyboard spacing and hides t
   }
   assert.ok(agentWxml.includes('cursor-spacing="28"', '订单本补充输入框设置 cursor-spacing=28'));
   assert.ok(deliveryWxml.includes('class="stepper-input num" type="number" maxlength="16" value="{{fieldEdit.receivedQuantity}}" cursor-spacing="28"'));
-  assert.ok(deliveryWxml.includes('class="price-input num" type="digit" maxlength="18" value="{{fieldEdit.price}}" cursor-spacing="28"'));
+  assert.ok(deliveryWxml.includes('class="price-input num" type="digit" maxlength="18" value="{{fieldEdit.price}}" cursor-spacing="120"'),
+    '7.1-r3-3 送货行内单价要给下方记住熟客价与收口按钮留出键盘空间');
   assert.ok(deliveryWxss.includes('.price-input-box'));
 });
 
@@ -5864,4 +5865,120 @@ test('7.1-r3-2 clears local-only input without a modal and keeps 清除本趟 / 
   assert.ok(wxml.includes('bindtap="nextTrip">开始下一趟</button>'), '送货态顶部常驻开始下一趟');
   assert.ok(wxml.includes('bindtap="openDelivery">送货单 ›</button>'), '送货态顶部同时保留送货单入口');
   assert.ok(wxml.includes('>清除本趟</button>'), '订单本抽屉文案同步为清除本趟');
+});
+
+// ---- 7.1-r3-3 订单本红色应收金额、键盘避让与熟客档案错位修复 ----
+
+test('7.1-r3-3 marks due totals in red, keeps pending amber and splits source tag colors', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const wxml = read('pages/agent/index.wxml').replace(/<!--[\s\S]*?-->/g, '');
+  const wxss = read('pages/agent/index.wxss');
+
+  assert.ok(wxml.includes('class="sheet-customer-due"'), '门店头部应收金额行必须存在');
+  assert.ok(wxml.includes('class="sheet-customer-due-label">应收金额</text>'), '门店头部显式写出应收金额');
+  assert.ok(wxml.includes('本店应收金额（{{customer.lineCount}} 样）'), '长单底部汇总改为本店应收金额');
+  assert.ok(wxml.includes('class="sheet-customer-total num pending-price"'), '全店缺价仍走琥珀色待填价');
+  assert.ok(wxml.includes('class="sheet-shop-due-label">应收金额</text>'), '预览页单店抬头显式写出应收金额');
+  assert.ok(/class="sheet-customer-foot-amount num \{\{customer\.allPending \? 'pending-price' : ''\}\}"/.test(wxml),
+    '底部汇总金额仅在缺价时使用待填价色');
+
+  assert.match(wxssRule(wxss, '.sheet-customer-due-label'), /color:\s*var\(--danger\)/);
+  assert.match(wxssRule(wxss, '.sheet-customer-total'), /color:\s*var\(--danger\)/);
+  assert.match(wxssRule(wxss, '.sheet-customer-total.pending-price'), /color:\s*var\(--warning\)/);
+  assert.match(wxssRule(wxss, '.sheet-customer-foot-amount'), /color:\s*var\(--danger\)/);
+  assert.match(wxssRule(wxss, '.sheet-customer-foot-amount.pending-price'), /color:\s*var\(--warning\)/);
+  assert.match(wxssRule(wxss, '.sheet-shop-due-label'), /color:\s*var\(--danger\)/);
+  assert.match(wxssRule(wxss, '.sheet-shop-total'), /color:\s*var\(--danger\)/);
+  assert.match(wxssRule(wxss, '.sheet-shop-total.pending-price'), /color:\s*var\(--warning\)/);
+
+  const history = wxssRule(wxss, '.price-tag-history');
+  assert.match(history, /background:\s*#EFF6FF/, '熟客价标签用浅靛蓝底');
+  assert.match(history, /color:\s*#1D4ED8/, '熟客价标签用靛蓝字');
+  const manual = wxssRule(wxss, '.price-tag-manual');
+  assert.match(manual, /background:\s*#F5F3FF/, '手改价标签用浅紫罗兰底');
+  assert.match(manual, /color:\s*#6D28D9/, '手改价标签用紫罗兰字');
+  assert.match(wxssRule(wxss, '.price-origin-plain'), /color:\s*var\(--ink-3\)/, '库内默认原价保持浅灰纯字');
+  assert.equal(/background/.test(wxssRule(wxss, '.price-origin-plain')), false, '库内默认原价不加底框');
+});
+
+test('7.1-r3-3 moves the remember row above the price input and dodges the keyboard', async t => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const wxml = read('pages/agent/index.wxml').replace(/<!--[\s\S]*?-->/g, '');
+  const rememberIndex = wxml.indexOf('price-edit-remember');
+  const inputBoxIndex = wxml.indexOf('price-edit-input-box');
+  assert.ok(rememberIndex >= 0 && inputBoxIndex >= 0);
+  assert.ok(rememberIndex < inputBoxIndex, '记住熟客价勾选行必须排在单价输入框之前，避免键盘遮挡');
+
+  for (const handler of ['onPriceEditKeyboardHeight', 'onCustomerSheetKeyboardHeight']) {
+    assert.ok(wxml.includes(`bindkeyboardheightchange="${handler}"`), `缺少 ${handler} 键盘高度监听`);
+  }
+  const priceInput = /<input[^>]*price-edit-input[\s\S]*?\/>/.exec(wxml)[0];
+  assert.match(priceInput, /adjust-position="\{\{false\}\}"/, '改单价输入框禁止原生推页');
+  assert.match(priceInput, /cursor-spacing="28"/, '改单价输入框保留兜底间距');
+  const nameInput = /<input[^>]*sheet-name-input[\s\S]*?\/>/.exec(wxml)[0];
+  assert.match(nameInput, /adjust-position="\{\{false\}\}"/, '补店名输入框禁止原生推页');
+  assert.match(nameInput, /cursor-spacing="28"/, '补店名输入框保留兜底间距');
+  assert.ok(wxml.includes(`style="{{priceEditKeyboardHeight ? 'margin-bottom: ' + priceEditKeyboardHeight + 'px;' : ''}}"`));
+  assert.ok(wxml.includes(`style="{{customerSheetKeyboardHeight ? 'margin-bottom: ' + customerSheetKeyboardHeight + 'px;' : ''}}"`));
+  const wxss = read('pages/agent/index.wxss');
+  const keyboardPanel = wxssRule(wxss, '.sheet-panel.is-keyboard');
+  assert.match(keyboardPanel, /max-height:\s*calc\(100vh - 120rpx\)/, '键盘抬起时面板限高');
+  assert.match(keyboardPanel, /overflow-y:\s*auto/, '键盘抬起时面板可纵向滑动');
+
+  const deliveryWxml = read('pages/trip-delivery/index.wxml');
+  const inlinePrice = /<input[^>]*class="price-input num"[^>]*>/.exec(deliveryWxml)[0];
+  assert.match(inlinePrice, /cursor-spacing="120"/, '送货行内单价输入框要给下方收口按钮留出键盘空间');
+
+  const { page } = setup(t, order());
+  agentSession.token = token;
+  page.onPriceEditKeyboardHeight({ detail: { height: 268 } });
+  assert.equal(page.data.priceEditKeyboardHeight, 268);
+  page.onPriceEditBlur();
+  assert.equal(page.data.priceEditKeyboardHeight, 0, '输入框失焦后键盘避让归零');
+  page.onPriceEditKeyboardHeight({ detail: { height: 268 } });
+  page.closePriceEditSheet();
+  assert.equal(page.data.priceEditKeyboardHeight, 0, '关闭改单价弹窗后键盘避让归零');
+
+  page.onCustomerSheetKeyboardHeight({ detail: { height: 320 } });
+  assert.equal(page.data.customerSheetKeyboardHeight, 320);
+  page.closeCustomerSheet();
+  assert.equal(page.data.customerSheetKeyboardHeight, 0, '关闭补店名弹窗后键盘避让归零');
+  page.onCustomerSheetKeyboardHeight({ detail: {} });
+  assert.equal(page.data.customerSheetKeyboardHeight, 0, '异常事件回落到 0');
+  page.onPriceEditKeyboardHeight({ detail: { height: -12 } });
+  assert.equal(page.data.priceEditKeyboardHeight, 0, '负高度不写入页面');
+});
+
+test('7.1-r3-3 guards every btn-* flex:none class with an explicit width across delivery MVP pages', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pages = ['agent', 'trip-picking', 'trip-delivery', 'history', 'profile', 'customers'];
+  const violations = [];
+  for (const name of pages) {
+    const wxml = read(`pages/${name}/index.wxml`).replace(/<!--[\s\S]*?-->/g, '');
+    const wxss = read(`pages/${name}/index.wxss`);
+    const rules = [...wxss.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(match => ({ selector: match[1], body: match[2] }));
+    for (const tag of wxml.match(/<button\b[^>]*>/g) ?? []) {
+      const attribute = /class\s*=\s*["']([^"']*)["']/.exec(tag);
+      if (!attribute) continue;
+      const tokens = attribute[1].replace(/\{\{[\s\S]*?\}\}/g, ' ').trim().split(/\s+/).filter(Boolean);
+      if (!tokens.some(token => /^btn-(primary|secondary|ghost|danger-ghost)$/.test(token))) continue;
+      for (const token of tokens) {
+        if (!/^[A-Za-z_][\w-]*$/.test(token) || /^btn-/.test(token)) continue;
+        for (const rule of rules) {
+          if (!new RegExp(`\\.${escape(token)}(?![\\w-])`).test(rule.selector)) continue;
+          if (!/(?:^|[;{\s])flex:\s*none\s*;/.test(rule.body)) continue;
+          if (/(?:^|[;{\s])width\s*:/.test(rule.body)) continue;
+          violations.push(`${name}: .${token} 声明了 flex:none 但缺少显式 width`);
+        }
+      }
+    }
+  }
+  assert.deepEqual([...new Set(violations)], []);
+
+  const customersWxss = read('pages/customers/index.wxss');
+  assert.match(wxssRule(customersWxss, '.head-create'), /width:\s*auto/);
+  assert.match(wxssRule(customersWxss, '.head-create'), /white-space:\s*nowrap/);
+  assert.match(wxssRule(customersWxss, '.section-add'), /width:\s*auto/);
+  assert.match(wxssRule(customersWxss, '.section-add'), /white-space:\s*nowrap/);
 });

@@ -521,8 +521,9 @@ Page({
     priceGuideDismissed: false, showPriceGuide: false,
     editingLineId: '', lineEdit: { quantity: '', unit: '' } as LineEdit, lineEditError: '',
     priceEditSheet: null as PriceEditSheet | null, priceEditSheetRender: null as PriceEditSheet | null,
-    priceEditFocus: false,
+    priceEditFocus: false, priceEditKeyboardHeight: 0,
     customerSheet: null as CustomerSheet | null, customerSheetRender: null as CustomerSheet | null,
+    customerSheetKeyboardHeight: 0,
     inlineCustomerDrafts: {} as Record<string, string>,
   },
   draft: null as TripDraft | null,
@@ -724,7 +725,8 @@ Page({
       swipedLineId: '', undoDeleteBar: null,
       todoChecklist: [], todoTotalCount: 0, todoTurnId: '',
       editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '',
-      priceEditSheet: null, priceEditSheetRender: null, priceEditFocus: false });
+      priceEditSheet: null, priceEditSheetRender: null, priceEditFocus: false,
+      priceEditKeyboardHeight: 0, customerSheetKeyboardHeight: 0 });
     applyNavTitle('录单助手');
   },
 
@@ -889,11 +891,12 @@ Page({
         pendingMaterial: '', voiceRetry: false, inputMode: 'text', voiceCorrectionHint: '',
         orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
         orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false, activeJumpCustomerId: '', customerSheet: null, customerSheetRender: null,
+        customerSheetKeyboardHeight: 0,
         activePriceLineId: '', activePriceRow: null, activePriceIndex: -1, activePriceInput: '', quickPriceFocus: false,
         priceDrawerFilledCount: 0, quickPriceActionLabel: '下一项',
         expandedQuestions: {}, expandedChangeTurns: {},
         editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '',
-        priceEditSheet: null, priceEditSheetRender: null, priceEditFocus: false,
+        priceEditSheet: null, priceEditSheetRender: null, priceEditFocus: false, priceEditKeyboardHeight: 0,
         priceDrawerOpen: false, priceDrawerRows: [], priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '' } : {}),
       ...(prefill ? { text: `${target.name}：`, focusInput: !active, inputMode: 'text' } : { focusInput: false }) });
     await this.loadMemory(draft, draftConfirmed, generation, token);
@@ -1323,7 +1326,7 @@ Page({
 
   closeCustomerSheet(): void {
     if (this.customerSheetTimer !== null) clearTimeout(this.customerSheetTimer);
-    this.setData({ customerSheet: null });
+    this.setData({ customerSheet: null, customerSheetKeyboardHeight: 0 });
     if (!this.data.customerSheetRender) return;
     this.customerSheetTimer = setTimeout(() => {
       this.customerSheetTimer = null;
@@ -1414,7 +1417,7 @@ Page({
     if (this.priceSheetTimer !== null) clearTimeout(this.priceSheetTimer);
     if (this.priceEditFocusTimer !== null) clearTimeout(this.priceEditFocusTimer);
     this.priceEditFocusTimer = null;
-    this.setData({ priceEditSheet: null, priceEditFocus: false });
+    this.setData({ priceEditSheet: null, priceEditFocus: false, priceEditKeyboardHeight: 0 });
     if (!this.data.priceEditSheetRender) return;
     this.priceSheetTimer = setTimeout(() => {
       this.priceSheetTimer = null;
@@ -1435,7 +1438,17 @@ Page({
   },
 
   onPriceEditBlur() {
-    if (this.data.priceEditFocus) this.setData({ priceEditFocus: false });
+    this.setData({ priceEditFocus: false, priceEditKeyboardHeight: 0 });
+  },
+
+  onPriceEditKeyboardHeight(event: { detail?: { height?: number } }) {
+    const height = Math.max(0, Math.round(Number(event.detail?.height ?? 0)));
+    if (this.data.priceEditKeyboardHeight !== height) this.setData({ priceEditKeyboardHeight: height });
+  },
+
+  onCustomerSheetKeyboardHeight(event: { detail?: { height?: number } }) {
+    const height = Math.max(0, Math.round(Number(event.detail?.height ?? 0)));
+    if (this.data.customerSheetKeyboardHeight !== height) this.setData({ customerSheetKeyboardHeight: height });
   },
 
   togglePriceModalRemember() {

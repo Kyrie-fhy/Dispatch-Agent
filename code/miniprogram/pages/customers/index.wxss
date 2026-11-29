@@ -61,6 +61,8 @@
 }
 .head-create {
   flex: none;
+  width: auto;
+  white-space: nowrap;
   min-width: 200rpx;
   height: 80rpx;
   margin: 0;
@@ -243,6 +245,8 @@
 }
 .section-add {
   flex: none;
+  width: auto;
+  white-space: nowrap;
   min-width: 200rpx;
   height: 76rpx;
   margin: 0;

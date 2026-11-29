@@ -34,6 +34,7 @@ function sheetEditor() {
     paymentPreview: null as ReturnType<typeof settlementPreview> | null,
     payment: { amount: '', day: '', source: '' },
     fieldEdit: null as { id: string; receivedQuantity: string; price: string; rememberRegular?: boolean } | null,
+    deliveryPriceFocus: false,
     amendment: [] as ItemInput[],
     amendmentForm: [] as ReturnType<typeof formLines>,
     replacements: {} as Record<string, DeliveryMark>,
@@ -782,7 +783,7 @@ Page({
     if (!this.data.deliveryMvp || !sheet || !this.sheetReady() || sheet.reviewed) return;
     const line = sheet.lines.find(line => line.id === event.currentTarget.dataset.id);
     if (!line) return;
-    this.setData({ error: '', fieldEdit: { id: line.id, receivedQuantity: String(line.receivedQuantity),
+    this.setData({ error: '', deliveryPriceFocus: false, fieldEdit: { id: line.id, receivedQuantity: String(line.receivedQuantity),
       price: line.price ?? '', rememberRegular: false } });
   },
 
@@ -791,12 +792,12 @@ Page({
     if (!this.data.deliveryMvp || !sheet || !this.sheetReady() || sheet.reviewed) return;
     const id = event.currentTarget.dataset.id;
     if (this.data.fieldEdit?.id === id) {
-      this.setData({ fieldEdit: null, error: '' });
+      this.setData({ fieldEdit: null, deliveryPriceFocus: false, error: '' });
       return;
     }
     const line = sheet.lines.find(line => line.id === id);
     if (!line) return;
-    this.setData({ error: '', fieldEdit: { id: line.id, receivedQuantity: String(line.receivedQuantity),
+    this.setData({ error: '', deliveryPriceFocus: false, fieldEdit: { id: line.id, receivedQuantity: String(line.receivedQuantity),
       price: line.price ?? '', rememberRegular: false } });
   },
 
@@ -816,6 +817,20 @@ Page({
     const { field } = event.currentTarget.dataset;
     if (!this.data.fieldEdit || !this.sheetReady() || (field !== 'receivedQuantity' && field !== 'price')) return;
     this.setData({ fieldEdit: { ...this.data.fieldEdit, [field]: event.detail.value } });
+  },
+
+  onDeliveryPriceBlur() {
+    if (this.data.deliveryPriceFocus) this.setData({ deliveryPriceFocus: false });
+  },
+
+  clearDeliveryPrice() {
+    const fieldEdit = this.data.fieldEdit;
+    if (!fieldEdit || !this.sheetReady()) return;
+    this.setData({
+      fieldEdit: { ...fieldEdit, price: '', ...(fieldEdit.rememberRegular ? { rememberRegular: false } : {}) },
+      error: '',
+      deliveryPriceFocus: true,
+    });
   },
 
   toggleDeliveryRememberPrice() {
@@ -868,6 +883,7 @@ Page({
       if (missing) {
         this.setData({
           error: `「${missing.productLabel}」还缺单价，补完才能锁账`,
+          deliveryPriceFocus: false,
           fieldEdit: { id: missing.id, receivedQuantity: String(missing.receivedQuantity), price: '',
             rememberRegular: false },
         });

@@ -235,6 +235,18 @@ page {
 .change-list { display: flex; flex-direction: column; gap: 6rpx; }
 .change-item { font-size: 30rpx; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
 .delta-state { font-size: 28rpx; line-height: 1.45; color: var(--ink-3); }
+.delta-collapse-btn {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  min-height: 64rpx;
+  padding: 0 4rpx;
+  border-radius: var(--radius-sm);
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.delta-collapse-btn:active { background: var(--canvas-sub); }
+.delta-collapse-close { justify-content: center; }
+.delta-collapse-text { font-size: 26rpx; color: var(--ink-3); }
 .delta-foot {
   display: flex;
   align-items: center;
@@ -748,7 +760,7 @@ page {
   min-height: 76rpx;
   max-height: 160rpx;
   margin: 0;
-  padding: 15rpx 8rpx;
+  padding: 16rpx 8rpx;
   background: transparent;
   font-size: 32rpx;
   line-height: 44rpx;
@@ -1379,6 +1391,9 @@ page {
 }
 .price-guide-text { flex: 1; min-width: 0; color: var(--ink-2); font-size: 28rpx; line-height: 1.5; }
 .price-guide-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
   min-width: 120rpx;
   height: 72rpx;
@@ -1484,6 +1499,9 @@ page {
 }
 .price-edit-catalog-text { flex: 1; min-width: 0; color: var(--ink-2); font-size: 28rpx; line-height: 1.45; }
 .price-edit-restore {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
   min-width: 160rpx;
   height: 72rpx;
@@ -1532,6 +1550,52 @@ page {
 .price-edit-actions { display: flex; gap: 16rpx; }
 .price-edit-actions .card-btn-ghost { flex: 1 1 0; min-width: 0; height: 88rpx; }
 .price-edit-actions .order-sheet-primary { flex: 1 1 0; height: 88rpx; }
+
+/* ---- 7.1-polish-2A 价格输入框内嵌一键清除 ---- */
+.price-input-box {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.price-input-box > .price-edit-input {
+  width: 100%;
+  padding-right: 84rpx;
+}
+.price-input-box > .quick-price-input {
+  width: 100%;
+  padding-right: 76rpx;
+}
+.input-clear-btn {
+  position: absolute;
+  top: 50%;
+  right: 10rpx;
+  z-index: 2;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 64rpx;
+  height: 64rpx;
+  border-radius: 50%;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+.input-clear-btn:active { background: var(--canvas-sub); }
+.input-clear-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 36rpx;
+  height: 36rpx;
+  background: var(--canvas-sub);
+  border-radius: 50%;
+  color: var(--ink-3);
+  font-size: 28rpx;
+  font-weight: 600;
+  line-height: 1;
+}
 
 /* ---- 7.1-5 填价抽屉同屏语音 + 一键清空与左滑删除 ---- */
 .sheet-clear-btn {
@@ -1618,7 +1682,7 @@ page {
   flex-direction: column;
   gap: 10rpx;
   margin: 0 var(--page-x) 12rpx;
-  padding: 14rpx 16rpx;
+  padding: 16rpx 16rpx 22rpx;
   background: var(--surface);
   border: 1rpx solid var(--primary);
   border-radius: var(--radius-md);
@@ -1629,6 +1693,9 @@ page {
 .quick-price-title { flex: 1; min-width: 0; color: var(--ink); font-size: 30rpx; font-weight: 650; line-height: 1.35; overflow-wrap: anywhere; }
 .quick-price-qty { flex: none; color: var(--ink-2); font-size: 28rpx; }
 .quick-price-close {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
   height: 56rpx;
   margin: 0;
@@ -1660,6 +1727,7 @@ page {
   overflow-wrap: anywhere;
 }
 .quick-price-input-row { display: flex; align-items: center; gap: 12rpx; }
+.quick-price-input-box { flex: 1; min-width: 0; }
 .quick-price-input { flex: 1; min-width: 0; width: auto; }
 .quick-price-next {
   display: flex;

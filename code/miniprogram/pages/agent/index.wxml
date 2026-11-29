@@ -94,7 +94,7 @@
       <text class="gate-title">首次使用请输入开通码</text>
       <text class="gate-desc">请输入管理员发来的开通码（如 DZ-XXXX-XXXX），绑定一次后以后直接微信登录</text>
       <input class="gate-input num" value="{{activationCode}}" maxlength="40" placeholder="输入开通码"
-        placeholder-class="gate-placeholder" focus="{{true}}" disabled="{{busy}}"
+        placeholder-class="gate-placeholder" focus="{{true}}" disabled="{{busy}}" cursor-spacing="28"
         bindinput="onActivationInput" bindconfirm="submitActivation" />
       <text wx:if="{{error}}" class="gate-error">{{error}}</text>
       <button class="btn-primary gate-btn" loading="{{busy}}" disabled="{{busy}}" bindtap="submitActivation">确认开通</button>
@@ -153,7 +153,7 @@
           <view class="trip-pill-actions">
             <button wx:if="{{deliverySummary && deliverySummary.allDelivered}}" class="pill-btn pill-btn-primary"
               bindtap="nextTrip">开始下一趟</button>
-            <button wx:else class="pill-btn pill-btn-soft" bindtap="openDelivery">送货单 ›</button>
+            <button wx:else class="pill-btn pill-btn-primary" bindtap="openDelivery">送货单 ›</button>
           </view>
         </block>
       </view>
@@ -191,7 +191,7 @@
             <text class="card-title">已切换为送货助手</text>
             <text class="starter-hint">直接说话改少收、补单价，或问还剩哪几家没送。</text>
             <view class="starter-actions">
-              <button class="card-btn-secondary" bindtap="openDelivery" disabled="{{busy}}">去送货单</button>
+              <button class="{{deliverySummary && deliverySummary.allDelivered ? 'card-btn-secondary' : 'card-btn-primary'}}" bindtap="openDelivery" disabled="{{busy}}">去送货单</button>
               <button class="card-btn-ghost" bindtap="showPickingList" disabled="{{busy}}">看冷库取货单</button>
               <button class="{{deliverySummary && deliverySummary.allDelivered ? 'card-btn-primary' : 'card-btn-ghost'}}"
                 bindtap="nextTrip" disabled="{{busy || polling}}">开始下一趟</button>
@@ -231,10 +231,20 @@
               <text class="running-text">{{turn.runningStepText}}</text>
             </view>
             <view wx:if="{{turn.showChangeList && turn.status !== 'running'}}" class="delta-card">
-              <view class="change-list">
-                <text wx:if="{{turn.undone}}" class="delta-state">这一步已撤回 · 改动未生效</text>
-                <text wx:for="{{turn.changes}}" wx:key="*this" class="change-item num">{{item}}</text>
+              <view wx:if="{{turn.collapsibleChanges && !expandedChangeTurns[turn.id]}}" class="delta-collapse-btn"
+                data-turn="{{turn.id}}" bindtap="toggleTurnChanges">
+                <text class="delta-collapse-text">本轮录单明细（共 {{turn.changes.length}} 条 · 展开）</text>
               </view>
+              <block wx:else>
+                <view class="change-list">
+                  <text wx:if="{{turn.undone}}" class="delta-state">这一步已撤回 · 改动未生效</text>
+                  <text wx:for="{{turn.changes}}" wx:key="*this" class="change-item num">{{item}}</text>
+                </view>
+                <view wx:if="{{turn.collapsibleChanges}}" class="delta-collapse-btn delta-collapse-close"
+                  data-turn="{{turn.id}}" bindtap="toggleTurnChanges">
+                  <text class="delta-collapse-text">收起明细</text>
+                </view>
+              </block>
               <view wx:if="{{!turn.undone && !confirmed}}" class="delta-foot">
                 <text class="delta-link" data-tab="all" bindtap="openOrderSheet">已汇总进顶部「单据本」 ›</text>
                 <button wx:if="{{turn.canUndo}}" class="delta-undo" disabled="{{busy || polling}}"
@@ -328,7 +338,7 @@
                 </view>
                 <view class="inline-customer-line">
                   <input class="inline-customer-input" value="{{inlineCustomerDrafts[unnamed.id]}}" placeholder="输入客户店名"
-                    confirm-type="done" data-customer="{{unnamed.id}}" bindinput="editInlineCustomerName"
+                    confirm-type="done" cursor-spacing="28" data-customer="{{unnamed.id}}" bindinput="editInlineCustomerName"
                     bindconfirm="saveInlineCustomerName" />
                   <button class="inline-customer-save" aria-label="保存店名" disabled="{{busy || polling}}"
                     data-customer="{{unnamed.id}}" bindtap="saveInlineCustomerName">
@@ -432,7 +442,7 @@
                   <button class="card-btn-ghost" bindtap="nextTrip" disabled="{{busy || polling}}">开始下一趟</button>
                 </block>
                 <block wx:else>
-                  <button class="card-btn-secondary" bindtap="openDelivery" disabled="{{busy}}">去送货单</button>
+                  <button class="card-btn-primary" bindtap="openDelivery" disabled="{{busy}}">去送货单</button>
                   <button class="card-btn-ghost" bindtap="nextTrip" disabled="{{busy || polling}}">开始下一趟</button>
                 </block>
               </view>
@@ -556,9 +566,9 @@
                 <view wx:if="{{editingLineId === line.id}}" class="line-edit">
                   <view class="line-edit-fields">
                     <input class="line-edit-input num" type="number" value="{{lineEdit.quantity}}" placeholder="数量"
-                      data-field="quantity" bindinput="editLineField" />
+                      cursor-spacing="28" data-field="quantity" bindinput="editLineField" />
                     <input class="line-edit-input" value="{{lineEdit.unit}}" placeholder="单位（如 袋）"
-                      data-field="unit" bindinput="editLineField" />
+                      cursor-spacing="28" data-field="unit" bindinput="editLineField" />
                   </view>
                   <text wx:if="{{lineEditError}}" class="line-edit-error">{{lineEditError}}</text>
                   <view class="line-edit-actions">
@@ -621,9 +631,9 @@
               <button class="card-btn-ghost drawer-spec-toggle" data-line="{{row.lineId}}" bindtap="toggleDrawerSpec">{{row.showSpec ? '收起单位/规格' : '改单位/规格'}}</button>
               <view wx:if="{{row.showSpec}}" class="drawer-spec">
                 <input class="drawer-field-input" value="{{row.inputUnit}}" placeholder="单位（如 箱）"
-                  data-line="{{row.lineId}}" data-field="unit" bindinput="editPriceDrawerField" />
+                  cursor-spacing="28" data-line="{{row.lineId}}" data-field="unit" bindinput="editPriceDrawerField" />
                 <input class="drawer-field-input" value="{{row.inputSpecification}}" placeholder="规格（如 1kg）"
-                  data-line="{{row.lineId}}" data-field="specification" bindinput="editPriceDrawerField" />
+                  cursor-spacing="28" data-line="{{row.lineId}}" data-field="specification" bindinput="editPriceDrawerField" />
               </view>
             </view>
           </block>
@@ -666,7 +676,7 @@
           <button class="undo-delete-btn" disabled="{{busy || polling}}" bindtap="undoDeleteLine">撤销</button>
         </view>
 
-        <view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'pending' && priceDrawerRows.length}}" class="batch-voice-bar">
+        <view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'pending' && priceDrawerRows.length && !activePriceRow}}" class="batch-voice-bar">
           <view class="batch-voice-main">
             <view wx:if="{{drawerVoiceTarget === 'batch' && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音')}}"
               class="recording-dot" />
@@ -694,17 +704,24 @@
               data-line="{{activePriceRow.lineId}}" data-value="{{btn.value}}" bindtap="applyRefPrice">{{btn.label}}</button>
           </view>
           <view class="quick-price-input-row">
-            <input class="drawer-price-input num quick-price-input" type="digit" confirm-type="next"
-              focus="{{quickPriceFocus}}" value="{{activePriceInput}}" placeholder="输入单价（元）"
-              data-line="{{activePriceRow.lineId}}" bindinput="editPriceDrawerPrice" bindconfirm="confirmAndNextPriceRow" />
-            <button class="quick-price-next" disabled="{{busy || polling}}" bindtap="confirmAndNextPriceRow">{{activePriceIndex + 1 < priceDrawerRows.length ? '下一项' : '完成'}}</button>
+            <view class="price-input-box quick-price-input-box">
+              <input class="drawer-price-input num quick-price-input" type="digit" confirm-type="next"
+                cursor-spacing="32"
+                focus="{{quickPriceFocus}}" value="{{activePriceInput}}" placeholder="输入单价（元）"
+                data-line="{{activePriceRow.lineId}}" bindinput="editPriceDrawerPrice" bindblur="onQuickPriceBlur"
+                bindconfirm="confirmAndNextPriceRow" />
+              <view wx:if="{{activePriceInput}}" class="input-clear-btn" aria-label="清空单价" catchtap="clearQuickPriceInput">
+                <text class="input-clear-icon">×</text>
+              </view>
+            </view>
+            <button class="quick-price-next" disabled="{{busy || polling}}" bindtap="confirmAndNextPriceRow">{{quickPriceActionLabel}}</button>
           </view>
         </view>
 
         <view class="order-sheet-foot">
           <block wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'pending' && priceDrawerDirty}}">
             <button class="card-btn-ghost order-sheet-secondary" bindtap="requestCloseOrderSheet">取消</button>
-            <button class="order-sheet-primary" disabled="{{busy}}" bindtap="savePriceDrawer">保存价格</button>
+            <button class="order-sheet-primary" disabled="{{busy}}" bindtap="savePriceDrawer">{{priceDrawerFilledCount > 0 ? '保存已填价格（' + priceDrawerFilledCount + ' 项）' : '保存价格'}}</button>
           </block>
           <block wx:elif="{{orderSheetStep === 'list'}}">
             <button class="card-btn-ghost order-sheet-secondary" bindtap="continueWithAgent">继续跟助手说</button>
@@ -740,7 +757,7 @@
           <text class="unnamed-items-summary">{{customerSheetRender.itemsSummary}}</text>
         </view>
         <input class="drawer-price-input sheet-name-input" value="{{customerSheet ? customerSheet.value : customerSheetRender.value}}" placeholder="输入客户店名"
-          confirm-type="done" data-customer="{{customerSheetRender.id}}" bindinput="editSheetCustomerName"
+          confirm-type="done" cursor-spacing="28" data-customer="{{customerSheetRender.id}}" bindinput="editSheetCustomerName"
           bindconfirm="saveCustomerSheet" />
         <view wx:if="{{quickCustomers.length}}" class="quick-customers">
           <text class="quick-customers-label">点选常用熟客</text>
@@ -773,8 +790,15 @@
           <text class="price-edit-catalog-text num">货品库挂牌原价：{{priceEditSheetRender.catalogPriceText}}</text>
           <button class="price-edit-restore" bindtap="restoreCatalogPriceInSheet">恢复原价</button>
         </view>
-        <input class="price-edit-input num" type="digit" placeholder="输入单价（元）"
-          value="{{priceEditSheet ? priceEditSheet.price : priceEditSheetRender.price}}" bindinput="editPriceModalInput" />
+        <view class="price-input-box price-edit-input-box">
+          <input class="price-edit-input num" type="digit" placeholder="输入单价（元）"
+            cursor-spacing="28" confirm-type="done" focus="{{priceEditFocus}}"
+            value="{{priceEditSheet ? priceEditSheet.price : priceEditSheetRender.price}}"
+            bindinput="editPriceModalInput" bindconfirm="savePriceEditSheet" bindblur="onPriceEditBlur" />
+          <view wx:if="{{priceEditSheet && priceEditSheet.price}}" class="input-clear-btn" aria-label="清空单价" catchtap="clearPriceEditInput">
+            <text class="input-clear-icon">×</text>
+          </view>
+        </view>
         <view wx:if="{{priceEditSheetRender.partyId}}" class="price-edit-remember" bindtap="togglePriceModalRemember">
           <view class="choice-check {{priceEditSheet && priceEditSheet.remember ? 'checked' : ''}}">{{priceEditSheet && priceEditSheet.remember ? '✓' : ''}}</view>
           <text class="price-edit-remember-text">记住为「{{priceEditSheetRender.customerName}}」的熟客价</text>
@@ -868,7 +892,7 @@
         </button>
         <textarea wx:if="{{inputMode === 'text'}}" class="dock-input" value="{{text}}" maxlength="{{textOrderLimit}}" auto-height
           show-confirm-bar="{{false}}" focus="{{focusInput && !busy}}"
-          placeholder="{{confirmed ? '说哪家少收、补单价，或问还剩哪几家…' : '发截图、语音或打字记单…'}}" disabled="{{busy}}" bindinput="editText" />
+          placeholder="{{confirmed ? '说少收、补价或查进度…' : '发截图、语音或打字记单…'}}" disabled="{{busy}}" bindinput="editText" />
         <view wx:else class="voice-wrap">
           <view class="voice-pad {{voicePhase === '录音中' ? 'recording' : ''}}" bindtap="voiceTap">
             <image class="voice-icon" src="{{voicePhase === '录音中' ? '/pages/agent/icons/stop.svg' : '/pages/agent/icons/mic.svg'}}" />

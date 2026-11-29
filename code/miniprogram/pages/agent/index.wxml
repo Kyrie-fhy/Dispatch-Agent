@@ -471,6 +471,18 @@
           </view>
         </view>
 
+        <scroll-view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'all' && draftSummary && draftSummary.customers.length >= 2}}"
+          scroll-x class="sheet-jump-bar" enable-flex="{{true}}">
+          <view class="sheet-jump-list">
+            <view wx:for="{{draftSummary.customers}}" wx:for-item="customer" wx:key="id"
+              class="sheet-jump-chip {{activeJumpCustomerId === customer.id ? 'is-active' : ''}} {{customer.allPending ? 'is-pending' : ''}}"
+              data-customer="{{customer.id}}" bindtap="jumpToSheetCustomer">
+              <text class="sheet-jump-name">{{customer.name}}</text>
+              <text class="sheet-jump-amount num">{{customer.shortTotalLabel}}</text>
+            </view>
+          </view>
+        </scroll-view>
+
         <scroll-view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'all'}}" scroll-y class="order-sheet-body"
           scroll-top="{{orderSheetScrollTop}}" scroll-into-view="{{orderSheetFocusId}}">
           <view wx:if="{{showPriceGuide}}" class="price-guide">
@@ -483,42 +495,62 @@
             <button class="card-btn-ghost sheet-adopt-all" disabled="{{busy || polling}}" bindtap="adoptAll">全部沿用</button>
           </view>
           <view wx:if="{{draftSummary}}" class="sheet-body-inner">
-            <view wx:for="{{draftSummary.customers}}" wx:for-item="customer" wx:key="id" class="sheet-customer">
-              <view wx:if="{{customer.unnamed}}" class="customer-entry" data-customer="{{customer.id}}" bindtap="openCustomerSheet">
-                <text class="card-title customer-entry-name">未命名客户</text>
-                <text class="customer-entry-hint">去填店名 ›</text>
+            <view wx:for="{{draftSummary.customers}}" wx:for-item="customer" wx:key="id" class="sheet-customer"
+              id="{{customer.anchorId}}">
+              <view class="sheet-customer-head">
+                <view wx:if="{{customer.unnamed}}" class="customer-entry" data-customer="{{customer.id}}" bindtap="openCustomerSheet">
+                  <view class="sheet-customer-title-col">
+                    <text class="card-title customer-entry-name">未命名客户</text>
+                    <text class="sheet-customer-count">共 {{customer.lineCount}} 样</text>
+                  </view>
+                  <text class="customer-entry-hint">去填店名 ›</text>
+                </view>
+                <view wx:else class="sheet-customer-title-col">
+                  <text class="card-title sheet-customer-name">{{customer.name}}</text>
+                  <text class="sheet-customer-count">共 {{customer.lineCount}} 样</text>
+                </view>
+                <view class="sheet-customer-total-col">
+                  <text class="sheet-customer-total num {{customer.allPending ? 'pending-price' : ''}}">{{customer.knownTotalLabel}}</text>
+                  <text wx:if="{{customer.noteText}}" class="sheet-customer-note num">{{customer.noteText}}</text>
+                </view>
               </view>
-              <text wx:else class="card-title sheet-customer-name">{{customer.name}}</text>
+              <view class="sheet-customer-lines">
               <view wx:for="{{customer.lines}}" wx:for-item="line" wx:key="id" class="swipe-row">
-                <view class="swipe-delete" data-customer="{{line.draftCustomerId}}" data-line="{{line.id}}"
-                  bindtap="deleteDraftLine">删除</view>
+                <view class="swipe-delete {{swipedLineId === line.id ? 'is-visible' : ''}}"
+                  data-customer="{{line.draftCustomerId}}" data-line="{{line.id}}" bindtap="deleteDraftLine">删除</view>
                 <view class="swipe-content draft-line" id="dl-{{line.id}}"
                   style="transform: translateX({{swipedLineId === line.id ? '-140rpx' : '0'}});"
                   data-line="{{line.id}}" bindtouchstart="onLineTouchStart" bindtouchmove="onLineTouchMove"
                   bindtouchend="onLineTouchEnd" bindtouchcancel="onLineTouchEnd" bindtap="collapseSwipe">
-                <view class="line-row">
-                  <view class="line-primary">
-                    <text class="line-name">{{line.nameOnly}}</text>
-                    <text class="line-qty num">{{line.quantity}} {{line.unit}}</text>
+                <view class="draft-line-grid">
+                  <view class="draft-line-left">
+                    <view class="draft-line-title">
+                      <text class="line-name">{{line.nameOnly}}</text>
+                      <text class="line-qty-badge num">{{line.quantity}}{{line.unit ? ' ' + line.unit : ''}}</text>
+                    </view>
+                    <text wx:if="{{line.secondaryText}}" class="line-meta">{{line.secondaryText}}</text>
+                    <view wx:if="{{line.unitMissing || line.quantityMissing || line.discontinued}}" class="line-status-tags">
+                      <text wx:if="{{line.unitMissing}}" class="todo-tag" data-line="{{line.id}}" bindtap="openLineEditor">缺单位</text>
+                      <text wx:if="{{line.quantityMissing}}" class="todo-tag" data-line="{{line.id}}" bindtap="openLineEditor">缺数量</text>
+                      <text wx:if="{{line.discontinued}}" class="warn-tag">已下架</text>
+                    </view>
                   </view>
-                  <text wx:if="{{line.pending}}" class="line-price num pending-price price-entry"
-                    data-tab="pending" data-line="{{line.id}}" bindtap="openOrderSheet">{{line.price}} ›</text>
-                  <view wx:else class="line-price-wrap">
-                    <view class="price-tap price-tap-pill" data-line="{{line.id}}" data-customer="{{line.draftCustomerId}}"
+                  <view class="draft-line-right">
+                    <view wx:if="{{line.pending}}" class="price-pending-pill price-entry num"
+                      data-tab="pending" data-line="{{line.id}}" bindtap="openOrderSheet">
+                      <text class="price-pending-text">{{line.price}} ›</text>
+                    </view>
+                    <view wx:else class="price-tap price-tap-pill" data-line="{{line.id}}" data-customer="{{line.draftCustomerId}}"
                       bindtap="openPriceEditSheet">
                       <text class="price-tap-value num">{{line.price}}</text>
                       <text class="price-tap-edit">改</text>
                     </view>
-                    <text wx:if="{{line.showStrikeOriginal}}" class="line-original num">{{line.catalogPriceLabel}}</text>
-                  </view>
-                </view>
-                <view wx:if="{{line.secondaryText || line.priceSourceLabel || line.discontinued || line.unitMissing || line.quantityMissing}}" class="line-secondary">
-                  <text class="line-meta">{{line.secondaryText}}</text>
-                  <view class="line-tags">
-                    <text wx:if="{{line.priceSourceLabel}}" class="price-tag {{line.priceTagClass}}">{{line.priceSourceLabel}}</text>
-                    <text wx:if="{{line.unitMissing}}" class="todo-tag" data-line="{{line.id}}" bindtap="openLineEditor">缺单位</text>
-                    <text wx:if="{{line.quantityMissing}}" class="todo-tag" data-line="{{line.id}}" bindtap="openLineEditor">缺数量</text>
-                    <text wx:if="{{line.discontinued}}" class="warn-tag">已下架</text>
+                    <view wx:if="{{line.showSourceBadge || line.showStrikeOriginal}}" class="price-meta-row">
+                      <text wx:if="{{line.showSourceBadge}}" class="price-tag {{line.priceTagClass}}">{{line.priceSourceLabel}}</text>
+                      <text wx:if="{{line.showStrikeOriginal}}" class="line-original num">{{line.shortOriginalLabel}}</text>
+                    </view>
+                    <text wx:elif="{{line.showOriginText}}" class="price-origin-plain">{{line.priceSourceLabel}}</text>
+                    <text wx:if="{{line.subtotalLabel}}" class="line-subtotal num">{{line.subtotalLabel}}</text>
                   </view>
                 </view>
                 <view wx:if="{{editingLineId === line.id}}" class="line-edit">
@@ -544,6 +576,11 @@
                   </view>
                 </view>
                 </view>
+              </view>
+              </view>
+              <view wx:if="{{customer.showFootSubtotal}}" class="sheet-customer-foot">
+                <text class="sheet-customer-foot-label">本店小计（{{customer.lineCount}} 样）</text>
+                <text class="sheet-customer-foot-amount num {{customer.allPending ? 'pending-price' : ''}}">{{customer.knownTotalLabel}}</text>
               </view>
             </view>
           </view>

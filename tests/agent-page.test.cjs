@@ -5183,3 +5183,192 @@ test('7.1 Round 2 P0-2 surfaces persistent image conflicts, blocks preview, and 
   assert.equal(page.data.draftSummary.pendingConflicts.length, 0);
   assert.equal(page.data.draftSummary.customers[0].lines[0].quantity, '3');
 });
+
+// ---- 7.1-polish-1 订单本单店汇总、双栏网格与门店快跳条 ----
+
+test('7.1-polish-1 computes per-shop totals, notes and foot subtotals for four shop shapes', async t => {
+  const draft = order();
+  const base = { ...draft.customers[0].items[0], brand: '', specification: '', priceSource: null,
+    catalogStatus: null, priceHint: null };
+  const item = (id, product, quantity, unit, price) => ({ ...base, id, product, quantity, unit, price });
+  draft.customers = [
+    { id: 'cust-full', customer: '全定价店', items: [
+      item('f1', '水饺', '2', '箱', '82'),
+      item('f2', '烧卖', '1', '箱', '30'),
+      item('f3', '虾丸', '5', '盒', '8'),
+      item('f4', '鱼饼', '3', '袋', '12.5'),
+    ] },
+    { id: 'cust-part', customer: '部分待填店', items: [
+      item('p1', '牛肉', '2', '斤', '40'),
+      item('p2', '羊肉', '3', '斤', '35'),
+      item('p3', '鸡翅', '1', '袋', null),
+    ] },
+    { id: 'cust-pending', customer: '全待填店', items: [
+      item('a1', '鲈鱼', '2', '条', null),
+      item('a2', '黄鱼', '1', '箱', null),
+    ] },
+    { id: 'cust-missing', customer: '缺数量店', items: [
+      item('m1', '鸭血', '2', '盒', '15'),
+      item('m2', '豆腐', '', '盒', '8'),
+      item('m3', '豆皮', '', '盒', '7'),
+    ] },
+  ];
+  const { page, setDraft } = setup(t, order());
+  setDraft(draft);
+  await page.onShow();
+  await page.login();
+
+  const shops = page.data.draftSummary.customers;
+  assert.deepEqual(shops.map(shop => shop.id), ['cust-full', 'cust-part', 'cust-pending', 'cust-missing']);
+
+  const full = shops[0];
+  assert.equal(full.anchorId, 'sc-cust-full');
+  assert.equal(full.lineCount, 4);
+  assert.equal(full.knownTotalCents, 27150);
+  assert.equal(full.knownTotalLabel, '¥271.50');
+  assert.equal(full.shortTotalLabel, '¥271.50');
+  assert.equal(full.hasKnownAmount, true);
+  assert.equal(full.pendingCount, 0);
+  assert.equal(full.missingQtyCount, 0);
+  assert.equal(full.allPending, false);
+  assert.equal(full.noteText, '');
+  assert.equal(full.showFootSubtotal, true);
+
+  const part = shops[1];
+  assert.equal(part.knownTotalCents, 18500);
+  assert.equal(part.knownTotalLabel, '¥185.00');
+  assert.equal(part.shortTotalLabel, '¥185', '已算整元金额顶部胶囊去掉 .00');
+  assert.equal(part.pendingCount, 1);
+  assert.equal(part.allPending, false);
+  assert.equal(part.noteText, '含 1 样待填价');
+  assert.equal(part.showFootSubtotal, false, '不足 4 样不显示底脚小计');
+
+  const pending = shops[2];
+  assert.equal(pending.knownTotalCents, 0);
+  assert.equal(pending.knownTotalLabel, '待填价', '全店待填价诚实显示待填价，不显示 ¥0.00');
+  assert.equal(pending.shortTotalLabel, '待填');
+  assert.equal(pending.hasKnownAmount, false);
+  assert.equal(pending.allPending, true);
+  assert.equal(pending.noteText, '');
+  assert.equal(pending.showFootSubtotal, false);
+
+  const missing = shops[3];
+  assert.equal(missing.knownTotalCents, 3000);
+  assert.equal(missing.knownTotalLabel, '¥30.00');
+  assert.equal(missing.shortTotalLabel, '¥30');
+  assert.equal(missing.pendingCount, 0);
+  assert.equal(missing.missingQtyCount, 2);
+  assert.equal(missing.allPending, false);
+  assert.equal(missing.noteText, '含 2 样缺数量未计入');
+  assert.equal(missing.showFootSubtotal, false);
+});
+
+test('7.1-polish-1 aligns two decimals, adds 1A line subtotals and quiets 2A source labels', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  const base = { ...customer.items[0], brand: '', specification: '', priceSource: null,
+    catalogStatus: null, priceHint: null };
+  customer.items = [
+    { ...base, id: 'line-int', product: '水饺', quantity: '2', unit: '箱', price: '22', priceSource: 'manual' },
+    { ...base, id: 'line-sub', product: '虾丸', quantity: '5', unit: '盒', price: '8' },
+    { ...base, id: 'line-one', product: '鱼饼', quantity: '1', unit: '袋', price: '8' },
+    { ...base, id: 'line-catalog', product: '豆腐', quantity: '1', unit: '盒', price: '6', priceSource: 'catalog' },
+    { ...base, id: 'line-regular', product: '牛肉', quantity: '2', unit: '斤', price: '175', priceSource: 'customer_price' },
+    { ...base, id: 'line-manual', product: '羊肉', quantity: '1', unit: '斤', price: '42', priceSource: 'manual' },
+  ];
+  const { page, handle } = setup(t, draft);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({ draftId: draft.id, revision: draft.revision, confirmed: false, customers: [], mentions: [], prices: [],
+        catalogChoices: [], catalogPrices: [
+          { draftCustomerId: customer.id, lineId: 'line-catalog', variantId: 'v-tofu', priceCents: 600, unit: '盒', status: 'active' },
+          { draftCustomerId: customer.id, lineId: 'line-regular', variantId: 'v-beef', priceCents: 19000, unit: '斤', status: 'active' },
+          { draftCustomerId: customer.id, lineId: 'line-manual', variantId: 'v-lamb', priceCents: 3800, unit: '斤', status: 'active' },
+        ] });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+
+  const lines = page.data.draftSummary.customers[0].lines;
+  const byId = id => lines.find(line => line.id === id);
+  assert.equal(byId('line-int').price, '¥22.00', '手填整数单价补齐两位小数');
+  assert.equal(byId('line-sub').price, '¥8.00');
+  assert.equal(byId('line-sub').subtotalCents, 4000);
+  assert.equal(byId('line-sub').subtotalLabel, '小计 ¥40.00');
+  assert.equal(byId('line-one').subtotalCents, null, '数量为 1 时不重复展示行小计');
+  assert.equal(byId('line-one').subtotalLabel, '');
+
+  assert.equal(byId('line-catalog').showOriginText, true);
+  assert.equal(byId('line-catalog').showSourceBadge, false);
+  assert.equal(byId('line-catalog').priceSourceLabel, '原价');
+  assert.equal(byId('line-regular').showSourceBadge, true);
+  assert.equal(byId('line-regular').showOriginText, false);
+  assert.equal(byId('line-regular').showStrikeOriginal, true);
+  assert.equal(byId('line-regular').shortOriginalLabel, '原¥190.00');
+  assert.equal(byId('line-regular').priceTagClass, 'price-tag-history');
+  assert.equal(byId('line-manual').showSourceBadge, true);
+  assert.equal(byId('line-manual').showOriginText, false);
+  assert.equal(byId('line-manual').shortOriginalLabel, '原¥38.00', '手改价偏离库内原价时同样可展示划线原价');
+});
+
+test('7.1-polish-1 jumps between shops and keeps the new order-book frame in the build', async t => {
+  const draft = order();
+  const base = { ...draft.customers[0].items[0], brand: '', specification: '', priceSource: null,
+    catalogStatus: null, priceHint: null };
+  const item = (id, product, quantity, price) => ({ ...base, id, product, quantity, unit: '箱', price });
+  draft.customers = [
+    { id: 'shop-a', customer: '甲店', items: [item('a1', '水饺', '2', '82'), item('a2', '烧卖', '1', '30')] },
+    { id: 'shop-b', customer: '乙店', items: [item('b1', '虾丸', '3', '8'), item('b2', '鱼饼', '1', '12')] },
+  ];
+  const { page } = setup(t, draft);
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(page.data.activeJumpCustomerId, '');
+
+  page.jumpToSheetCustomer(tap({ customer: 'shop-b' }));
+  assert.equal(page.data.orderSheetFocusId, 'sc-shop-b');
+  assert.equal(page.data.activeJumpCustomerId, 'shop-b');
+  page.jumpToSheetCustomer(tap({ customer: 'shop-b' }));
+  assert.equal(page.data.orderSheetFocusId, 'sc-shop-b', '重复点同一家店仍保持锚点定位');
+  assert.equal(page.data.activeJumpCustomerId, 'shop-b');
+
+  page.jumpToSheetCustomer(tap({}));
+  assert.equal(page.data.activeJumpCustomerId, 'shop-b', '空 customer 不改动定位');
+
+  page.switchOrderSheetTab(tap({ tab: 'pending' }));
+  assert.equal(page.data.activeJumpCustomerId, '');
+  page.switchOrderSheetTab(tap({ tab: 'all' }));
+  page.jumpToSheetCustomer(tap({ customer: 'shop-a' }));
+  page.closeOrderSheet();
+  assert.equal(page.data.activeJumpCustomerId, '');
+
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const wxml = read('pages/agent/index.wxml');
+  const wxss = read('pages/agent/index.wxss');
+  assert.ok(wxml.includes("orderSheetStep === 'list' && orderSheetTab === 'all' && draftSummary && draftSummary.customers.length >= 2"),
+    '快跳条仅在全部明细且至少两家门店时渲染');
+  assert.ok(wxml.includes('sheet-jump-bar'));
+  assert.ok(wxml.includes('jumpToSheetCustomer'));
+  assert.ok(wxml.includes('sheet-customer-foot'));
+  assert.ok(wxml.includes('draft-line-grid'));
+  assert.ok(wxml.includes('price-pending-pill'));
+  assert.ok(wxml.includes('price-origin-plain'));
+  assert.ok(wxml.includes('line-subtotal'));
+  assert.ok(wxml.includes('customer.anchorId'));
+  assert.ok(wxss.includes('.sheet-jump-bar'));
+  assert.ok(wxss.includes('.sheet-customer-foot'));
+  assert.ok(wxss.includes('.draft-line-grid'));
+  assert.ok(wxss.includes('.price-pending-pill'));
+  assert.ok(wxss.includes('.price-origin-plain'));
+  assert.ok(wxss.includes('.line-subtotal'));
+  assert.ok(wxml.includes('sheet-customer-lines'), '货品行独立容器防止与底脚小计出现双分割线');
+  assert.match(wxss, /\.sheet-customer-total\.pending-price \{ color: var\(--warning\); \}/, '全店待填价保持琥珀色不被墨绿覆盖');
+  assert.match(wxss, /\.sheet-customer-foot-amount\.pending-price \{ color: var\(--warning\); \}/, '底脚全店待填价保持琥珀色');
+  assert.match(wxss, /\.draft-line \{[^}]*border-bottom: 1rpx solid var\(--hairline\)/, '每行都有清晰底分割线');
+  assert.match(wxss, /\.swipe-delete \{[^}]*opacity: 0;/, '删除按钮默认不可见');
+  assert.match(wxss, /\.swipe-delete\.is-visible \{[^}]*opacity: 1;/, '左滑后才显示删除按钮');
+});

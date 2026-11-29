@@ -322,14 +322,19 @@ function draftSummary(draft: TripDraft, pending: number, choiceCount = 0, catalo
   type SummaryLine = { id: string; product: string; nameOnly: string; metaLabel: string; quantity: string; unit: string;
     price: string; pending: boolean; priceSource: string; priceSourceLabel: string; discontinued: boolean;
     priceHint: string; catalogHint: string; secondaryText: string;
-    catalogPriceCents: number | null; catalogPriceLabel: string; showStrikeOriginal: boolean;
-    priceTagClass: string; partyId: string | null; draftCustomerId: string; customerName: string;
+    catalogPriceCents: number | null; catalogPriceLabel: string; shortOriginalLabel: string; showStrikeOriginal: boolean;
+    priceTagClass: string; showSourceBadge: boolean; showOriginText: boolean;
+    subtotalCents: number | null; subtotalLabel: string;
+    partyId: string | null; draftCustomerId: string; customerName: string;
     unitMissing: boolean; quantityMissing: boolean };
-  type SummaryCustomer = { id: string; name: string; unnamed: boolean; lines: SummaryLine[] };
+  type SummaryCustomer = { id: string; name: string; unnamed: boolean; lines: SummaryLine[];
+    anchorId: string; lineCount: number; knownTotalCents: number; hasKnownAmount: boolean;
+    pendingCount: number; missingQtyCount: number; allPending: boolean;
+    knownTotalLabel: string; shortTotalLabel: string; noteText: string; showFootSubtotal: boolean };
   const catalogByLine = new Map(catalogPrices.map(price => [price.lineId, price]));
-  const customers: SummaryCustomer[] = draft.customers.map(customer => ({
-    id: customer.id, name: customer.customer || '未命名客户', unnamed: !customer.customer.trim(),
-    lines: customer.items.filter(line => line.product || line.quantity || line.price || line.brand || line.specification)
+  const customers: SummaryCustomer[] = draft.customers.map(customer => {
+    const lines: SummaryLine[] = customer.items
+      .filter(line => line.product || line.quantity || line.price || line.brand || line.specification)
       .map(line => {
         const metaLabel = lineMetaLabel(line);
         const discontinued = line.catalogStatus === 'discontinued';
@@ -337,6 +342,7 @@ function draftSummary(draft: TripDraft, pending: number, choiceCount = 0, catalo
         const price = nullablePrice(line.price);
         const priceCents = price === null ? NaN : yuanToCents(price);
         const source = line.priceSource ?? '';
+        const sourceLabel = priceSourceLabel(line.priceSource);
         const catalog = catalogByLine.get(line.id);
         const catalogPriceCents = catalog ? catalog.priceCents : null;
         const showStrikeOriginal = catalogPriceCents !== null && price !== null && validTextPrice(price)
@@ -344,19 +350,54 @@ function draftSummary(draft: TripDraft, pending: number, choiceCount = 0, catalo
           && ['customer_price', 'customer_history', 'manual'].includes(source);
         const priceTagClass = source === 'customer_price' || source === 'customer_history' ? 'price-tag-history'
           : source === 'catalog' ? 'price-tag-catalog' : source === 'manual' ? 'price-tag-manual' : '';
+        const quantityText = line.quantity.trim();
+        const quantityMissing = !/^[1-9]\d*$/.test(quantityText);
+        const subtotalCents = price !== null && validTextPrice(price) && !quantityMissing && Number(quantityText) > 1
+          ? lineAmount(Number(quantityText), priceCents) : null;
         return { id: line.id, product: productLabel(line) || '未命名货品', nameOnly: lineNameOnly(line),
           metaLabel, quantity: line.quantity, unit: line.unit,
-          price: price ? '¥' + price : '待填价', pending: price === null,
-          priceSource: source, priceSourceLabel: priceSourceLabel(line.priceSource),
+          price: price === null ? '待填价' : validTextPrice(price) ? '¥' + money(priceCents) : '¥' + price,
+          pending: price === null,
+          priceSource: source, priceSourceLabel: sourceLabel,
           discontinued, priceHint: line.priceHint ?? '', catalogHint,
           catalogPriceCents, catalogPriceLabel: catalogPriceCents === null ? '' : `原价 ¥${money(catalogPriceCents)}`,
+          shortOriginalLabel: catalogPriceCents === null ? '' : `原¥${money(catalogPriceCents)}`,
           showStrikeOriginal, priceTagClass,
+          showSourceBadge: Boolean(sourceLabel) && source !== 'catalog',
+          showOriginText: source === 'catalog',
+          subtotalCents, subtotalLabel: subtotalCents === null ? '' : `小计 ¥${money(subtotalCents)}`,
           partyId: typeof customer.partyId === 'string' ? customer.partyId : null,
           draftCustomerId: customer.id, customerName: customer.customer.trim() || '未命名客户',
-          unitMissing: !line.unit.trim(), quantityMissing: !/^[1-9]\d*$/.test(line.quantity.trim()),
+          unitMissing: !line.unit.trim(), quantityMissing,
           secondaryText: [metaLabel, catalogHint].filter(Boolean).join(' · ') };
-      }),
-  })).filter(customer => customer.lines.length);
+      });
+    let customerKnownCents = 0;
+    for (const line of customer.items) {
+      if (!(line.product || line.quantity || line.price || line.brand || line.specification)) continue;
+      const price = nullablePrice(line.price);
+      const quantity = line.quantity.trim();
+      if (price === null || !validTextPrice(price) || !/^[1-9]\d*$/.test(quantity)) continue;
+      customerKnownCents += lineAmount(Number(quantity), yuanToCents(price)) ?? 0;
+    }
+    const pendingCount = lines.filter(line => line.pending).length;
+    const missingQtyCount = lines.filter(line => line.quantityMissing).length;
+    const allPending = customerKnownCents === 0 && pendingCount > 0;
+    const noteText = allPending
+      ? (missingQtyCount ? `含 ${missingQtyCount} 样缺数量未计入` : '')
+      : [pendingCount ? `含 ${pendingCount} 样待填价` : '',
+        missingQtyCount ? `含 ${missingQtyCount} 样缺数量未计入` : ''].filter(Boolean).join(' · ');
+    return {
+      id: customer.id, name: customer.customer || '未命名客户', unnamed: !customer.customer.trim(), lines,
+      anchorId: `sc-${customer.id}`, lineCount: lines.length,
+      knownTotalCents: customerKnownCents, hasKnownAmount: customerKnownCents > 0,
+      pendingCount, missingQtyCount, allPending,
+      knownTotalLabel: customerKnownCents > 0 ? '¥' + money(customerKnownCents)
+        : (pendingCount > 0 ? '待填价' : '¥0.00'),
+      shortTotalLabel: customerKnownCents > 0 ? '¥' + money(customerKnownCents).replace(/\.00$/, '')
+        : (pendingCount > 0 ? '待填' : '¥0'),
+      noteText, showFootSubtotal: lines.length >= 4,
+    };
+  }).filter(customer => customer.lines.length);
   const lines = customers.reduce((sum, customer) => sum + customer.lines.length, 0);
   const issues = pending || (lines ? textOrderQuestions(draft).reduce((sum, customer) => sum + customer.issues.length, 0) : 0);
   const pendingCount = customers.reduce((sum, customer) => sum + customer.lines.filter(line => line.pending).length, 0);
@@ -463,7 +504,7 @@ Page({
     memoryCustomers: [] as { id: string; name: string }[], quickCustomers: [] as { id: string; name: string }[],
     priceDrawerOpen: false, priceDrawerRows: [] as PriceDrawerRow[], priceDrawerError: '', priceDrawerFocusId: '',
     orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all' as 'all' | 'pending', orderSheetStep: 'list' as 'list' | 'preview',
-    orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false,
+    orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false, activeJumpCustomerId: '',
     activePriceLineId: '', activePriceRow: null as PriceDrawerRow | null, activePriceIndex: -1,
     activePriceInput: '', quickPriceFocus: false,
     expandedQuestions: {} as Record<string, boolean>,
@@ -629,7 +670,7 @@ Page({
       voiceCorrectionHint: '', choices: [], memoryNames: [], rememberOff: {}, memoryFailed: false, notice: '', priceHints: {}, adoptableCount: 0,
       catalogChoices: [], memoryCustomers: [], quickCustomers: [], priceDrawerOpen: false, priceDrawerRows: [],
       priceDrawerError: '', priceDrawerFocusId: '', orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list',
-      orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false,
+      orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false, activeJumpCustomerId: '',
       activePriceLineId: '', activePriceRow: null, activePriceIndex: -1, activePriceInput: '', quickPriceFocus: false,
       expandedQuestions: {},
       sheetPreview: null, priceDrawerDirty: false, customerSheet: null, customerSheetRender: null, inlineCustomerDrafts: {},
@@ -793,7 +834,7 @@ Page({
       ...(changedMode || !sameTrip ? { text: '', attachments: [], uploadQueue: [], materialThumbs: {}, readyImages: [], uploadRows: [],
         pendingMaterial: '', voiceRetry: false, inputMode: 'text', voiceCorrectionHint: '',
         orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
-        orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false, customerSheet: null, customerSheetRender: null,
+        orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false, activeJumpCustomerId: '', customerSheet: null, customerSheetRender: null,
         activePriceLineId: '', activePriceRow: null, activePriceIndex: -1, activePriceInput: '', quickPriceFocus: false,
         expandedQuestions: {},
         editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '',
@@ -1743,7 +1784,7 @@ Page({
     this.setData({ error: '', orderSheetMounted: true, orderSheetOpen: true, orderSheetTab: tab, orderSheetStep: 'list', sheetPreview: null,
       priceDrawerOpen: tab === 'pending', priceDrawerRows: rows, priceDrawerDirty: keepDirty, priceDrawerError: '',
       editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '', swipedLineId: '',
-      orderSheetSettled: false,
+      orderSheetSettled: false, activeJumpCustomerId: '',
       priceDrawerFocusId: tab === 'pending' && lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '',
       ...this.quickPriceResetPatch() });
     this.armOrderSheetSettled();
@@ -1786,12 +1827,21 @@ Page({
       : this.data.priceDrawerRows;
     this.setData({ orderSheetTab: tab, orderSheetStep: 'list', sheetPreview: null, priceDrawerOpen: tab === 'pending',
       priceDrawerRows, priceDrawerError: '', priceDrawerFocusId: '', swipedLineId: '',
-      editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '' });
+      editingLineId: '', lineEdit: { quantity: '', unit: '' }, lineEditError: '', orderSheetFocusId: '', activeJumpCustomerId: '' });
   },
 
   onOrderSheetMaskTap(): void {
     if (this.data.busy) return;
     this.requestCloseOrderSheet();
+  },
+
+  jumpToSheetCustomer(event: WechatMiniprogram.TouchEvent): void {
+    const customerId = String(event.currentTarget.dataset.customer ?? '');
+    if (!customerId) return;
+    const focus = `sc-${customerId}`;
+    const repeat = this.data.orderSheetFocusId === focus;
+    this.setData({ orderSheetFocusId: repeat ? '' : focus, activeJumpCustomerId: customerId });
+    if (repeat) this.setData({ orderSheetFocusId: focus });
   },
 
   requestCloseOrderSheet(): void {
@@ -1818,12 +1868,12 @@ Page({
       this.setData({ orderSheetOpen: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
         priceDrawerOpen: false, priceDrawerRows: [], priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '',
         orderSheetSettled: false, swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '' },
-        lineEditError: '', orderSheetFocusId: '', ...this.quickPriceResetPatch() });
+        lineEditError: '', orderSheetFocusId: '', activeJumpCustomerId: '', ...this.quickPriceResetPatch() });
       return;
     }
     this.setData({ orderSheetOpen: false, priceDrawerOpen: false, priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '',
       orderSheetSettled: false, swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '' },
-      lineEditError: '', orderSheetFocusId: '', ...this.quickPriceResetPatch() });
+      lineEditError: '', orderSheetFocusId: '', activeJumpCustomerId: '', ...this.quickPriceResetPatch() });
     this.orderSheetTimer = setTimeout(() => {
       this.orderSheetTimer = null;
       if (!this.data.orderSheetOpen) {

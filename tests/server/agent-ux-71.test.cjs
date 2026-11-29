@@ -203,7 +203,8 @@ test('7.1-2 serves authenticated original image bytes with safe headers and acco
     }
   });
 
-test('7.1-2 clears the trip draft, releases text/image dedup and replays idempotently', { timeout: 120_000 },
+test('7.1-r3-1 clears the trip draft by issuing a fresh draft id, releases text/image dedup and replays idempotently',
+  { timeout: 120_000 },
   async t => {
     const db = await isolatedDatabase(t);
     const textModel = async () => ({ operations: [{ action: 'add', customer: '王记餐饮', product: '水饺',
@@ -249,8 +250,8 @@ test('7.1-2 clears the trip draft, releases text/image dedup and replays idempot
     const clearBody = { requestId: clearRequestId, revision: filled.revision };
     const cleared = await api.request(`/v1/drafts/${filled.id}/clear`, { method: 'POST', token, body: clearBody });
     assert.equal(cleared.status, 200, JSON.stringify(cleared.data));
-    assert.equal(cleared.data.draft.id, filled.id);
-    assert.equal(cleared.data.draft.revision, filled.revision + 1);
+    assert.notEqual(cleared.data.draft.id, filled.id, '清空后必须换发全新草稿编号');
+    assert.equal(cleared.data.draft.revision, 0);
     assert.equal(cleared.data.draft.customers.length, 1);
     assert.equal(cleared.data.draft.customers[0].customer, '');
     assert.equal(cleared.data.draft.customers[0].items.length, 1);
@@ -263,11 +264,29 @@ test('7.1-2 clears the trip draft, releases text/image dedup and replays idempot
     assert.ok(card, '清空应写入审计事件');
     assert.equal(card.payload.clearedCustomers, expectedCustomers);
     assert.equal(card.payload.clearedItems, expectedItems);
+    assert.equal(card.payload.nextDraftId, cleared.data.draft.id, '审计事件应记录换发后的新草稿编号');
     const { rows: [dedup] } = await db.owner.query(`SELECT
       (SELECT count(*)::int FROM dispatch.image_order_inputs WHERE account_id = $1 AND draft_id = $2) AS images,
       (SELECT count(*)::int FROM dispatch.text_order_inputs WHERE account_id = $1 AND draft_id = $2) AS texts`,
     [account, filled.id]);
     assert.deepEqual(dedup, { images: 0, texts: 0 });
+
+    // 旧草稿的回合与材料留在库中，但新草稿的会话与材料互不串味。
+    const { rows: [oldTurns] } = await db.owner.query(
+      'SELECT count(*)::int AS count FROM dispatch.agent_turns WHERE account_id = $1 AND draft_id = $2',
+      [account, filled.id]);
+    assert.equal(oldTurns.count, 1, '旧草稿的助手回合应保留在库中供后台回查');
+    const conversation = await api.request('/v1/agent/conversation', { token });
+    assert.equal(conversation.status, 200, JSON.stringify(conversation.data));
+    assert.equal(conversation.data.draftId, cleared.data.draft.id);
+    assert.equal(conversation.data.draft.id, cleared.data.draft.id);
+    assert.deepEqual(conversation.data.turns, [], '换发新草稿后助手页对话应干净复位');
+    assert.equal(conversation.data.draftConfirmed, false);
+    const listed = await api.request('/v1/materials', { token });
+    assert.equal(listed.status, 200, JSON.stringify(listed.data));
+    const oldMaterial = listed.data.materials.find(item => item.id === image);
+    assert.equal(oldMaterial.draftId, filled.id, '旧材料仍归属旧草稿');
+    assert.equal(oldMaterial.draftCurrent, false, '旧材料不得再算当前趟材料');
 
     const replay = await api.request(`/v1/drafts/${filled.id}/clear`, { method: 'POST', token, body: clearBody });
     assert.equal(replay.status, 200, JSON.stringify(replay.data));
@@ -305,10 +324,27 @@ test('7.1-2 clears the trip draft, releases text/image dedup and replays idempot
       body: { requestId: randomUUID(), revision: current.revision } });
     assert.equal(confirmed.status, 409, JSON.stringify(confirmed.data));
     assert.equal(confirmed.data.error, 'draft_confirmed');
+    const { rows: [issuedTrips] } = await db.owner.query(
+      'SELECT count(*)::int AS count FROM dispatch.trips WHERE account_id = $1', [account]);
+    assert.equal(issuedTrips.count, 1, '清空被拒后正式单必须完好');
+
+    // 已有历史正式单（current_trip_id 非空且不等于当前 draft_id）时清空新草稿，不得动正式单指针。
+    const next = await api.request('/v1/trips/next-draft', { method: 'POST', token,
+      body: { requestId: randomUUID(), draftId: current.id } });
+    assert.equal(next.status, 200, JSON.stringify(next.data));
+    const afterTrip = next.data.draft;
+    const clearedNext = await api.request(`/v1/drafts/${afterTrip.id}/clear`, { method: 'POST', token,
+      body: { requestId: randomUUID(), revision: afterTrip.revision } });
+    assert.equal(clearedNext.status, 200, JSON.stringify(clearedNext.data));
+    assert.notEqual(clearedNext.data.draft.id, afterTrip.id);
+    const { rows: [workspace] } = await db.owner.query(
+      'SELECT draft_id, current_trip_id FROM dispatch.workspaces WHERE account_id = $1', [account]);
+    assert.equal(workspace.current_trip_id, current.id, '清空草稿不得改动已确认的正式单指针');
+    assert.equal(workspace.draft_id, clearedNext.data.draft.id);
 
     await db.owner.query('UPDATE dispatch.accounts SET disabled_at = now() WHERE id = $1', [account]);
-    const disabled = await api.request(`/v1/drafts/${current.id}/clear`, { method: 'POST', token,
-      body: { requestId: randomUUID(), revision: current.revision } });
+    const disabled = await api.request(`/v1/drafts/${clearedNext.data.draft.id}/clear`, { method: 'POST', token,
+      body: { requestId: randomUUID(), revision: clearedNext.data.draft.revision } });
     assert.equal(disabled.status, 403, JSON.stringify(disabled.data));
     assert.equal(disabled.data.error, 'account_disabled');
     } finally {

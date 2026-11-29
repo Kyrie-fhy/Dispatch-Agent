@@ -242,7 +242,7 @@ export class DraftStore {
     const { requestId, revision } = body;
     if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
     return writeAccount(this.pool, accountId, requestId, { action: 'clear-draft', draftId, revision }, async (client, current) => {
-      checkDraft(current, draftId, revision, true);
+      checkDraft(current, draftId, revision);
       const { rowCount } = await client.query(
         "SELECT 1 FROM dispatch.agent_turns WHERE account_id = $1 AND status = 'running'", [accountId]);
       if (rowCount) throw new HttpError(429, 'agent_busy', '助手正在处理上一条消息，请稍后再清空。');
@@ -250,16 +250,18 @@ export class DraftStore {
         || customer.items.some(item => !isPlaceholder(item))).length;
       const clearedItems = current.customers.reduce((sum, customer) =>
         sum + customer.items.filter(item => !isPlaceholder(item)).length, 0);
-      const customers = emptyTrip(randomUUID).customers;
-      await client.query('UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3 WHERE account_id = $1',
-        [accountId, revision + 1, JSON.stringify(customers)]);
-      // 只释放本账号本趟的去重记录，清空后同一张图、同一段文字可以重新录入。
+      // 换发全新 draft_id：旧草稿的对话、材料与事件全部留在库中供后台只读回查，
+      // 助手页按新草稿查询自然拿到空对话，旧材料也不再属于当前趟。
+      const next = emptyTrip(randomUUID);
+      await client.query(`UPDATE dispatch.workspaces SET draft_id = $2, draft_revision = $3, draft_customers = $4
+        WHERE account_id = $1`, [accountId, next.id, next.revision, JSON.stringify(next.customers)]);
+      // 只释放旧草稿的去重记录，清空后同一张图、同一段文字可以重新录入。
       await client.query('DELETE FROM dispatch.image_order_inputs WHERE account_id = $1 AND draft_id = $2', [accountId, draftId]);
       await client.query('DELETE FROM dispatch.text_order_inputs WHERE account_id = $1 AND draft_id = $2', [accountId, draftId]);
       await client.query(`INSERT INTO dispatch.agent_events (account_id, draft_id, kind, payload)
         VALUES ($1, $2, 'card', $3)`,
-      [accountId, draftId, JSON.stringify({ action: 'clear-draft', clearedCustomers, clearedItems })]);
-      return { id: draftId, revision: revision + 1, customers };
+      [accountId, draftId, JSON.stringify({ action: 'clear-draft', clearedCustomers, clearedItems, nextDraftId: next.id })]);
+      return { id: next.id, revision: next.revision, customers: next.customers };
     });
   }
 

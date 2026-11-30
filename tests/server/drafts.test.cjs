@@ -3948,3 +3948,141 @@ test('7.3-2 reports text pending honestly when images succeed but text asks back
   const end3 = done3.events.find(event => event.kind === 'end').payload.text;
   assert.match(end3, /本轮共整理 1 家（图 1 张 \+ 文字）：丽湾海景（图1 · 2样）/);
 });
+
+test('7.3-4 clears manual and spoken prices on unit change, requeries catalog or customer prices, and clears pendingConflicts on spec change', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  let nextAgentReply = () => makeToolReply(['edit_draft', { operations: [] }]);
+  let nextImagePayload = { operations: [] };
+  const api = await start(db, undefined, undefined, async () => nextImagePayload, undefined,
+    async () => nextAgentReply(),
+    async () => ({ draft: true, query: false, preview: false, answering: false }));
+  const token = await login(api, 'a');
+
+  // 导入货品库：虾丸（箱 ¥130.00）、鱼卷（仅袋 ¥15.00，无箱价）
+  const catalog = new CatalogStore(db.admin);
+  const csv = [
+    catalogCsvColumns,
+    ['P1', '1', '冻品', '北禾虾丸500g', '北禾', '虾丸', '500g', '单规格', '箱', '130.00', '在售', '已核实', ''],
+    ['P2', '1', '冻品', '海味鱼卷', '海味', '鱼卷', '500g', '单规格', '袋', '15.00', '在售', '已核实', ''],
+  ].map(fields => fields.join(',')).join('\n');
+  await catalog.importCsv('dev:a', csv);
+
+  // 新建熟客并为「虾丸 箱」建显式熟客价 ¥122.00
+  const createdParty = await api.request('/v1/customers', { method: 'POST', token,
+    body: { requestId: randomUUID(), name: '老王餐饮' } });
+  assert.equal(createdParty.status, 201, JSON.stringify(createdParty.data));
+  const partyId = createdParty.data.customer.id;
+  const setRegular = await api.request(`/v1/customers/${partyId}/prices`, { method: 'POST', token, body: {
+    requestId: randomUUID(), product: '虾丸', brand: '北禾', specification: '500g', unit: '箱', unitPriceCents: 12200,
+  } });
+  assert.equal(setRegular.status, 200, JSON.stringify(setRegular.data));
+
+  // 1. manual 手改价行：鱼卷 5 袋 ¥20.00，仅改数量到 8 袋时保留手改价 ¥20.00；
+  //    再把单位改为「箱」（库内无箱价）且不改单价字段：旧价 ¥20.00 必须清空为 null 待补价。
+  let draft = await read(api, token);
+  const manualLineId = randomUUID();
+  const manualCatalogLineId = randomUUID();
+  const customerId = randomUUID();
+  draft = await putCustomers(api, token, draft, randomUUID(), [{
+    id: customerId, customer: '老王餐饮', partyId,
+    items: [
+      { id: manualLineId, product: '鱼卷', brand: '海味', specification: '500g', unit: '袋', quantity: '5', price: '20.00' },
+      { id: manualCatalogLineId, product: '虾丸', brand: '北禾', specification: '500g', unit: '袋', quantity: '5', price: '20.00' },
+    ],
+  }]);
+  assert.equal(draft.customers[0].items[0].priceSource, 'manual');
+  assert.equal(draft.customers[0].items[1].priceSource, 'manual');
+
+  // 1a. 仅改数量 5 袋 -> 8 袋：手改价 ¥20.00 保持不变
+  draft = await putCustomers(api, token, draft, randomUUID(), draft.customers.map(c => ({
+    ...c,
+    items: c.items.map(item => item.id === manualLineId ? { ...item, quantity: '8' } : item),
+  })));
+  assert.equal(draft.customers[0].items[0].quantity, '8');
+  assert.equal(draft.customers[0].items[0].price, '20.00');
+  assert.equal(draft.customers[0].items[0].priceSource, 'manual');
+
+  // 1b. 鱼卷改单位 袋 -> 箱（库内无箱价）：旧手改价 ¥20.00 必须清空为 null
+  //     虾丸改单位 袋 -> 箱（有显式熟客价 ¥122.00 与库内箱价 ¥130.00）：旧手改价 ¥20.00 清空并自动重查带出熟客箱价 ¥122.00
+  draft = await putCustomers(api, token, draft, randomUUID(), draft.customers.map(c => ({
+    ...c,
+    items: c.items.map(item => ({ ...item, unit: '箱' })),
+  })));
+  const fishAfter = draft.customers[0].items.find(item => item.id === manualLineId);
+  const shrimpAfter = draft.customers[0].items.find(item => item.id === manualCatalogLineId);
+  assert.equal(fishAfter.unit, '箱');
+  assert.equal(fishAfter.price, null, 'H1: 手改价行改单位且库内无对应单位价时必须清空旧价');
+  assert.equal(fishAfter.priceSource, null);
+  assert.equal(shrimpAfter.unit, '箱');
+  assert.equal(shrimpAfter.price, '122.00', 'H1: 手改价行改单位后必须清旧价并重查熟客价/库内价');
+  assert.equal(shrimpAfter.priceSource, 'customer_price');
+
+  // 2. spoken 原话报价行：通过对话录入原话报价「袋 ¥20」，再将 unit 改为「箱」保存
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '新客甲', product: '鱼卷', brand: '海味', specification: '500g', unit: '袋', quantity: '3', price: '20' },
+    { action: 'add', customer: '新客甲', product: '虾丸', brand: '北禾', specification: '500g', unit: '袋', quantity: '2', price: '20' },
+  ] }]);
+  const spokenTurn = await agentPost(api, token, 'turns',
+    agentInput(draft, '新客甲要鱼卷3袋每袋20元，虾丸2袋每袋20元'));
+  assert.equal(spokenTurn.status, 202, JSON.stringify(spokenTurn.data));
+  const spokenDone = await waitForAgent(api, token, spokenTurn.data.turnId);
+  assert.equal(spokenDone.status, 'completed', JSON.stringify(spokenDone));
+  draft = await read(api, token);
+  const newShop = draft.customers.find(c => c.customer === '新客甲');
+  assert.ok(newShop);
+  assert.equal(newShop.items[0].priceSource, 'spoken');
+  assert.equal(newShop.items[1].priceSource, 'spoken');
+
+  // 仅修改 unit 袋 -> 箱，保留原 price 字段上传：服务端必须清掉原话袋价，鱼卷置 null、虾丸带出库内箱价 130.00
+  draft = await putCustomers(api, token, draft, randomUUID(), draft.customers.map(c =>
+    c.id === newShop.id ? { ...c, items: c.items.map(item => ({ ...item, unit: '箱' })) } : c));
+  const newShopAfter = draft.customers.find(c => c.id === newShop.id);
+  const spokenFish = newShopAfter.items.find(item => item.product === '鱼卷');
+  const spokenShrimp = newShopAfter.items.find(item => item.product === '虾丸');
+  assert.equal(spokenFish.price, null, 'H1: 原话报价行改单位无对应库内价必须清空旧价');
+  assert.equal(spokenFish.priceSource, null);
+  assert.equal(spokenShrimp.price, '130.00', 'H1: 原话报价行改单位命中货品库箱价时自动更新为库内箱价');
+  assert.equal(spokenShrimp.priceSource, 'catalog');
+
+  // 3. H5: 同款续截产生 pendingConflicts 后，仅修改该行 specification，过期图片冲突须自动清除
+  const pngBase = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lRJ0AAAAASUVORK5CYII=', 'base64');
+  const uploadImg = async marker => {
+    const bytes = Buffer.concat([pngBase, Buffer.from(`#h5-${marker}`)]);
+    const created = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(created.status, 201);
+    const id = created.data.material.id;
+    const up = await api.request(`/v1/materials/${id}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(up.status, 200);
+    return id;
+  };
+  const m1 = await uploadImg(1);
+  nextImagePayload = { operations: [
+    { action: 'add', customer: '冲突门店', product: '骨肉相连', brand: '', specification: '1kg', unit: '袋', quantity: '2', price: '' },
+  ] };
+  const img1 = await agentPost(api, token, 'turns', { ...agentInput(draft, ''), materialIds: [m1] });
+  assert.equal(img1.status, 202);
+  await waitForAgent(api, token, img1.data.turnId);
+  draft = await read(api, token);
+
+  const m2 = await uploadImg(2);
+  nextImagePayload = { operations: [
+    { action: 'add', customer: '冲突门店', product: '骨肉相连', brand: '', specification: '1kg', unit: '袋', quantity: '5', price: '' },
+  ] };
+  const img2 = await agentPost(api, token, 'turns', { ...agentInput(draft, ''), materialIds: [m2] });
+  assert.equal(img2.status, 202);
+  await waitForAgent(api, token, img2.data.turnId);
+  draft = await read(api, token);
+  const conflictShop = draft.customers.find(c => c.customer === '冲突门店');
+  assert.equal(conflictShop.pendingConflicts?.length, 1, '续截同款不同数量应生成 pendingConflicts');
+  const conflictLineId = conflictShop.pendingConflicts[0].lineId;
+
+  // 仅修改 specification（1kg -> 2kg），保持 quantity 与 unit 不变：过期图片冲突须自动清理
+  draft = await putCustomers(api, token, draft, randomUUID(), draft.customers.map(c =>
+    c.id === conflictShop.id ? {
+      ...c,
+      items: c.items.map(item => item.id === conflictLineId ? { ...item, specification: '2kg' } : item),
+    } : c));
+  const conflictShopAfter = draft.customers.find(c => c.id === conflictShop.id);
+  assert.equal(conflictShopAfter.items.find(item => item.id === conflictLineId).specification, '2kg');
+  assert.equal(conflictShopAfter.pendingConflicts, undefined, 'H5: 修改规格后过期 pendingConflicts 必须自动清除');
+});

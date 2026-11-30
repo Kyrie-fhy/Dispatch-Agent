@@ -22,7 +22,10 @@ export function reconcilePendingConflicts(customer: CustomerDraft, prior?: Custo
   const kept = existing.filter(conflict => {
     const line = currentItems.get(conflict.lineId);
     const oldLine = priorItems.get(conflict.lineId);
-    return Boolean(line && oldLine && line.quantity === oldLine.quantity && line.unit === oldLine.unit);
+    return Boolean(line && oldLine
+      && line.quantity === oldLine.quantity
+      && line.unit === oldLine.unit
+      && line.specification === oldLine.specification);
   });
   return kept.length ? kept : undefined;
 }

@@ -5401,7 +5401,7 @@ test('7.1-polish-2A centers the three buttons, adds keyboard spacing and hides t
   assert.ok(agentWxml.includes('class="drawer-price-input num quick-price-input" type="digit" confirm-type="next"\n                cursor-spacing="32"'),
     '速填条价格输入框设置 cursor-spacing=32');
   for (const token of ['class="price-edit-input num" type="digit" placeholder="输入单价（元）"\n            cursor-spacing="28"',
-    'class="line-edit-input num" type="number" value="{{lineEdit.quantity}}" placeholder="数量"\n                      cursor-spacing="28"',
+    'class="line-edit-input line-edit-qty-input num" type="number" placeholder="数量"\n                cursor-spacing="28"',
     'class="drawer-field-input" value="{{row.inputUnit}}" placeholder="单位（如 箱）"\n                    cursor-spacing="28"',
     'class="inline-customer-input" value="{{inlineCustomerDrafts[unnamed.id]}}" placeholder="输入客户店名"\n                    confirm-type="done" cursor-spacing="28"',
     'class="drawer-price-input sheet-name-input"', 'class="gate-input num" value="{{activationCode}}" maxlength="40" placeholder="输入开通码"']) {
@@ -6339,4 +6339,255 @@ test('7.3-3 static guard verifies pending drawer swipe structure and styles', ()
   assert.ok(wxss.includes('.drawer-swipe-row'));
   assert.ok(wxss.includes('.drawer-swipe-row > .drawer-row'));
   assert.ok(wxss.includes('.undo-delete-bar.is-compact'));
+});
+
+test('7.3-4 edits normal lines via lineEditSheet with stepper, common units, validation, and price-change feedback', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  customer.customer = '丽湾海景';
+  customer.items = [
+    { ...customer.items[0], id: 'l-reprice', product: '虾丸', brand: '北禾', specification: '500g',
+      unit: '袋', quantity: '2', price: '20.00', priceSource: 'manual' },
+    { ...customer.items[0], id: 'l-clear', product: '鱼卷', brand: '', specification: '1kg',
+      unit: '袋', quantity: '1', price: '15.00', priceSource: 'spoken' },
+  ];
+  const { page, setDraft, handle } = setup(t, draft);
+  let current = structuredClone(draft);
+  const puts = [];
+  const toasts = [];
+  global.wx.showToast = spec => toasts.push(spec);
+  setDraft(current);
+  handle(request => {
+    if (request.method === 'PUT' && request.path === `/drafts/${draft.id}`) {
+      puts.push(request.data);
+      const nextCustomers = request.data.customers.map(c => ({
+        ...c,
+        items: c.items.map(item => {
+          if (item.id === 'l-reprice' && item.unit === '箱') {
+            return { ...item, price: '130.00', priceSource: 'catalog' };
+          }
+          if (item.id === 'l-clear' && item.unit === '箱') {
+            return { ...item, price: null, priceSource: null };
+          }
+          return item;
+        }),
+      }));
+      current = { ...current, revision: current.revision + 1, customers: nextCustomers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'all' }));
+
+  // 1. 左滑态互斥：展开左滑删除时点击左侧仅收起滑块，不弹改货品半弹层
+  const touchAt = clientX => ({ currentTarget: { dataset: { line: 'l-reprice' } }, touches: [{ clientX, clientY: 20 }] });
+  page.onLineTouchStart(touchAt(120));
+  page.onLineTouchMove(touchAt(60));
+  page.onLineTouchEnd(touchAt(60));
+  assert.equal(page.data.swipedLineId, 'l-reprice');
+  page.openLineEditor(tap({ line: 'l-reprice' }));
+  assert.equal(page.data.swipedLineId, '');
+  assert.equal(page.data.lineEditSheet, null, '左滑态点击只收起左滑不误弹编辑层');
+
+  // 2. 点击正常行打开 lineEditSheet：默认不显示重算提示
+  page.openLineEditor(tap({ line: 'l-reprice' }));
+  assert.ok(page.data.lineEditSheet);
+  assert.equal(page.data.lineEditSheet.lineId, 'l-reprice');
+  assert.equal(page.data.lineEditSheet.customerName, '丽湾海景');
+  assert.equal(page.data.lineEditSheet.productName, '虾丸');
+  assert.equal(page.data.lineEditSheet.quantity, '2');
+  assert.equal(page.data.lineEditSheet.unit, '袋');
+  assert.equal(page.data.lineEditSheet.specification, '500g');
+  assert.equal(page.data.lineEditSheet.minusDisabled, false);
+  assert.equal(page.data.lineEditSheet.priceMayRecalculate, false);
+
+  // 步进减到 1 后减号置灰不可再减
+  page.stepLineQuantity(tap({ delta: -1 }));
+  assert.equal(page.data.lineEditSheet.quantity, '1');
+  assert.equal(page.data.lineEditSheet.minusDisabled, true);
+  page.stepLineQuantity(tap({ delta: -1 }));
+  assert.equal(page.data.lineEditSheet.quantity, '1', '数量下限锁定为 1');
+
+  // 校验非法数量（0 和小数）：报错且不发请求
+  page.editLineField({ ...tap({ field: 'quantity' }), detail: { value: '0' } });
+  await page.saveLineEdit();
+  assert.equal(puts.length, 0);
+  assert.match(page.data.lineEditSheet.error, /正整数/);
+
+  page.editLineField({ ...tap({ field: 'quantity' }), detail: { value: '1.5' } });
+  await page.saveLineEdit();
+  assert.equal(puts.length, 0);
+  assert.match(page.data.lineEditSheet.error, /正整数/);
+
+  // 步进加数量（输入回合法值 3 -> +1 得 4），点选常用单位「箱」、改规格「1kg」
+  page.editLineField({ ...tap({ field: 'quantity' }), detail: { value: '3' } });
+  page.stepLineQuantity(tap({ delta: 1 }));
+  assert.equal(page.data.lineEditSheet.quantity, '4');
+  assert.equal(page.data.lineEditSheet.priceMayRecalculate, false, '仅改数量不弹重算价提示');
+
+  page.pickCommonUnit(tap({ unit: '箱' }));
+  assert.equal(page.data.lineEditSheet.unit, '箱');
+  assert.equal(page.data.lineEditSheet.priceMayRecalculate, true, '有价行改单位显示重算提示');
+  page.editLineField({ ...tap({ field: 'specification' }), detail: { value: '1kg' } });
+
+  await page.saveLineEdit();
+  assert.equal(puts.length, 1);
+  const savedItem = puts[0].customers[0].items.find(item => item.id === 'l-reprice');
+  assert.deepEqual([savedItem.quantity, savedItem.unit, savedItem.specification], ['4', '箱', '1kg']);
+  assert.equal(page.data.lineEditSheet, null);
+  assert.equal(toasts.at(-1).title, '已保存，单价已自动更新为 ¥130.00');
+
+  // 3. 修改单位后旧价被清空 -> 弹出「已保存，单位变更请重新填价」
+  page.openLineEditor(tap({ line: 'l-clear' }));
+  assert.equal(page.data.lineEditSheet.minusDisabled, true);
+  page.pickCommonUnit(tap({ unit: '箱' }));
+  assert.equal(page.data.lineEditSheet.priceMayRecalculate, true);
+  await page.saveLineEdit();
+  assert.equal(puts.length, 2);
+  assert.equal(toasts.at(-1).title, '已保存，单位变更请重新填价');
+
+  // 4. 仅修改数量（原价不变） -> 弹出「已保存这一行」
+  page.openLineEditor(tap({ line: 'l-reprice' }));
+  page.stepLineQuantity(tap({ delta: 1 }));
+  await page.saveLineEdit();
+  assert.equal(puts.length, 3);
+  assert.equal(toasts.at(-1).title, '已保存这一行');
+
+  // 5. 键盘避让高度监听与关闭清零
+  page.openLineEditor(tap({ line: 'l-reprice' }));
+  page.onLineEditKeyboardHeight({ detail: { height: 280 } });
+  assert.equal(page.data.lineEditKeyboardHeight, 280);
+  page.onLineEditKeyboardHeight({ detail: { height: -10 } });
+  assert.equal(page.data.lineEditKeyboardHeight, 0);
+  page.onLineEditKeyboardHeight({ detail: { height: 260 } });
+  page.closeLineEditSheet();
+  assert.equal(page.data.lineEditKeyboardHeight, 0);
+});
+
+test('7.3-4 preserves unsaved pending drawer prices when editing a line via lineEditSheet', async t => {
+  const draft = order();
+  const baseLine = { ...draft.customers[0].items[0], brand: '', specification: '', price: null, priceSource: null, catalogStatus: null, priceHint: null };
+  draft.customers[0].items = [
+    { ...baseLine, id: 'p-1', product: '水饺', quantity: '2', unit: '箱' },
+    { ...baseLine, id: 'p-2', product: '鱼豆腐', quantity: '1', unit: '袋' },
+  ];
+  const { page, setDraft, handle } = setup(t, draft);
+  let current = structuredClone(draft);
+  global.wx.showToast = () => {};
+  setDraft(current);
+  handle(request => {
+    if (request.method === 'PUT' && request.path === `/drafts/${draft.id}`) {
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+
+  // 先给第 1 行填本地未保存单价 88
+  page.selectPriceDrawerRow(tap({ line: 'p-1' }));
+  page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'p-1' } }, detail: { value: '88' } });
+  assert.equal(page.data.priceDrawerDirty, true);
+
+  // 通过待填价行打开同一 lineEditSheet 改第 2 行的数量、单位、规格并保存
+  page.openLineEditor(tap({ line: 'p-2' }));
+  assert.equal(page.data.quickPriceFocus, false, '打开改货半弹层时让出速填条焦点');
+  page.stepLineQuantity(tap({ delta: 1 }));
+  page.pickCommonUnit(tap({ unit: '箱' }));
+  page.editLineField({ ...tap({ field: 'specification' }), detail: { value: '500g' } });
+  await page.saveLineEdit();
+
+  // 第 1 行未保存单价 88 必须保留，第 2 行同步最新数量/单位/规格
+  const row1 = page.data.priceDrawerRows.find(r => r.lineId === 'p-1');
+  const row2 = page.data.priceDrawerRows.find(r => r.lineId === 'p-2');
+  assert.equal(row1.price, '88');
+  assert.equal(row2.quantity, '2');
+  assert.equal(row2.inputQuantity, '2');
+  assert.equal(row2.inputUnit, '箱');
+  assert.equal(row2.inputSpecification, '500g');
+  assert.equal(page.data.priceDrawerDirty, true);
+});
+
+test('7.3-4 previews origin screenshots from named customer header in order sheet (H3)', async t => {
+  const draft = order();
+  const namedCustomer = draft.customers[0];
+  namedCustomer.customer = '丽湾海景';
+  namedCustomer.sourceMaterialIds = ['mat-named-1', 'mat-named-2'];
+  const { page, setDraft } = setup(t, draft);
+  setDraft(draft);
+  const downloads = [];
+  const previews = [];
+  Object.assign(global.wx, {
+    downloadFile: request => {
+      downloads.push(request);
+      const id = /materials\/([^/]+)\/content/.exec(request.url)?.[1] ?? 'unknown';
+      setTimeout(() => request.success({ statusCode: 200, tempFilePath: `/tmp/${id}.jpg` }), 1);
+    },
+    previewImage: spec => previews.push(spec),
+    showToast: () => {},
+  });
+
+  await page.onShow();
+  await page.login();
+  assert.deepEqual(page.data.draftSummary.customers[0].sourceMaterialIds, ['mat-named-1', 'mat-named-2']);
+
+  // 首次点击「原图 (2)」按需拉取并打开双图预览
+  await page.previewCustomerOrigin(tap({ customer: namedCustomer.id }));
+  assert.equal(downloads.length, 2);
+  assert.equal(previews.length, 1);
+  assert.equal(previews[0].current, '/tmp/mat-named-1.jpg');
+  assert.deepEqual(previews[0].urls, ['/tmp/mat-named-1.jpg', '/tmp/mat-named-2.jpg']);
+
+  // 二次点击命中本地缓存，不再重复下载
+  page.previewCustomerOrigin(tap({ customer: namedCustomer.id }));
+  assert.equal(downloads.length, 2);
+  assert.equal(previews.length, 2);
+  assert.deepEqual(previews[1].urls, ['/tmp/mat-named-1.jpg', '/tmp/mat-named-2.jpg']);
+});
+
+test('7.3-4 static guard verifies lineEditSheet keyboard avoidance, left/right tap isolation, and origin preview', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const wxml = read('pages/agent/index.wxml').replace(/<!--[\s\S]*?-->/g, '');
+  const wxss = read('pages/agent/index.wxss');
+
+  // 左右分区点击隔离：左 bindtap="openLineEditor"，右 catchtap="openPriceEditSheet" / catchtap="openOrderSheet"
+  assert.ok(wxml.includes('class="draft-line-left" data-line="{{line.id}}" bindtap="openLineEditor"'));
+  assert.ok(wxml.includes('catchtap="openOrderSheet"'));
+  assert.ok(wxml.includes('catchtap="openPriceEditSheet"'));
+
+  // 门店抬头看原图按钮
+  assert.ok(wxml.includes('customer.sourceMaterialIds.length'));
+  assert.ok(wxml.includes('catchtap="previewCustomerOrigin"'));
+
+  // 底部改货品信息半弹层与键盘避让
+  assert.ok(wxml.includes('lineEditSheetRender'));
+  assert.ok(wxml.includes('改货品信息'));
+  assert.ok(wxml.includes('修改单位或规格后，保存时将重新匹配单价'));
+  assert.ok(wxml.includes(`style="{{lineEditKeyboardHeight ? 'margin-bottom: ' + lineEditKeyboardHeight + 'px;' : ''}}"`));
+
+  const qtyInput = /<input[^>]*line-edit-qty-input[\s\S]*?\/>/.exec(wxml)?.[0] ?? '';
+  const unitInput = /<input[^>]*line-edit-unit-input[\s\S]*?\/>/.exec(wxml)?.[0] ?? '';
+  const specInput = /<input[^>]*line-edit-spec-input[\s\S]*?\/>/.exec(wxml)?.[0] ?? '';
+  for (const [label, tag] of [['数量', qtyInput], ['单位', unitInput], ['规格', specInput]]) {
+    assert.ok(tag, `缺少改货弹窗 ${label} 输入框`);
+    assert.match(tag, /adjust-position="\{\{false\}\}"/, `改货弹窗 ${label} 输入框缺少 adjust-position={{false}}`);
+    assert.match(tag, /cursor-spacing="28"/, `改货弹窗 ${label} 输入框缺少 cursor-spacing="28"`);
+    assert.match(tag, /bindkeyboardheightchange="onLineEditKeyboardHeight"/, `改货弹窗 ${label} 输入框缺少键盘高度监听`);
+  }
+
+  const wxssNoComments = wxss.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 *');
+  for (const token of ['.line-edit-panel', '.line-step-btn', '.unit-chips', '.unit-chip.is-active', '.customer-origin-btn']) {
+    assert.ok(wxss.includes(token), `缺少 7.3-4 样式 ${token}`);
+  }
 });

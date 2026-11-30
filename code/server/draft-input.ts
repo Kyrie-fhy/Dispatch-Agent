@@ -46,6 +46,7 @@ export function reconcileManualItem(item: ItemInput, previous?: ItemInput, sameC
   // Catalog metadata on a manual save comes from the server's previous copy of the row.
   const next = itemFields(item);
   const sameIdentity = previous && !itemIdentityChanged(item, previous);
+  const unitChanged = Boolean(previous && item.unit !== previous.unit);
   if (sameIdentity) {
     for (const key of catalogFields) {
       if (previous[key] !== undefined) Object.assign(next, { [key]: previous[key] });
@@ -54,8 +55,10 @@ export function reconcileManualItem(item: ItemInput, previous?: ItemInput, sameC
   const price = nullablePrice(item.price);
   if (price !== nullablePrice(previous?.price ?? null)) {
     next.priceSource = price === null ? null : 'manual';
-  } else if ((previous?.priceSource === 'customer_history' || previous?.priceSource === 'customer_price') && (!sameIdentity || !sameCustomer)
+  } else if (unitChanged
+    || (previous?.priceSource === 'customer_history' || previous?.priceSource === 'customer_price') && (!sameIdentity || !sameCustomer)
     || previous?.priceSource === 'catalog' && !sameIdentity) {
+    // 计价单位变更且未同步填新单价时，无论原价是手改、原话还是自动价一律清空重查，防止「袋改箱仍按袋价算」。
     next.price = null;
     next.priceSource = null;
   } else if (!sameIdentity && previous?.priceSource !== undefined) {

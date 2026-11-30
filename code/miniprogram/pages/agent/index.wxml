@@ -529,13 +529,25 @@
                 <view wx:if="{{customer.unnamed}}" class="customer-entry" data-customer="{{customer.id}}" bindtap="openCustomerSheet">
                   <view class="sheet-customer-title-col">
                     <text class="card-title customer-entry-name">未命名客户</text>
-                    <text class="sheet-customer-count">共 {{customer.lineCount}} 样</text>
+                    <view class="sheet-customer-sub">
+                      <text class="sheet-customer-count">共 {{customer.lineCount}} 样</text>
+                      <view wx:if="{{customer.sourceMaterialIds.length}}" class="customer-origin-btn"
+                        data-customer="{{customer.id}}" catchtap="previewCustomerOrigin">
+                        <text class="customer-origin-text">{{customer.sourceMaterialIds.length > 1 ? '原图 (' + customer.sourceMaterialIds.length + ')' : '看原图'}}</text>
+                      </view>
+                    </view>
                   </view>
                   <text class="customer-entry-hint">去填店名 ›</text>
                 </view>
                 <view wx:else class="sheet-customer-title-col">
                   <text class="card-title sheet-customer-name">{{customer.name}}</text>
-                  <text class="sheet-customer-count">共 {{customer.lineCount}} 样</text>
+                  <view class="sheet-customer-sub">
+                    <text class="sheet-customer-count">共 {{customer.lineCount}} 样</text>
+                    <view wx:if="{{customer.sourceMaterialIds.length}}" class="customer-origin-btn"
+                      data-customer="{{customer.id}}" catchtap="previewCustomerOrigin">
+                      <text class="customer-origin-text">{{customer.sourceMaterialIds.length > 1 ? '原图 (' + customer.sourceMaterialIds.length + ')' : '看原图'}}</text>
+                    </view>
+                  </view>
                 </view>
                 <view class="sheet-customer-total-col">
                   <view wx:if="{{!customer.allPending}}" class="sheet-customer-due">
@@ -555,25 +567,28 @@
                   data-line="{{line.id}}" bindtouchstart="onLineTouchStart" bindtouchmove="onLineTouchMove"
                   bindtouchend="onLineTouchEnd" bindtouchcancel="onLineTouchEnd" bindtap="collapseSwipe">
                 <view class="draft-line-grid">
-                  <view class="draft-line-left">
+                  <view class="draft-line-left" data-line="{{line.id}}" bindtap="openLineEditor">
                     <view class="draft-line-title">
                       <text class="line-name">{{line.nameOnly}}</text>
-                      <text class="line-qty-badge num">{{line.quantity}}{{line.unit ? ' ' + line.unit : ''}}</text>
+                      <view class="line-qty-badge num">
+                        <text>{{line.quantity}}{{line.unit ? ' ' + line.unit : ''}}</text>
+                        <text class="line-qty-edit">改</text>
+                      </view>
                     </view>
                     <text wx:if="{{line.secondaryText}}" class="line-meta">{{line.secondaryText}}</text>
                     <view wx:if="{{line.unitMissing || line.quantityMissing || line.discontinued}}" class="line-status-tags">
-                      <text wx:if="{{line.unitMissing}}" class="todo-tag" data-line="{{line.id}}" bindtap="openLineEditor">缺单位</text>
-                      <text wx:if="{{line.quantityMissing}}" class="todo-tag" data-line="{{line.id}}" bindtap="openLineEditor">缺数量</text>
+                      <text wx:if="{{line.unitMissing}}" class="todo-tag" data-line="{{line.id}}" catchtap="openLineEditor">缺单位</text>
+                      <text wx:if="{{line.quantityMissing}}" class="todo-tag" data-line="{{line.id}}" catchtap="openLineEditor">缺数量</text>
                       <text wx:if="{{line.discontinued}}" class="warn-tag">已下架</text>
                     </view>
                   </view>
                   <view class="draft-line-right">
                     <view wx:if="{{line.pending}}" class="price-pending-pill price-entry num"
-                      data-tab="pending" data-line="{{line.id}}" bindtap="openOrderSheet">
+                      data-tab="pending" data-line="{{line.id}}" catchtap="openOrderSheet">
                       <text class="price-pending-text">{{line.price}} ›</text>
                     </view>
                     <view wx:else class="price-tap price-tap-pill" data-line="{{line.id}}" data-customer="{{line.draftCustomerId}}"
-                      bindtap="openPriceEditSheet">
+                      catchtap="openPriceEditSheet">
                       <text class="price-tap-value num">{{line.price}}</text>
                       <text class="price-tap-edit">改</text>
                     </view>
@@ -583,19 +598,6 @@
                     </view>
                     <text wx:elif="{{line.showOriginText}}" class="price-origin-plain">{{line.priceSourceLabel}}</text>
                     <text wx:if="{{line.subtotalLabel}}" class="line-subtotal num">{{line.subtotalLabel}}</text>
-                  </view>
-                </view>
-                <view wx:if="{{editingLineId === line.id}}" class="line-edit">
-                  <view class="line-edit-fields">
-                    <input class="line-edit-input num" type="number" value="{{lineEdit.quantity}}" placeholder="数量"
-                      cursor-spacing="28" data-field="quantity" bindinput="editLineField" />
-                    <input class="line-edit-input" value="{{lineEdit.unit}}" placeholder="单位（如 袋）"
-                      cursor-spacing="28" data-field="unit" bindinput="editLineField" />
-                  </view>
-                  <text wx:if="{{lineEditError}}" class="line-edit-error">{{lineEditError}}</text>
-                  <view class="line-edit-actions">
-                    <button class="card-btn-ghost line-edit-btn" bindtap="cancelLineEdit">取消</button>
-                    <button class="order-sheet-primary line-edit-btn" disabled="{{busy}}" bindtap="saveLineEdit">保存这一行</button>
                   </view>
                 </view>
                 <view wx:if="{{priceHints[line.id]}}" class="price-hint">
@@ -635,9 +637,12 @@
                 style="transform: translateX({{swipedLineId === row.lineId ? '-140rpx' : '0'}});"
                 data-line="{{row.lineId}}" bindtouchstart="onLineTouchStart" bindtouchmove="onLineTouchMove"
                 bindtouchend="onLineTouchEnd" bindtouchcancel="onLineTouchEnd" bindtap="collapseSwipe">
-                <view class="drawer-row-head">
+                <view class="drawer-row-head" data-line="{{row.lineId}}" catchtap="openLineEditor">
                   <text class="drawer-row-title">{{row.showCustomer ? row.customerName + ' · ' : ''}}{{row.productName}}</text>
-                  <text class="drawer-qty num">{{row.quantity}} {{row.inputUnit}}</text>
+                  <view class="drawer-qty-pill num">
+                    <text class="drawer-qty">{{row.inputQuantity}} {{row.inputUnit}}</text>
+                    <text class="line-qty-edit">改</text>
+                  </view>
                 </view>
                 <view wx:if="{{row.discontinued}}" class="drawer-tags"><text class="warn-tag">已下架</text></view>
                 <text wx:if="{{row.metaLabel}}" class="drawer-meta">{{row.metaLabel}}</text>
@@ -658,6 +663,8 @@
                 </view>
                 <button class="card-btn-ghost drawer-spec-toggle" data-line="{{row.lineId}}" bindtap="toggleDrawerSpec">{{row.showSpec ? '收起单位/规格' : '改单位/规格'}}</button>
                 <view wx:if="{{row.showSpec}}" class="drawer-spec">
+                  <input class="drawer-field-input drawer-qty-input num" type="number" value="{{row.inputQuantity}}" placeholder="数量"
+                    cursor-spacing="28" data-line="{{row.lineId}}" data-field="quantity" bindinput="editPriceDrawerField" />
                   <input class="drawer-field-input" value="{{row.inputUnit}}" placeholder="单位（如 箱）"
                     cursor-spacing="28" data-line="{{row.lineId}}" data-field="unit" bindinput="editPriceDrawerField" />
                   <input class="drawer-field-input" value="{{row.inputSpecification}}" placeholder="规格（如 1kg）"
@@ -725,7 +732,7 @@
           <view class="quick-price-head">
             <text class="quick-price-index num">{{activePriceIndex + 1}}/{{priceDrawerRows.length}}</text>
             <text class="quick-price-title">{{activePriceRow.showCustomer ? activePriceRow.customerName + ' · ' : ''}}{{activePriceRow.productName}}</text>
-            <text class="quick-price-qty num">{{activePriceRow.quantity}} {{activePriceRow.inputUnit}}</text>
+            <text class="quick-price-qty num">{{activePriceRow.inputQuantity}} {{activePriceRow.inputUnit}}</text>
             <button class="quick-price-close" aria-label="收起速填条" bindtap="closeQuickPriceBar">收起</button>
           </view>
           <view wx:if="{{activePriceRow.partyId}}" class="quick-price-remember" bindtap="toggleQuickPriceRemember">
@@ -851,6 +858,59 @@
         <view class="price-edit-actions">
           <button class="card-btn-ghost" bindtap="closePriceEditSheet">取消</button>
           <button class="order-sheet-primary" disabled="{{busy}}" bindtap="savePriceEditSheet">保存单价</button>
+        </view>
+      </view>
+    </view>
+
+    <view wx:if="{{lineEditSheetRender}}" class="sheet-mask sheet-mask-top {{lineEditSheet ? 'is-open' : 'is-closing'}}"
+      bindtap="closeLineEditSheet">
+      <view class="sheet-panel line-edit-panel {{lineEditSheet ? 'is-open' : 'is-closing'}} {{lineEditKeyboardHeight ? 'is-keyboard' : ''}}"
+        style="{{lineEditKeyboardHeight ? 'margin-bottom: ' + lineEditKeyboardHeight + 'px;' : ''}}" catchtap="noop">
+        <view class="sheet-header">
+          <text class="sheet-title">改货品信息</text>
+          <button class="card-btn-ghost sheet-close" bindtap="closeLineEditSheet">关闭</button>
+        </view>
+        <text class="line-edit-product">{{lineEditSheetRender.customerName}} · {{lineEditSheetRender.productName}}</text>
+        <view class="line-edit">
+          <view class="line-edit-field">
+            <text class="line-edit-label">数量</text>
+            <view class="line-edit-stepper">
+              <button class="line-step-btn" aria-label="减少数量"
+                disabled="{{busy || (lineEditSheet ? lineEditSheet.minusDisabled : lineEditSheetRender.minusDisabled)}}"
+                data-delta="-1" bindtap="stepLineQuantity">−</button>
+              <input class="line-edit-input line-edit-qty-input num" type="number" placeholder="数量"
+                cursor-spacing="28" adjust-position="{{false}}" bindkeyboardheightchange="onLineEditKeyboardHeight"
+                value="{{lineEditSheet ? lineEditSheet.quantity : lineEditSheetRender.quantity}}"
+                data-field="quantity" bindinput="editLineField" />
+              <button class="line-step-btn" aria-label="增加数量" disabled="{{busy}}"
+                data-delta="1" bindtap="stepLineQuantity">＋</button>
+            </view>
+          </view>
+          <view class="line-edit-field">
+            <text class="line-edit-label">单位</text>
+            <input class="line-edit-input line-edit-unit-input" placeholder="如 箱 / 袋 / 件"
+              cursor-spacing="28" adjust-position="{{false}}" bindkeyboardheightchange="onLineEditKeyboardHeight"
+              value="{{lineEditSheet ? lineEditSheet.unit : lineEditSheetRender.unit}}"
+              data-field="unit" bindinput="editLineField" />
+            <view class="unit-chips">
+              <view wx:for="{{commonUnits}}" wx:key="*this"
+                class="unit-chip {{(lineEditSheet ? lineEditSheet.unit : lineEditSheetRender.unit) === item ? 'is-active' : ''}}"
+                data-unit="{{item}}" bindtap="pickCommonUnit">{{item}}</view>
+            </view>
+          </view>
+          <view class="line-edit-field">
+            <text class="line-edit-label">规格（选填）</text>
+            <input class="line-edit-input line-edit-spec-input" placeholder="如 1kg / 500g / 10袋装"
+              cursor-spacing="28" adjust-position="{{false}}" bindkeyboardheightchange="onLineEditKeyboardHeight"
+              value="{{lineEditSheet ? lineEditSheet.specification : lineEditSheetRender.specification}}"
+              data-field="specification" bindinput="editLineField" />
+          </view>
+        </view>
+        <text wx:if="{{lineEditSheet && lineEditSheet.priceMayRecalculate}}" class="line-edit-warn">修改单位或规格后，保存时将重新匹配单价</text>
+        <text wx:if="{{lineEditSheet && lineEditSheet.error}}" class="line-edit-error">{{lineEditSheet.error}}</text>
+        <view class="line-edit-actions">
+          <button class="card-btn-ghost line-edit-btn" bindtap="closeLineEditSheet">取消</button>
+          <button class="order-sheet-primary line-edit-btn" disabled="{{busy}}" bindtap="saveLineEdit">保存这一行</button>
         </view>
       </view>
     </view>

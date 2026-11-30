@@ -3720,3 +3720,231 @@ test('7.0-1 P0 regression: emoji at 120-char boundary in decision target never s
   const unresolved = toolEvent.payload.result.decisions.find(d => d.ruleId === 'customer.unresolved_mention');
   assert.equal(unresolved.target, emojiShop);
 });
+
+test('7.3-2 upgrades agentPrompt, ask_user tool description, and agent max_tokens to 4800', async () => {
+  assert.equal(agentPromptVersion, 'a1-agent-v5');
+  assert.match(agentPrompt, /没有提到客户店名/);
+  assert.match(agentPrompt, /不要只调用 ask_user 拒录/);
+  assert.match(agentPrompt, /justImportedFromImages/);
+  const askTool = agentTools.find(tool => tool.function.name === 'ask_user');
+  assert.ok(askTool);
+  assert.match(askTool.function.description, /空 customer 调 edit_draft/);
+  assert.doesNotMatch(askTool.function.description, /仅追问缺客户/);
+
+  const originalFetch = global.fetch;
+  const requests = [];
+  global.fetch = async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({
+      id: 'resp-732', model: 'deepseek-flash',
+      choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    const model = configuredAgentModel({ DISPATCH_TEXT_MODEL_KEY: 'test-key' });
+    await model([{ role: 'user', content: 'hi' }], new AbortController().signal, () => {}, ['edit_draft', 'ask_user']);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].max_tokens, 4800);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('7.3-2 records 4 images + 1 unnamed plain text losslessly into 5 customers with receipt and sourceTextExcerpt', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const pngBase = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lRJ0AAAAASUVORK5CYII=', 'base64');
+  const uploadDistinctImage = async (api, token, draft, marker) => {
+    const bytes = Buffer.concat([pngBase, Buffer.from(`#${marker}`)]);
+    const created = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(created.status, 201, JSON.stringify(created.data));
+    const materialId = created.data.material.id;
+    const uploaded = await api.request(`/v1/materials/${materialId}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(uploaded.status, 200, JSON.stringify(uploaded.data));
+    return materialId;
+  };
+
+  const imagePayloads = [
+    { operations: [
+      { action: 'add', customer: '丽湾海景', product: '虾滑', brand: '', specification: '', unit: '箱', quantity: '2', price: '' },
+      { action: 'add', customer: '丽湾海景', product: '鱼豆腐', brand: '', specification: '', unit: '袋', quantity: '3', price: '' },
+    ] },
+    { operations: [
+      { action: 'add', customer: '惠亿家', product: '蟹棒', brand: '', specification: '', unit: '袋', quantity: '4', price: '' },
+    ] },
+    { operations: [
+      { action: 'add', customer: '', product: '撒尿牛丸', brand: '', specification: '', unit: '袋', quantity: '2', price: '' },
+      { action: 'add', customer: '', product: '墨鱼丸', brand: '', specification: '', unit: '袋', quantity: '1', price: '' },
+    ] },
+    { operations: [
+      { action: 'add', customer: '兴隆', product: '豆皮', brand: '', specification: '', unit: '箱', quantity: '1', price: '' },
+    ] },
+  ];
+  const imageModel = async image => {
+    const marker = Number(/#(\d+)$/.exec(image.content.toString('latin1'))?.[1] ?? 0);
+    return imagePayloads[marker];
+  };
+
+  const unnamedText = '酸菜5件、鱼卷2袋、开花肠3袋、千叶豆腐2箱、培根1袋';
+  const modelInputs = [];
+  const agentModel = async messages => {
+    modelInputs.push(JSON.parse(messages[1].content));
+    return makeToolReply(['edit_draft', { operations: [
+      { action: 'add', customer: '', product: '酸菜', unit: '件', quantity: '5' },
+      { action: 'add', customer: '', product: '鱼卷', unit: '袋', quantity: '2' },
+      { action: 'add', customer: '', product: '开花肠', unit: '袋', quantity: '3' },
+      { action: 'add', customer: '', product: '千叶豆腐', unit: '箱', quantity: '2' },
+      { action: 'add', customer: '', product: '培根', unit: '袋', quantity: '1' },
+    ] }]);
+  };
+  // 模拟意图模型对无店名纯货品清单误判全假，图文同发兜底仍应进入草稿整理。
+  const intentModel = async () => ({ draft: false, query: false, preview: false, answering: false });
+
+  const api = await start(db, undefined, undefined, imageModel, undefined, agentModel, intentModel);
+  const token = await login(api, 'a');
+  const initial = await read(api, token);
+  const materialIds = [];
+  for (let i = 0; i < 4; i++) materialIds.push(await uploadDistinctImage(api, token, initial, i));
+
+  const submitted = await agentPost(api, token, 'turns', { ...agentInput(initial, unnamedText), materialIds });
+  assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+  const turn = await waitForAgent(api, token, submitted.data.turnId);
+  assert.equal(turn.status, 'completed', JSON.stringify(turn));
+
+  // organize() 应收到本回合 4 张图的导入摘要
+  assert.equal(modelInputs.length, 1);
+  assert.deepEqual(modelInputs[0].justImportedFromImages, [
+    { imageIndex: 1, customer: '丽湾海景', added: 2, unnamed: false },
+    { imageIndex: 2, customer: '惠亿家', added: 1, unnamed: false },
+    { imageIndex: 3, customer: '', added: 2, unnamed: true },
+    { imageIndex: 4, customer: '兴隆', added: 1, unnamed: false },
+  ]);
+
+  const after = await read(api, token);
+  assert.equal(after.customers.length, 5, JSON.stringify(after.customers));
+  const named = after.customers.filter(c => c.customer.trim());
+  assert.deepEqual(named.map(c => c.customer), ['丽湾海景', '惠亿家', '兴隆']);
+  const unnamedImage = after.customers[2];
+  assert.equal(unnamedImage.customer, '');
+  assert.deepEqual(unnamedImage.sourceMaterialIds, [materialIds[2]]);
+  assert.equal(unnamedImage.sourceTextExcerpt, undefined);
+  assert.deepEqual(unnamedImage.items.map(item => item.product), ['撒尿牛丸', '墨鱼丸']);
+
+  const unnamedTextCustomer = after.customers[4];
+  assert.equal(unnamedTextCustomer.customer, '');
+  assert.equal(unnamedTextCustomer.sourceMaterialIds, undefined);
+  assert.equal(unnamedTextCustomer.sourceTextExcerpt, unnamedText);
+  assert.deepEqual(unnamedTextCustomer.items.map(item => item.product), ['酸菜', '鱼卷', '开花肠', '千叶豆腐', '培根']);
+
+  // 清点回执应包含 5 家归属明细
+  const endEvent = turn.events.find(event => event.kind === 'end');
+  const summaryStep = turn.events.find(event => event.kind === 'step' && event.payload.id === 'summary' && event.payload.state === 'done');
+  for (const text of [endEvent.payload.text, summaryStep.payload.result]) {
+    assert.match(text, /本轮共整理 5 家（图 4 张 \+ 文字）/);
+    assert.match(text, /丽湾海景（图1 · 2样）/);
+    assert.match(text, /惠亿家（图2 · 1样）/);
+    assert.match(text, /未命名客户（图3 · 2样 · 待补店名）/);
+    assert.match(text, /兴隆（图4 · 1样）/);
+    assert.match(text, /未命名客户（文字 · 5样 · 待补店名）/);
+  }
+
+  // 未补齐店名前禁止预览出单
+  const blocked = await preview(api, token, after, randomUUID());
+  assert.equal(blocked.status, 400);
+
+  // 客户端尝试篡改已有客户 sourceTextExcerpt 应被服务端忽略；控制字符返回 400
+  const badControl = await api.request(`/v1/drafts/${after.id}`, { method: 'PUT', token, body: {
+    requestId: randomUUID(), revision: after.revision,
+    customers: after.customers.map(c => c.id === unnamedTextCustomer.id ? { ...c, sourceTextExcerpt: '坏\n摘要' } : c),
+  } });
+  assert.equal(badControl.status, 400);
+  const forged = await putCustomers(api, token, after, randomUUID(),
+    after.customers.map(c => c.id === unnamedTextCustomer.id ? { ...c, sourceTextExcerpt: '伪造摘要' } : c));
+  assert.equal(forged.customers[4].sourceTextExcerpt, unnamedText, '服务端应继承原 sourceTextExcerpt 防止篡改');
+
+  // 补齐两家未命名店名后即可正常预览并确认出单
+  const completed = await putCustomers(api, token, forged, randomUUID(), forged.customers.map((c, index) =>
+    index === 2 ? { ...c, customer: '手写老店', partyId: null }
+      : index === 4 ? { ...c, customer: '文本新店', partyId: null }
+      : { ...c, partyId: null }));
+  const reviewed = await preview(api, token, completed, randomUUID());
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.data));
+  assert.equal(reviewed.data.preview.customers.length, 5);
+  const formal = await confirm(api, token, reviewed.data.preview.previewId, randomUUID());
+  assert.equal(formal.status, 200, JSON.stringify(formal.data));
+});
+
+test('7.3-2 reports text pending honestly when images succeed but text asks back, supports 30-item text orders and image-text linking', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const pngBase = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lRJ0AAAAASUVORK5CYII=', 'base64');
+  const uploadDistinctImage = async (api, token, draft, marker) => {
+    const bytes = Buffer.concat([pngBase, Buffer.from(`#${marker}`)]);
+    const created = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(created.status, 201);
+    const materialId = created.data.material.id;
+    const uploaded = await api.request(`/v1/materials/${materialId}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(uploaded.status, 200);
+    return materialId;
+  };
+
+  let nextImagePayload = { operations: [
+    { action: 'add', customer: '兴隆', product: '虾滑', brand: '', specification: '', unit: '箱', quantity: '2', price: '' },
+  ] };
+  let nextAgentReply = () => makeToolReply(['ask_user', { questions: [{ customer: '', text: '请补充数量', options: [] }] }]);
+  const api = await start(db, undefined, undefined, async () => nextImagePayload, undefined,
+    async () => nextAgentReply(),
+    async () => ({ draft: true, query: false, preview: false, answering: false }));
+  const token = await login(api, 'a');
+
+  // 1. 图文同发时图片落库但文字被拒/追问：回执须诚实提示「文字部分待确认」，绝不笼统只说「草稿已更新。」
+  let draft = await read(api, token);
+  const m1 = await uploadDistinctImage(api, token, draft, 10);
+  const t1 = await agentPost(api, token, 'turns', { ...agentInput(draft, '酸菜要一些'), materialIds: [m1] });
+  assert.equal(t1.status, 202);
+  const done1 = await waitForAgent(api, token, t1.data.turnId);
+  assert.equal(done1.status, 'completed');
+  const end1 = done1.events.find(event => event.kind === 'end').payload.text;
+  assert.match(end1, /本轮共整理 1 家（图 1 张，文字部分待确认）：兴隆（图1 · 1样）/);
+  assert.notEqual(end1, '草稿已更新。');
+
+  // 2. 单段纯文本录入 30 样无店名大单不再触发 invalid_agent_tool，全部归入同一个未命名客户并安全截断含 emoji 的 sourceTextExcerpt
+  draft = await read(api, token);
+  const bigOps = Array.from({ length: 30 }, (_, index) => ({
+    action: 'add', customer: '', product: `冷库货品${index + 1}`, unit: '袋', quantity: '1',
+  }));
+  const bigText = `${'甲'.repeat(119)}😀 ` + bigOps.map(op => `${op.product} 1袋`).join('、');
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: bigOps }]);
+  const t2 = await agentPost(api, token, 'turns', agentInput(draft, bigText));
+  assert.equal(t2.status, 202);
+  const done2 = await waitForAgent(api, token, t2.data.turnId);
+  assert.equal(done2.status, 'completed', JSON.stringify(done2));
+  const afterBig = await read(api, token);
+  const bigUnnamed = afterBig.customers.filter(c => !c.customer.trim());
+  assert.equal(bigUnnamed.length, 1, '30 样无店名货品必须归入同一个未命名客户');
+  assert.equal(bigUnnamed[0].items.length, 30);
+  assert.ok(bigUnnamed[0].sourceTextExcerpt.length <= 120);
+  assert.ok(bigUnnamed[0].sourceTextExcerpt.endsWith('…'));
+  assert.equal(Buffer.from(bigUnnamed[0].sourceTextExcerpt).toString(), bigUnnamed[0].sourceTextExcerpt, 'UTF-16 截断不得拆断代理项');
+
+  // 3. 保护既有行为：图文同发且文字明确指明「图 1 是丽湾海景」时可正常关联命名并更新回执
+  await api.request(`/v1/drafts/${afterBig.id}/clear`, { method: 'POST', token,
+    body: { revision: afterBig.revision, requestId: randomUUID() } });
+  draft = await read(api, token);
+  const m2 = await uploadDistinctImage(api, token, draft, 20);
+  nextImagePayload = { operations: [
+    { action: 'add', customer: '', product: '虾滑', brand: '', specification: '', unit: '箱', quantity: '2', price: '' },
+    { action: 'add', customer: '', product: '蟹棒', brand: '', specification: '', unit: '袋', quantity: '3', price: '' },
+  ] };
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'fill', target: 1, customer: '丽湾海景' },
+  ] }]);
+  const t3 = await agentPost(api, token, 'turns', { ...agentInput(draft, '图 1 是丽湾海景'), materialIds: [m2] });
+  assert.equal(t3.status, 202);
+  const done3 = await waitForAgent(api, token, t3.data.turnId);
+  assert.equal(done3.status, 'completed', JSON.stringify(done3));
+  const afterNamed = await read(api, token);
+  assert.equal(afterNamed.customers.length, 1);
+  assert.equal(afterNamed.customers[0].customer, '丽湾海景');
+  assert.equal(afterNamed.customers[0].items.length, 2);
+  const end3 = done3.events.find(event => event.kind === 'end').payload.text;
+  assert.match(end3, /本轮共整理 1 家（图 1 张 \+ 文字）：丽湾海景（图1 · 2样）/);
+});

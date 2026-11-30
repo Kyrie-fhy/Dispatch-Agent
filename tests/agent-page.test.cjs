@@ -1912,7 +1912,7 @@ test('6.5-10 fills a missing customer name inline and drops the stale prompt', a
   await page.login();
   assert.equal(page.data.draftSummary.unnamedCustomers.length, 1);
   assert.deepEqual(page.data.draftSummary.unnamedCustomers[0], { id: customerId, label: '第 1 位客户',
-    materialIds: [], itemsSummary: '水饺 2箱 共 1 样' });
+    materialIds: [], itemsSummary: '水饺 2箱 共 1 样', sourceTextExcerpt: '' });
   assert.equal(page.data.draftSummary.customers[0].unnamed, true);
   assert.equal(page.data.turns[0].questions.length, 0, '旧店名文本追问由实时待填店名卡承接');
   assert.equal(page.data.turns[0].showNameCard, true, '未命名客户由结构化待填店名卡承接');
@@ -5990,4 +5990,72 @@ test('7.1-r3-3 guards every btn-* flex:none class with an explicit width across 
   assert.match(wxssRule(customersWxss, '.head-create'), /white-space:\s*nowrap/);
   assert.match(wxssRule(customersWxss, '.section-add'), /width:\s*auto/);
   assert.match(wxssRule(customersWxss, '.section-add'), /white-space:\s*nowrap/);
+});
+
+test('7.3-2 renders sourceTextExcerpt in unnamed customer card, customer modal, and undo delete', async t => {
+  const draft = order();
+  const baseLine = { ...draft.customers[0].items[0], brand: '', specification: '', price: '10' };
+  const imgCustomerId = draft.customers[0].id;
+  Object.assign(draft.customers[0], {
+    customer: '',
+    sourceMaterialIds: ['m-unnamed-img'],
+    items: [{ ...baseLine, id: 'line-img-1', product: '虾滑', quantity: '2', unit: '箱' }],
+  });
+  delete draft.customers[0].partyId;
+  const textCustomerId = 'cust-unnamed-text';
+  const excerpt = '酸菜5件、鱼卷2袋、开花肠3袋、虾丸1箱、墨鱼丸2袋';
+  draft.customers.push({
+    id: textCustomerId,
+    customer: '',
+    sourceTextExcerpt: excerpt,
+    items: [
+      { ...baseLine, id: 'line-txt-1', product: '酸菜', quantity: '5', unit: '件' },
+      { ...baseLine, id: 'line-txt-2', product: '鱼卷', quantity: '2', unit: '袋' },
+    ],
+  });
+
+  const { page, setDraft, handle } = setup(t, order());
+  let current = draft;
+  setDraft(current);
+  const puts = [];
+  handle(request => {
+    if (request.method === 'PUT' && request.path === `/drafts/${draft.id}`) {
+      puts.push(request.data);
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.draftSummary.unnamedCustomers.length, 2);
+  assert.deepEqual(page.data.draftSummary.unnamedCustomers[0], {
+    id: imgCustomerId, label: '第 1 位客户',
+    materialIds: ['m-unnamed-img'], itemsSummary: '虾滑 2箱 共 1 样', sourceTextExcerpt: '',
+  });
+  assert.deepEqual(page.data.draftSummary.unnamedCustomers[1], {
+    id: textCustomerId, label: '第 2 位客户',
+    materialIds: [], itemsSummary: '酸菜 5件、鱼卷 2袋 共 2 样', sourceTextExcerpt: excerpt,
+  });
+
+  page.openCustomerSheet(tap({ customer: textCustomerId }));
+  assert.equal(page.data.customerSheet.sourceTextExcerpt, excerpt);
+  assert.equal(page.data.customerSheetRender.sourceTextExcerpt, excerpt);
+  assert.deepEqual(page.data.customerSheet.materialIds, []);
+
+  // 删除未命名纯文本客户最后一条明细并撤销，应带回 sourceTextExcerpt。
+  await page.deleteDraftLine(tap({ customer: textCustomerId, line: 'line-txt-1' }));
+  await page.deleteDraftLine(tap({ customer: textCustomerId, line: 'line-txt-2' }));
+  assert.equal(page.data.draftSummary.unnamedCustomers.length, 1);
+  await page.undoDeleteLine();
+  const restored = puts.at(-1).customers.find(entry => entry.id === textCustomerId);
+  assert.equal(restored.sourceTextExcerpt, excerpt);
+  assert.equal(page.data.draftSummary.unnamedCustomers[1].sourceTextExcerpt, excerpt);
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('原文：{{unnamed.sourceTextExcerpt}}'));
+  assert.ok(wxml.includes('原文：{{customerSheetRender.sourceTextExcerpt}}'));
 });

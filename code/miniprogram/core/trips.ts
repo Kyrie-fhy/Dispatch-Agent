@@ -15,7 +15,7 @@ export interface PendingImageConflict {
   existingUnit: string;
 }
 export interface CustomerDraft { id: string; customer: string; items: ItemInput[]; partyId?: string | null;
-  sourceMaterialIds?: string[]; pendingConflicts?: PendingImageConflict[] }
+  sourceMaterialIds?: string[]; sourceTextExcerpt?: string; pendingConflicts?: PendingImageConflict[] }
 export interface TripDraft { id: string; revision: number; customers: CustomerDraft[] }
 export interface CustomerOrder extends CustomerDraft { items: OrderLine[]; totalCents: number }
 export interface TripVersion {
@@ -200,9 +200,37 @@ export function mergePendingConflicts(...groups: (PendingImageConflict[] | undef
   return merged.length ? merged : undefined;
 }
 
+export function clipSourceTextExcerpt(value: string, limit = 120): string {
+  const collapsed = value.replace(/\0/g, '').replace(/\s+/g, ' ').trim();
+  if (!collapsed) return '';
+  let out = '';
+  let truncated = false;
+  for (const ch of collapsed) {
+    const code = ch.charCodeAt(0);
+    if (ch.length === 1 && code >= 0xd800 && code <= 0xdfff) continue;
+    if (out.length + ch.length > limit) {
+      truncated = true;
+      break;
+    }
+    out += ch;
+  }
+  if (!truncated) return out;
+  const maxBody = Math.max(0, limit - 1);
+  let body = '';
+  for (const ch of out) {
+    if (body.length + ch.length > maxBody) break;
+    body += ch;
+  }
+  return `${body.trimEnd()}…`;
+}
+
 function validSourceMaterialIds(value: unknown): boolean {
   return value === undefined || (Array.isArray(value) && value.length <= 20
     && value.every(id => typeof id === 'string' && !!id));
+}
+
+function validSourceTextExcerpt(value: unknown): boolean {
+  return value === undefined || (typeof value === 'string' && value.length <= 160 && !value.includes('\0'));
 }
 
 function validPendingConflicts(value: unknown): boolean {
@@ -218,6 +246,7 @@ function isCustomers(value: unknown): value is CustomerDraft[] {
   const valid = value.every(customer => isObject(customer) && isDraft({ ...customer, revision: 0 })
     && (customer.partyId === undefined || customer.partyId === null || (typeof customer.partyId === 'string' && !!customer.partyId))
     && validSourceMaterialIds(customer.sourceMaterialIds)
+    && validSourceTextExcerpt(customer.sourceTextExcerpt)
     && validPendingConflicts(customer.pendingConflicts));
   return valid && unique(value.map(customer => customer.id)) && unique(value.flatMap(customer => customer.items.map((item: ItemInput) => item.id)));
 }

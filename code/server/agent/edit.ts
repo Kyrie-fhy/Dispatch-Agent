@@ -103,7 +103,9 @@ function normalizeAddFill(op: Record<string, unknown>, draft: TripDraft, source:
         });
       }
     }
-    if (typeof normalizedOp.customer === 'string' && !normalizedOp.customer.trim()) delete normalizedOp.customer;
+    if (normalizedOp.customer === null || (typeof normalizedOp.customer === 'string' && !normalizedOp.customer.trim())) {
+      delete normalizedOp.customer;
+    }
   }
   for (const key of unionKeys) delete normalizedOp[key];
   for (const field of textFields) {
@@ -118,7 +120,7 @@ function normalizeAddFill(op: Record<string, unknown>, draft: TripDraft, source:
 
 export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[], source: string, previous?: PreviousQuestions,
   confirmed = false, directory?: CustomerDirectory, catalogEnabled = false) {
-  if (!isObject(value) || !Array.isArray(value.operations) || !value.operations.length || value.operations.length > 24) invalidTool();
+  if (!isObject(value) || !Array.isArray(value.operations) || !value.operations.length || value.operations.length > 64) invalidTool();
   const decisions: ControlDecision[] = [];
   const withDecisions = <T extends object>(payload: T): T & { decisions?: ControlDecision[] } =>
     decisions.length ? { ...payload, decisions: clipDecisions(decisions) } : payload;
@@ -187,7 +189,7 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
       return issues('请说明要填写的确切数量。');
     }
     const contextSource = priorText ? `${source} ${priorText}` : source;
-    const merged = mergeOrder(next, { operations: edits }, names, contextSource, true);
+    const merged = mergeOrder(next, { operations: edits }, names, contextSource, true, undefined, undefined, source);
     conflicts = merged.conflicts;
     if (!merged.draft && !conflicts.length) return withDecisions({ issues: merged.issues });
     if (merged.draft) next.customers = merged.draft.customers;

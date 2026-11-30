@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { nullablePrice } from '../miniprogram/core/orders';
-import { CustomerDraft, emptyTrip, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
+import { clipSourceTextExcerpt, CustomerDraft, emptyTrip, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
 import { loadCatalog } from './catalog';
 import { setAccount, transaction } from './database';
@@ -180,10 +180,17 @@ export class DraftStore {
         'SELECT id FROM dispatch.materials WHERE account_id = $1 AND draft_id = $2 AND id = ANY($3::uuid[])',
         [accountId, draft.id, restoredMaterialIds])).rows.map(({ id }) => id) : []);
       const customers = draft.customers.map(customer => {
-        const { sourceMaterialIds: requested, pendingConflicts: _ignoredConflicts, ...fields } = customer;
+        const { sourceMaterialIds: requested, sourceTextExcerpt: requestedExcerpt, pendingConflicts: _ignoredConflicts, ...fields } = customer;
         // 已有客户继承服务端记录，撤销重建的客户只能恢复本草稿的材料。
         const sourceMaterialIds = mergeSourceMaterialIds(sourceMaterialIdsById.has(customer.id)
           ? sourceMaterialIdsById.get(customer.id) : requested?.filter(id => allowedMaterials.has(id)));
+        const priorCustomer = priorCustomersById.get(customer.id);
+        // 已有客户继承服务端原文摘要（防客户端篡改）；撤销重建的未命名客户允许恢复已校验摘要。
+        const sourceTextExcerpt = priorCustomer
+          ? priorCustomer.sourceTextExcerpt
+          : !fields.customer.trim() && requestedExcerpt
+            ? clipSourceTextExcerpt(requestedExcerpt, 120) || undefined
+            : undefined;
         const items = fields.items.map(item => {
           const prior = oldLines.get(item.id);
           const nextItem = reconcileManualItem(item, prior?.item, prior?.partyId === customer.partyId && prior?.customerId === customer.id);
@@ -192,8 +199,9 @@ export class DraftStore {
           }
           return nextItem;
         });
-        const pendingConflicts = reconcilePendingConflicts({ ...fields, items }, priorCustomersById.get(customer.id));
+        const pendingConflicts = reconcilePendingConflicts({ ...fields, items }, priorCustomer);
         return { ...fields, ...(sourceMaterialIds ? { sourceMaterialIds } : {}),
+          ...(sourceTextExcerpt ? { sourceTextExcerpt } : {}),
           ...(pendingConflicts ? { pendingConflicts } : {}), items };
       });
       // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库、熟客价与成交价，

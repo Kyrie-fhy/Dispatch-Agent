@@ -114,6 +114,15 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
       }
       sourceMaterialIds = [...new Set(customer.sourceMaterialIds)];
     }
+    let sourceTextExcerpt: string | undefined;
+    if (customer.sourceTextExcerpt !== undefined) {
+      if (typeof customer.sourceTextExcerpt !== 'string' || !cleanText(customer.sourceTextExcerpt, 160)
+        || /[\x00-\x1F\x7F]/.test(customer.sourceTextExcerpt)) {
+        throw new HttpError(400, 'invalid_draft', '草稿的来源原文摘要不正确');
+      }
+      const trimmed = customer.sourceTextExcerpt.trim();
+      if (trimmed) sourceTextExcerpt = trimmed;
+    }
     const fields = [customer.id, customer.customer];
     const items = customer.items.map(draftItemFields);
     for (const item of items) fields.push(...Object.values(itemFields(item)));
@@ -122,6 +131,7 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     }
     return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }),
       ...(sourceMaterialIds?.length ? { sourceMaterialIds } : {}),
+      ...(sourceTextExcerpt ? { sourceTextExcerpt } : {}),
       ...(customer.pendingConflicts?.length ? { pendingConflicts: customer.pendingConflicts } : {}) };
   });
   return { draft: { id, revision: draft.revision, customers }, requestId: body.requestId,

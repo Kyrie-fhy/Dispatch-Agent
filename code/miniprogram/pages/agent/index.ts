@@ -61,7 +61,7 @@ type TodoGroup = { key: 'missingUnit' | 'missingQuantity' | 'pendingPrice'; titl
 type LineEdit = { quantity: string; unit: string };
 type UndoDeleteBar = { text: string; lineId: string };
 type DeletedLine = { draftCustomerId: string; customer: string; partyId: string | null;
-  lineIndex: number; line: ItemInput; sourceMaterialIds?: string[] };
+  lineIndex: number; line: ItemInput; sourceMaterialIds?: string[]; sourceTextExcerpt?: string };
 type DrawerVoiceTarget = '' | 'row' | 'batch';
 type DrawerVoicePhase = '' | '准备录音' | '录音中' | '正在识别';
 type PriceEditSheet = { draftCustomerId: string; lineId: string; customerName: string; productName: string;
@@ -74,7 +74,8 @@ type SheetPreviewCustomer = ReturnType<typeof tripView>['customers'][number] & {
 type SheetPreview = Omit<ReturnType<typeof tripView>, 'customers'> & {
   id: string; pendingPrices: number; allPending: boolean; displayTotal: string;
   customers: SheetPreviewCustomer[] };
-type CustomerSheet = { id: string; label: string; value: string; materialIds: string[]; itemsSummary: string };
+type CustomerSheet = { id: string; label: string; value: string; materialIds: string[]; itemsSummary: string;
+  sourceTextExcerpt: string };
 const draftConflicts = ['draft_changed', 'draft_confirmed', 'draft_not_found', 'preview_not_found', 'material_draft_changed'];
 const choiceConflicts = ['draft_changed', 'draft_confirmed', 'draft_not_found', 'agent_busy', 'customer_already_linked',
   'customer_not_linked', 'draft_customer_not_found'];
@@ -420,7 +421,8 @@ function draftSummary(draft: TripDraft, pending: number, choiceCount = 0, catalo
   const unnamedCustomers = draft.customers.flatMap((customer, index) => customer.customer.trim()
     ? [] : [{ id: customer.id, label: `第 ${index + 1} 位客户`,
       materialIds: (customer.sourceMaterialIds ?? []).slice(0, 3),
-      itemsSummary: customerItemsSummary(customer.items) }]);
+      itemsSummary: customerItemsSummary(customer.items),
+      sourceTextExcerpt: customer.sourceTextExcerpt ?? '' }]);
   const unnamedLineCounts: Record<string, number> = {};
   for (const customer of draft.customers) {
     unnamedLineCounts[customer.id] = customer.items.filter(line =>
@@ -1321,7 +1323,8 @@ Page({
     this.showCustomerSheet({ id, label: customer.customer.trim() || '未命名客户',
       value: this.data.inlineCustomerDrafts[id] ?? customer.customer,
       materialIds: (customer.sourceMaterialIds ?? []).slice(0, 3),
-      itemsSummary: customerItemsSummary(customer.items) });
+      itemsSummary: customerItemsSummary(customer.items),
+      sourceTextExcerpt: customer.sourceTextExcerpt ?? '' });
   },
 
   closeCustomerSheet(): void {
@@ -2154,7 +2157,8 @@ Page({
     this.resetUndoDelete();
     this.deletedLine = { draftCustomerId: customer.id, customer: customer.customer,
       partyId: customer.partyId ?? null, lineIndex, line: { ...line },
-      sourceMaterialIds: customer.sourceMaterialIds?.slice() };
+      sourceMaterialIds: customer.sourceMaterialIds?.slice(),
+      ...(customer.sourceTextExcerpt ? { sourceTextExcerpt: customer.sourceTextExcerpt } : {}) };
     const customers = draft.customers
       .map(entry => entry.id === customer.id
         ? { ...entry, items: entry.items.filter(item => item.id !== lineId) }
@@ -2219,7 +2223,8 @@ Page({
           const kept = customers.filter(entry => entry.customer.trim() || entry.items.some(item => !isPlaceholder(item)));
           customers = [...kept, { id: snapshot.draftCustomerId, customer: snapshot.customer,
             partyId: snapshot.partyId, items: [{ ...restoredLine }],
-            ...(snapshot.sourceMaterialIds?.length ? { sourceMaterialIds: snapshot.sourceMaterialIds } : {}) }];
+            ...(snapshot.sourceMaterialIds?.length ? { sourceMaterialIds: snapshot.sourceMaterialIds } : {}),
+            ...(snapshot.sourceTextExcerpt ? { sourceTextExcerpt: snapshot.sourceTextExcerpt } : {}) }];
         }
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers,
           ...(autoPriced ? { repriceLineIds: [snapshot.line.id],
@@ -2607,7 +2612,8 @@ Page({
       this.setData({ priceDrawerError: '' });
       this.showCustomerSheet({ id: first.id, label: '未命名客户',
         value: this.data.inlineCustomerDrafts[first.id] ?? customer?.customer ?? '',
-        materialIds: first.materialIds, itemsSummary: first.itemsSummary });
+        materialIds: first.materialIds, itemsSummary: first.itemsSummary,
+        sourceTextExcerpt: first.sourceTextExcerpt });
       this.notify('先填上店名就能出单');
       return;
     }

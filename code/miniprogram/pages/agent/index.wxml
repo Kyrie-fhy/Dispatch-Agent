@@ -351,6 +351,7 @@
                     </view>
                     <text class="unnamed-thumb-hint">点图看原单</text>
                   </view>
+                  <text wx:if="{{unnamed.sourceTextExcerpt}}" class="unnamed-text-excerpt muted">原文：{{unnamed.sourceTextExcerpt}}</text>
                   <text class="unnamed-items-summary">{{unnamed.itemsSummary}}</text>
                 </view>
                 <view class="inline-customer-line">
@@ -780,6 +781,7 @@
             </view>
             <text class="unnamed-thumb-hint">点图看原单</text>
           </view>
+          <text wx:if="{{customerSheetRender.sourceTextExcerpt}}" class="unnamed-text-excerpt muted">原文：{{customerSheetRender.sourceTextExcerpt}}</text>
           <text class="unnamed-items-summary">{{customerSheetRender.itemsSummary}}</text>
         </view>
         <input class="drawer-price-input sheet-name-input" value="{{customerSheet ? customerSheet.value : customerSheetRender.value}}" placeholder="输入客户店名"

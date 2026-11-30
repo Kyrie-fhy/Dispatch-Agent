@@ -5398,14 +5398,17 @@ test('7.1-polish-2A centers the three buttons, adds keyboard spacing and hides t
 
   assert.ok(agentWxml.includes("priceDrawerRows.length && !activePriceRow}}\" class=\"batch-voice-bar\""),
     '速填条激活时收起连报语音条');
-  assert.ok(agentWxml.includes('class="drawer-price-input num quick-price-input" type="digit" confirm-type="next"\n                cursor-spacing="32"'),
+  assert.match(agentWxml, /<input[^>]*class="drawer-price-input num quick-price-input"[^>]*cursor-spacing="32"/,
     '速填条价格输入框设置 cursor-spacing=32');
-  for (const token of ['class="price-edit-input num" type="digit" placeholder="输入单价（元）"\n            cursor-spacing="28"',
-    'class="line-edit-input line-edit-qty-input num" type="number" placeholder="数量"\n                cursor-spacing="28"',
-    'class="drawer-field-input" value="{{row.inputUnit}}" placeholder="单位（如 箱）"\n                    cursor-spacing="28"',
-    'class="inline-customer-input" value="{{inlineCustomerDrafts[unnamed.id]}}" placeholder="输入客户店名"\n                    confirm-type="done" cursor-spacing="28"',
-    'class="drawer-price-input sheet-name-input"', 'class="gate-input num" value="{{activationCode}}" maxlength="40" placeholder="输入开通码"']) {
-    assert.ok(agentWxml.includes(token), `缺少键盘间距结构 ${token}`);
+  for (const pattern of [
+    /<input[^>]*class="price-edit-input num"[^>]*type="digit"[^>]*placeholder="输入单价（元）"[^>]*cursor-spacing="28"/,
+    /<input[^>]*class="line-edit-input line-edit-qty-input num"[^>]*type="number"[^>]*placeholder="数量"[^>]*cursor-spacing="28"/,
+    /<input[^>]*class="drawer-field-input"[^>]*value="\{\{row\.inputUnit\}\}"[^>]*placeholder="单位（如 箱）"[^>]*cursor-spacing="28"/,
+    /<input[^>]*class="inline-customer-input"[^>]*value="\{\{inlineCustomerDrafts\[unnamed\.id\]\}\}"[^>]*placeholder="输入客户店名"[^>]*confirm-type="done"[^>]*cursor-spacing="28"/,
+    /<input[^>]*class="drawer-price-input sheet-name-input"[^>]*cursor-spacing="28"/,
+    /<input[^>]*class="gate-input num"[^>]*value="\{\{activationCode\}\}"[^>]*maxlength="40"[^>]*placeholder="输入开通码"[^>]*cursor-spacing="28"/,
+  ]) {
+    assert.match(agentWxml, pattern, `缺少键盘间距结构 ${pattern}`);
   }
   assert.ok(agentWxml.includes('cursor-spacing="28"', '订单本补充输入框设置 cursor-spacing=28'));
   assert.ok(deliveryWxml.includes('class="stepper-input num" type="number" maxlength="16" value="{{fieldEdit.receivedQuantity}}" cursor-spacing="28"'));
@@ -5671,13 +5674,15 @@ test('7.1-polish-2B clears the regular price input and keeps the keyboard open',
   assert.equal(page.data.priceValueFocus, false);
 
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const appWxss = read('app.wxss');
   const pageWxml = read('pages/customers/index.wxml');
   const pageWxss = read('pages/customers/index.wxss');
   assert.ok(pageWxml.includes('catchtap="clearPriceValue"'));
   assert.ok(pageWxml.includes('bindconfirm="savePrice"'));
   assert.ok(pageWxml.includes('focus="{{priceValueFocus}}"'));
   assert.match(pageWxss, /\.modal-close\s*\{[^}]*display:\s*flex\s*;/);
-  assert.match(pageWxss, /\.input-clear-btn\s*\{[^}]*width:\s*64rpx[^}]*height:\s*64rpx/);
+  assert.match(appWxss, /\.input-clear-btn\s*\{[^}]*width:\s*72rpx[^}]*height:\s*72rpx/);
+  assert.equal(/\.input-clear-btn\s*\{/.test(pageWxss), false, '熟客页不再局部重复定义旧 .input-clear-btn');
 });
 
 // ---- 7.1-r3-2 对话缩略图修复、横向缩略图条与常驻清除本趟 ----
@@ -6590,4 +6595,260 @@ test('7.3-4 static guard verifies lineEditSheet keyboard avoidance, left/right t
   for (const token of ['.line-edit-panel', '.line-step-btn', '.unit-chips', '.unit-chip.is-active', '.customer-origin-btn']) {
     assert.ok(wxss.includes(token), `缺少 7.3-4 样式 ${token}`);
   }
+});
+
+// ---- 7.3-5 全站输入框显眼「× 清空」胶囊与高对比清除统一 ----
+
+test('7.3-5 static guard verifies global clear styles in app.wxss, 5 wide price pills, and no duplicate page clear CSS', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const appWxss = read('app.wxss');
+  const appNoComments = appWxss.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.equal(/\*/.test(appNoComments), false, 'app.wxss 不得使用通配符 *');
+
+  assert.match(appWxss, /\.input-clear-pill\s*\{[^}]*min-height:\s*56rpx[^}]*background:\s*#E2E8F0[^}]*border:\s*1rpx solid #CBD5E1[^}]*color:\s*#1E293B/,
+    'app.wxss 必须定义高对比带字 .input-clear-pill');
+  assert.match(appWxss, /\.input-clear-pill:active\s*\{[^}]*background:\s*#CBD5E1[^}]*scale\(0\.96\)/);
+  assert.match(appWxss, /\.input-clear-btn\s*\{[^}]*width:\s*72rpx[^}]*height:\s*72rpx/,
+    'app.wxss 必须定义 72rpx 触控热区的 .input-clear-btn');
+  assert.match(appWxss, /\.input-clear-icon\s*\{[^}]*width:\s*44rpx[^}]*height:\s*44rpx[^}]*background:\s*#64748B[^}]*color:\s*#FFFFFF/,
+    'app.wxss 必须定义 44rpx 实心深灰圆白 × 的 .input-clear-icon');
+  assert.match(appWxss, /\.input-clear-btn:active\s+\.input-clear-icon\s*\{[^}]*background:\s*#334155/);
+  assert.match(appWxss, /\.input-clear-wrap\s*>\s*input\s*\{[^}]*padding-right:\s*76rpx/);
+
+  // 5 处宽单价输入框全部升级为 .input-clear-pill 且包含「清空」文字
+  const pillCases = [
+    ['pages/agent/index.wxml', 'clearPriceEditInput'],
+    ['pages/agent/index.wxml', 'clearQuickPriceInput'],
+    ['pages/trip-delivery/index.wxml', 'clearDeliveryPrice'],
+    ['pages/customers/index.wxml', 'clearPriceValue'],
+    ['pages/workspace/sheet.wxml', 'clearDeliveryPrice'],
+  ];
+  for (const [file, handler] of pillCases) {
+    const wxml = read(file).replace(/<!--[\s\S]*?-->/g, '');
+    const pattern = new RegExp(`<view[^>]*class="input-clear-pill"[^>]*aria-label="清空单价"[^>]*catchtap="${handler}"[^>]*>[\\s\\S]*?清空[\\s\\S]*?</view>`);
+    assert.match(wxml, pattern, `${file} 的 ${handler} 必须使用带字「× 清空」胶囊 .input-clear-pill`);
+  }
+
+  // 四页不再重复定义旧 .input-clear-btn / .input-clear-icon，且宽单价框右侧留足 156rpx
+  for (const page of ['agent', 'customers', 'trip-delivery', 'workspace']) {
+    const wxss = read(`pages/${page}/index.wxss`);
+    assert.equal(/\.input-clear-btn\s*\{/.test(wxss), false, `${page}/index.wxss 不得残留局部 .input-clear-btn`);
+    assert.equal(/\.input-clear-icon\s*\{/.test(wxss), false, `${page}/index.wxss 不得残留局部 .input-clear-icon`);
+    assert.match(wxss, /padding(?:-right)?:\s*(?:0\s+)?156rpx/, `${page}/index.wxss 宽单价输入框须预留 156rpx 右内边距`);
+  }
+
+  // 全站高频输入框清除按钮绑定齐备
+  const agentWxml = read('pages/agent/index.wxml');
+  for (const handler of ['clearComposerText', 'clearInlineCustomerName', 'clearSheetCustomerName',
+    'clearLineField', 'clearPriceDrawerField', 'clearActivationCode']) {
+    assert.ok(agentWxml.includes(`catchtap="${handler}"`), `agent/index.wxml 缺少清除绑定 ${handler}`);
+  }
+  const customersWxml = read('pages/customers/index.wxml');
+  for (const handler of ['clearSearch', 'clearCreateName', 'clearNewAlias', 'clearPriceSearch', 'clearPriceField']) {
+    assert.ok(customersWxml.includes(`catchtap="${handler}"`), `customers/index.wxml 缺少清除绑定 ${handler}`);
+  }
+  const profileWxml = read('pages/profile/index.wxml');
+  assert.ok(profileWxml.includes('catchtap="clearActivationCode"'), 'profile/index.wxml 缺少开通码清除绑定');
+});
+
+test('7.3-5 agent clear handlers clear fields cleanly, keep focus, and block when busy', async t => {
+  const blank = emptyTrip(() => 'draft-735-blank');
+  const { page, setDraft } = setup(t, order());
+  setDraft(blank);
+  await page.onShow();
+  await page.login();
+
+  // 1. 底部聊天输入框 clearComposerText：清理 text / voiceMeta / voiceCorrectionHint 并更新 canClearTrip
+  page.voiceMeta = { rawText: '老王三箱水饺', corrected: true };
+  page.setData({ text: '老王三箱水饺', voiceCorrectionHint: '已按词表纠偏', focusInput: false });
+  page.syncCanClearTrip();
+  assert.equal(page.data.canClearTrip, true);
+
+  page.setData({ busy: true });
+  page.clearComposerText();
+  assert.equal(page.data.text, '老王三箱水饺', 'busy 态点击清除聊天框必须拦截');
+  assert.ok(page.voiceMeta, 'busy 态不清理 voiceMeta');
+
+  page.setData({ busy: false });
+  page.clearComposerText();
+  assert.equal(page.data.text, '');
+  assert.equal(page.voiceMeta, null);
+  assert.equal(page.data.voiceCorrectionHint, '');
+  assert.equal(page.data.focusInput, true);
+  assert.equal(page.data.canClearTrip, false);
+
+  // 2. 开通码输入框 clearActivationCode
+  page.setData({ activationCode: 'DZ-1234-5678', error: '开通码无效', busy: true });
+  page.clearActivationCode();
+  assert.equal(page.data.activationCode, 'DZ-1234-5678', 'busy 态不清除开通码');
+  page.setData({ busy: false });
+  page.clearActivationCode();
+  assert.equal(page.data.activationCode, '');
+  assert.equal(page.data.error, '');
+
+  // 3. 补店名（行内 & 弹窗）、改货品弹窗、待填价单位/规格、改单价/速填条 busy 拦截
+  const rich = order();
+  rich.customers[0].customer = '';
+  rich.customers[0].items[0].price = null;
+  rich.customers[0].items[0].unit = '箱';
+  rich.customers[0].items[0].specification = '1kg';
+  const customerId = rich.customers[0].id;
+  const lineId = rich.customers[0].items[0].id;
+  setDraft(rich);
+  await page.reload();
+
+  // 对话内补店名
+  page.editInlineCustomerName({ ...tap({ customer: customerId }), detail: { value: '临时店名' } });
+  assert.equal(page.data.inlineCustomerDrafts[customerId], '临时店名');
+  page.setData({ busy: true });
+  page.clearInlineCustomerName(tap({ customer: customerId }));
+  assert.equal(page.data.inlineCustomerDrafts[customerId], '临时店名', 'busy 态不清除行内补店名');
+  page.setData({ busy: false });
+  page.clearInlineCustomerName(tap({ customer: customerId }));
+  assert.equal(page.data.inlineCustomerDrafts[customerId], '');
+
+  // 补店名弹窗：清零保持聚焦且不关弹窗
+  page.openCustomerSheet(tap({ customer: customerId }));
+  page.editSheetCustomerName({ detail: { value: '丽湾海景' } });
+  assert.equal(page.data.customerSheet.value, '丽湾海景');
+  page.setData({ busy: true });
+  page.clearSheetCustomerName();
+  assert.equal(page.data.customerSheet.value, '丽湾海景', 'busy 态不清除弹窗店名');
+  page.setData({ busy: false });
+  page.clearSheetCustomerName();
+  assert.ok(page.data.customerSheet, '清空后不得误关弹窗');
+  assert.equal(page.data.customerSheet.value, '');
+  assert.equal(page.data.inlineCustomerDrafts[customerId], '');
+  assert.equal(page.data.customerSheetFocus, true, '清空后保持店名输入框聚焦');
+  page.onCustomerSheetBlur();
+  assert.equal(page.data.customerSheetFocus, false);
+  page.closeCustomerSheet();
+
+  // 改货品信息弹窗：数量/单位/规格分别可一键清空，且 busy 拦截
+  page.openLineEditor(tap({ line: lineId }));
+  assert.equal(page.data.lineEditSheet.quantity, '2');
+  assert.equal(page.data.lineEditSheet.unit, '箱');
+  assert.equal(page.data.lineEditSheet.specification, '1kg');
+  page.setData({ busy: true });
+  page.clearLineField(tap({ field: 'unit' }));
+  assert.equal(page.data.lineEditSheet.unit, '箱', 'busy 态不清除改货单位');
+  page.setData({ busy: false });
+  page.clearLineField(tap({ field: 'quantity' }));
+  assert.equal(page.data.lineEditSheet.quantity, '');
+  assert.equal(page.data.lineEditSheet.minusDisabled, true);
+  page.clearLineField(tap({ field: 'unit' }));
+  assert.equal(page.data.lineEditSheet.unit, '');
+  page.clearLineField(tap({ field: 'specification' }));
+  assert.equal(page.data.lineEditSheet.specification, '');
+  assert.ok(page.data.lineEditSheet, '清空字段不得误关改货弹窗');
+  page.closeLineEditSheet();
+
+  // 待填价展开单位/规格：单字段路径清空 + busy 拦截
+  page.openPriceDrawer(tap({}));
+  page.selectPriceDrawerRow(tap({ line: lineId }));
+  page.editPriceDrawerPrice({ ...tap({ line: lineId }), detail: { value: '30.00' } });
+  page.setData({ busy: true });
+  page.clearQuickPriceInput();
+  assert.equal(page.data.activePriceInput, '30.00', 'busy 态不清除速填条单价');
+  page.clearPriceDrawerField(tap({ line: lineId, field: 'specification' }));
+  assert.equal(page.data.priceDrawerRows[0].inputSpecification, '1kg', 'busy 态不清除待填价规格');
+  page.setData({ busy: false });
+
+  const patches = [];
+  const origSetData = page.setData.bind(page);
+  page.setData = patch => { patches.push(patch); origSetData(patch); };
+  page.clearPriceDrawerField(tap({ line: lineId, field: 'specification' }));
+  page.setData = origSetData;
+  const specPatch = patches.at(-1);
+  assert.equal(Object.prototype.hasOwnProperty.call(specPatch, 'priceDrawerRows'), false, '单字段路径清空不整组回传');
+  assert.equal(specPatch['priceDrawerRows[0].inputSpecification'], '');
+  assert.equal(page.data.priceDrawerRows[0].inputSpecification, '');
+
+  // 改单价弹窗 busy 拦截
+  page.setData({ priceEditSheet: { draftCustomerId: customerId, lineId, customerName: '王记', productName: '水饺',
+    quantity: '2', unit: '箱', price: '30.00', catalogPriceCents: null, catalogPriceText: '', partyId: null,
+    originalPriceSource: '', remember: false, forgetRegular: false, error: '', createAndRemember: false,
+    openedRevision: rich.revision }, busy: true });
+  page.clearPriceEditInput();
+  assert.equal(page.data.priceEditSheet.price, '30.00', 'busy 态不清除改单价弹窗');
+  page.setData({ busy: false });
+});
+
+test('7.3-5 customers and profile clear handlers clear inputs and respect busy guard', async t => {
+  const { pageFor, handle } = setup(t, order());
+  const customers = pageFor('customers');
+  const profile = pageFor('profile');
+  agentSession.token = token;
+  const searchQueries = [];
+  handle(request => {
+    if (request.path === '/catalog/search') {
+      searchQueries.push(request.query.get('q'));
+      request.ok({ variants: [] });
+      return true;
+    }
+    return false;
+  });
+
+  // 熟客搜索框
+  customers.setData({
+    customers: [{ id: 'c1', name: '王记餐饮' }, { id: 'c2', name: '丽湾海景' }],
+    filteredCustomers: [{ id: 'c2', name: '丽湾海景' }],
+    search: '丽湾',
+    busy: true,
+  });
+  customers.clearSearch();
+  assert.equal(customers.data.search, '丽湾', 'busy 态不清除熟客搜索');
+  customers.setData({ busy: false });
+  customers.clearSearch();
+  assert.equal(customers.data.search, '');
+  assert.equal(customers.data.filteredCustomers.length, 2, '清空搜索恢复全量熟客列表');
+
+  // 新建熟客店名 & 新增叫法
+  customers.setData({ createName: '新门店', createError: '重名', newAlias: '老王', aliasError: '冲突', busy: true });
+  customers.clearCreateName();
+  customers.clearNewAlias();
+  assert.equal(customers.data.createName, '新门店');
+  assert.equal(customers.data.newAlias, '老王');
+  customers.setData({ busy: false });
+  customers.clearCreateName();
+  customers.clearNewAlias();
+  assert.equal(customers.data.createName, '');
+  assert.equal(customers.data.createError, '');
+  assert.equal(customers.data.newAlias, '');
+  assert.equal(customers.data.aliasError, '');
+
+  // 货品库搜索 & 库外货品四字段
+  customers.setData({
+    priceSearch: '安井',
+    priceProduct: '水饺',
+    priceBrand: '安井',
+    priceSpecification: '1kg',
+    priceUnit: '袋',
+    priceError: '请检查',
+    busy: true,
+  });
+  await customers.clearPriceSearch();
+  customers.clearPriceField(tap({ field: 'priceProduct' }));
+  assert.equal(customers.data.priceSearch, '安井');
+  assert.equal(customers.data.priceProduct, '水饺');
+  assert.equal(searchQueries.length, 0);
+
+  customers.setData({ busy: false });
+  await customers.clearPriceSearch();
+  assert.equal(customers.data.priceSearch, '');
+  assert.deepEqual(searchQueries, ['']);
+  for (const field of ['priceProduct', 'priceBrand', 'priceSpecification', 'priceUnit']) {
+    customers.clearPriceField(tap({ field }));
+    assert.equal(customers.data[field], '', `应清空 ${field}`);
+  }
+  assert.equal(customers.data.priceError, '');
+
+  // 我的页开通码输入框
+  profile.setData({ activationCode: 'DZ-9999-8888', error: '开通码无效', busy: true });
+  profile.clearActivationCode();
+  assert.equal(profile.data.activationCode, 'DZ-9999-8888', 'busy 态不清除我的页开通码');
+  profile.setData({ busy: false });
+  profile.clearActivationCode();
+  assert.equal(profile.data.activationCode, '');
+  assert.equal(profile.data.error, '');
 });

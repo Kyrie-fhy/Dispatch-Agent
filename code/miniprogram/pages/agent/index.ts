@@ -554,7 +554,7 @@ Page({
     priceEditSheet: null as PriceEditSheet | null, priceEditSheetRender: null as PriceEditSheet | null,
     priceEditFocus: false, priceEditKeyboardHeight: 0,
     customerSheet: null as CustomerSheet | null, customerSheetRender: null as CustomerSheet | null,
-    customerSheetKeyboardHeight: 0,
+    customerSheetFocus: false, customerSheetKeyboardHeight: 0,
     inlineCustomerDrafts: {} as Record<string, string>,
   },
   draft: null as TripDraft | null,
@@ -762,7 +762,7 @@ Page({
       editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '',
       lineEditSheet: null, lineEditSheetRender: null, lineEditKeyboardHeight: 0,
       priceEditSheet: null, priceEditSheetRender: null, priceEditFocus: false,
-      priceEditKeyboardHeight: 0, customerSheetKeyboardHeight: 0 });
+      priceEditKeyboardHeight: 0, customerSheetFocus: false, customerSheetKeyboardHeight: 0 });
     applyNavTitle('录单助手');
   },
 
@@ -825,6 +825,11 @@ Page({
 
   onActivationInput(event: WechatMiniprogram.Input) {
     this.setData({ activationCode: event.detail.value, error: '' });
+  },
+
+  clearActivationCode(): void {
+    if (this.data.busy) return;
+    this.setData({ activationCode: '', error: '' });
   },
 
   submitActivation() {
@@ -927,7 +932,7 @@ Page({
         pendingMaterial: '', voiceRetry: false, inputMode: 'text', voiceCorrectionHint: '',
         orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
         orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false, activeJumpCustomerId: '', customerSheet: null, customerSheetRender: null,
-        customerSheetKeyboardHeight: 0,
+        customerSheetFocus: false, customerSheetKeyboardHeight: 0,
         activePriceLineId: '', activePriceRow: null, activePriceIndex: -1, activePriceInput: '', quickPriceFocus: false,
         priceDrawerFilledCount: 0, quickPriceActionLabel: '下一项',
         expandedQuestions: {}, expandedChangeTurns: {},
@@ -1075,6 +1080,13 @@ Page({
       this.voiceMeta = null;
       this.setData({ text, voiceCorrectionHint: '' });
     } else this.setData({ text });
+    this.syncCanClearTrip();
+  },
+
+  clearComposerText(): void {
+    if (this.data.busy) return;
+    this.voiceMeta = null;
+    this.setData({ text: '', voiceCorrectionHint: '', focusInput: true });
     this.syncCanClearTrip();
   },
 
@@ -1347,7 +1359,7 @@ Page({
       clearTimeout(this.customerSheetTimer);
       this.customerSheetTimer = null;
     }
-    this.setData({ error: '', customerSheet: sheet, customerSheetRender: sheet });
+    this.setData({ error: '', customerSheet: sheet, customerSheetRender: sheet, customerSheetFocus: false });
   },
 
   openCustomerSheet(event: WechatMiniprogram.TouchEvent): void {
@@ -1364,7 +1376,7 @@ Page({
 
   closeCustomerSheet(): void {
     if (this.customerSheetTimer !== null) clearTimeout(this.customerSheetTimer);
-    this.setData({ customerSheet: null, customerSheetKeyboardHeight: 0 });
+    this.setData({ customerSheet: null, customerSheetFocus: false, customerSheetKeyboardHeight: 0 });
     if (!this.data.customerSheetRender) return;
     this.customerSheetTimer = setTimeout(() => {
       this.customerSheetTimer = null;
@@ -1378,12 +1390,37 @@ Page({
     this.setData({ inlineCustomerDrafts: { ...this.data.inlineCustomerDrafts, [id]: event.detail.value } });
   },
 
+  clearInlineCustomerName(event: WechatMiniprogram.TouchEvent): void {
+    if (this.data.busy || this.data.polling) return;
+    const id = String(event.currentTarget.dataset.customer ?? '');
+    if (!id) return;
+    this.setData({ inlineCustomerDrafts: { ...this.data.inlineCustomerDrafts, [id]: '' } });
+  },
+
   editSheetCustomerName(event: WechatMiniprogram.Input) {
     if (!this.data.customerSheet) return;
     const value = event.detail.value;
     const updated = { ...this.data.customerSheet, value };
     this.setData({ customerSheet: updated, customerSheetRender: updated,
       inlineCustomerDrafts: { ...this.data.inlineCustomerDrafts, [updated.id]: value } });
+  },
+
+  clearSheetCustomerName(): void {
+    if (this.data.busy || this.data.polling || !this.data.customerSheet) return;
+    const updated = { ...this.data.customerSheet, value: '' };
+    this.setData({
+      customerSheet: updated,
+      customerSheetRender: updated,
+      inlineCustomerDrafts: { ...this.data.inlineCustomerDrafts, [updated.id]: '' },
+      customerSheetFocus: true,
+      error: '',
+    });
+  },
+
+  onCustomerSheetBlur(): void {
+    if (this.data.customerSheetFocus || this.data.customerSheetKeyboardHeight) {
+      this.setData({ customerSheetFocus: false, customerSheetKeyboardHeight: 0 });
+    }
   },
 
   saveInlineCustomerName(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
@@ -1471,7 +1508,7 @@ Page({
 
   clearPriceEditInput() {
     const sheet = this.data.priceEditSheet;
-    if (!sheet) return;
+    if (this.data.busy || !sheet) return;
     this.setData({ priceEditSheet: { ...sheet, price: '', error: '' }, priceEditFocus: true });
   },
 
@@ -1793,6 +1830,7 @@ Page({
   },
 
   clearQuickPriceInput(): void {
+    if (this.data.busy) return;
     const lineId = this.data.activePriceLineId;
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
     if (index < 0) return;
@@ -2016,6 +2054,13 @@ Page({
     const field = String(event.currentTarget.dataset.field ?? '');
     if (field !== 'quantity' && field !== 'unit' && field !== 'specification') return;
     this.updateLineEditValues({ [field]: String(event.detail.value ?? '') });
+  },
+
+  clearLineField(event: WechatMiniprogram.TouchEvent): void {
+    if (this.data.busy || !this.data.lineEditSheet) return;
+    const field = String(event.currentTarget.dataset.field ?? '');
+    if (field !== 'quantity' && field !== 'unit' && field !== 'specification') return;
+    this.updateLineEditValues({ [field]: '' });
   },
 
   stepLineQuantity(event: WechatMiniprogram.TouchEvent) {
@@ -2562,9 +2607,20 @@ Page({
     const lineId = String(event.currentTarget.dataset.line ?? '');
     const field = String(event.currentTarget.dataset.field ?? '');
     if (field !== 'quantity' && field !== 'unit' && field !== 'specification') return;
+    this.setPriceDrawerFieldValue(lineId, field, String(event.detail.value ?? ''));
+  },
+
+  clearPriceDrawerField(event: WechatMiniprogram.TouchEvent): void {
+    if (this.data.busy) return;
+    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const field = String(event.currentTarget.dataset.field ?? '');
+    if (field !== 'quantity' && field !== 'unit' && field !== 'specification') return;
+    this.setPriceDrawerFieldValue(lineId, field, '');
+  },
+
+  setPriceDrawerFieldValue(lineId: string, field: 'quantity' | 'unit' | 'specification', value: string): void {
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
     if (index < 0) return;
-    const value = String(event.detail.value ?? '');
     const key = field === 'quantity' ? 'inputQuantity' : field === 'unit' ? 'inputUnit' : 'inputSpecification';
     const priceDrawerDirty = Boolean(this.priceDrawerCustomers(
       this.data.priceDrawerRows.map((row, cursor) => cursor === index ? { ...row, [key]: value } : row)));

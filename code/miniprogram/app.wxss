@@ -204,6 +204,100 @@ button { margin-top: 20rpx; font-size: 30rpx; border-radius: var(--radius-md); }
 .customer-options .option { margin: 0; max-width: 100%; overflow-wrap: anywhere; }
 .option-active { background: var(--primary-weak); color: var(--primary); }
 
+/* ---- 7.3-5 全站高对比输入框一键清除组件 ---- */
+.price-input-box, .input-clear-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.input-clear-wrap > input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  padding-right: 76rpx;
+}
+.input-clear-pill {
+  position: absolute;
+  top: 50%;
+  right: 12rpx;
+  z-index: 2;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4rpx;
+  box-sizing: border-box;
+  min-height: 56rpx;
+  padding: 0 18rpx;
+  background: #E2E8F0;
+  border: 1rpx solid #CBD5E1;
+  border-radius: var(--radius-pill);
+  color: #1E293B;
+  font-size: 26rpx;
+  font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
+  transition: background-color var(--dur-fast) var(--ease-out), transform var(--dur-press) var(--ease-out);
+}
+.input-clear-pill::before {
+  content: "";
+  position: absolute;
+  top: -8rpx;
+  right: -6rpx;
+  bottom: -8rpx;
+  left: -6rpx;
+}
+.input-clear-pill:active {
+  background: #CBD5E1;
+  transform: translateY(-50%) scale(0.96);
+}
+.input-clear-pill-x {
+  font-size: 30rpx;
+  font-weight: 700;
+  line-height: 1;
+}
+.input-clear-btn {
+  position: absolute;
+  top: 50%;
+  right: 4rpx;
+  z-index: 2;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 72rpx;
+  height: 72rpx;
+  border-radius: 50%;
+}
+.input-clear-btn-inline {
+  position: static;
+  top: auto;
+  right: auto;
+  transform: none;
+  flex: none;
+}
+.input-clear-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44rpx;
+  height: 44rpx;
+  background: #64748B;
+  border-radius: 50%;
+  color: #FFFFFF;
+  font-size: 30rpx;
+  font-weight: 700;
+  line-height: 1;
+  transition: background-color var(--dur-fast) var(--ease-out), transform var(--dur-press) var(--ease-out);
+}
+.input-clear-btn:active .input-clear-icon {
+  background: #334155;
+  transform: scale(0.94);
+}
+
 @media (prefers-reduced-motion: reduce) {
   page {
     --dur-press: 0.01ms;

@@ -169,6 +169,11 @@ Page({
     this.setData({ activationCode: event.detail.value, error: '' });
   },
 
+  clearActivationCode(): void {
+    if (this.data.busy) return;
+    this.setData({ activationCode: '', error: '' });
+  },
+
   submitActivation(): Promise<void> | undefined {
     if (agentSession.token || this.retiredToken) return;
     const activationCode = this.data.activationCode.trim();

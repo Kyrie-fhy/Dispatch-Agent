@@ -93,9 +93,14 @@
     <view wx:if="{{authGate === 'activation'}}" class="card gate-card">
       <text class="gate-title">首次使用请输入开通码</text>
       <text class="gate-desc">请输入管理员发来的开通码（如 DZ-XXXX-XXXX），绑定一次后以后直接微信登录</text>
-      <input class="gate-input num" value="{{activationCode}}" maxlength="40" placeholder="输入开通码"
-        placeholder-class="gate-placeholder" focus="{{true}}" disabled="{{busy}}" cursor-spacing="28"
-        bindinput="onActivationInput" bindconfirm="submitActivation" />
+      <view class="input-clear-wrap">
+        <input class="gate-input num" value="{{activationCode}}" maxlength="40" placeholder="输入开通码"
+          placeholder-class="gate-placeholder" focus="{{true}}" disabled="{{busy}}" cursor-spacing="28"
+          bindinput="onActivationInput" bindconfirm="submitActivation" />
+        <view wx:if="{{activationCode && !busy}}" class="input-clear-btn" aria-label="清空开通码" catchtap="clearActivationCode">
+          <text class="input-clear-icon">×</text>
+        </view>
+      </view>
       <text wx:if="{{error}}" class="gate-error">{{error}}</text>
       <button class="btn-primary gate-btn" loading="{{busy}}" disabled="{{busy}}" bindtap="submitActivation">确认开通</button>
       <button class="btn-ghost gate-btn" disabled="{{busy}}" bindtap="cancelActivation">返回微信登录</button>
@@ -355,9 +360,15 @@
                   <text class="unnamed-items-summary">{{unnamed.itemsSummary}}</text>
                 </view>
                 <view class="inline-customer-line">
-                  <input class="inline-customer-input" value="{{inlineCustomerDrafts[unnamed.id]}}" placeholder="输入客户店名"
-                    confirm-type="done" cursor-spacing="28" data-customer="{{unnamed.id}}" bindinput="editInlineCustomerName"
-                    bindconfirm="saveInlineCustomerName" />
+                  <view class="input-clear-wrap inline-customer-input-wrap">
+                    <input class="inline-customer-input" value="{{inlineCustomerDrafts[unnamed.id]}}" placeholder="输入客户店名"
+                      confirm-type="done" cursor-spacing="28" data-customer="{{unnamed.id}}" bindinput="editInlineCustomerName"
+                      bindconfirm="saveInlineCustomerName" />
+                    <view wx:if="{{inlineCustomerDrafts[unnamed.id] && !busy && !polling}}" class="input-clear-btn"
+                      aria-label="清空店名" data-customer="{{unnamed.id}}" catchtap="clearInlineCustomerName">
+                      <text class="input-clear-icon">×</text>
+                    </view>
+                  </view>
                   <button class="inline-customer-save" aria-label="保存店名" disabled="{{busy || polling}}"
                     data-customer="{{unnamed.id}}" bindtap="saveInlineCustomerName">
                     <image class="inline-customer-save-icon" src="/pages/agent/icons/check.svg" />
@@ -665,10 +676,22 @@
                 <view wx:if="{{row.showSpec}}" class="drawer-spec">
                   <input class="drawer-field-input drawer-qty-input num" type="number" value="{{row.inputQuantity}}" placeholder="数量"
                     cursor-spacing="28" data-line="{{row.lineId}}" data-field="quantity" bindinput="editPriceDrawerField" />
-                  <input class="drawer-field-input" value="{{row.inputUnit}}" placeholder="单位（如 箱）"
-                    cursor-spacing="28" data-line="{{row.lineId}}" data-field="unit" bindinput="editPriceDrawerField" />
-                  <input class="drawer-field-input" value="{{row.inputSpecification}}" placeholder="规格（如 1kg）"
-                    cursor-spacing="28" data-line="{{row.lineId}}" data-field="specification" bindinput="editPriceDrawerField" />
+                  <view class="input-clear-wrap drawer-field-wrap">
+                    <input class="drawer-field-input" value="{{row.inputUnit}}" placeholder="单位（如 箱）"
+                      cursor-spacing="28" data-line="{{row.lineId}}" data-field="unit" bindinput="editPriceDrawerField" />
+                    <view wx:if="{{row.inputUnit && !busy}}" class="input-clear-btn" aria-label="清空单位"
+                      data-line="{{row.lineId}}" data-field="unit" catchtap="clearPriceDrawerField">
+                      <text class="input-clear-icon">×</text>
+                    </view>
+                  </view>
+                  <view class="input-clear-wrap drawer-field-wrap">
+                    <input class="drawer-field-input" value="{{row.inputSpecification}}" placeholder="规格（如 1kg）"
+                      cursor-spacing="28" data-line="{{row.lineId}}" data-field="specification" bindinput="editPriceDrawerField" />
+                    <view wx:if="{{row.inputSpecification && !busy}}" class="input-clear-btn" aria-label="清空规格"
+                      data-line="{{row.lineId}}" data-field="specification" catchtap="clearPriceDrawerField">
+                      <text class="input-clear-icon">×</text>
+                    </view>
+                  </view>
                 </view>
               </view>
             </view>
@@ -750,8 +773,9 @@
                 focus="{{quickPriceFocus}}" value="{{activePriceInput}}" placeholder="输入单价（元）"
                 data-line="{{activePriceRow.lineId}}" bindinput="editPriceDrawerPrice" bindblur="onQuickPriceBlur"
                 bindconfirm="confirmAndNextPriceRow" />
-              <view wx:if="{{activePriceInput}}" class="input-clear-btn" aria-label="清空单价" catchtap="clearQuickPriceInput">
-                <text class="input-clear-icon">×</text>
+              <view wx:if="{{activePriceInput && !busy}}" class="input-clear-pill" aria-label="清空单价" catchtap="clearQuickPriceInput">
+                <text class="input-clear-pill-x">×</text>
+                <text>清空</text>
               </view>
             </view>
             <button class="quick-price-next" disabled="{{busy || polling}}" bindtap="confirmAndNextPriceRow">{{quickPriceActionLabel}}</button>
@@ -798,10 +822,16 @@
           <text wx:if="{{customerSheetRender.sourceTextExcerpt}}" class="unnamed-text-excerpt muted">原文：{{customerSheetRender.sourceTextExcerpt}}</text>
           <text class="unnamed-items-summary">{{customerSheetRender.itemsSummary}}</text>
         </view>
-        <input class="drawer-price-input sheet-name-input" value="{{customerSheet ? customerSheet.value : customerSheetRender.value}}" placeholder="输入客户店名"
-          confirm-type="done" cursor-spacing="28" adjust-position="{{false}}" bindkeyboardheightchange="onCustomerSheetKeyboardHeight"
-          data-customer="{{customerSheetRender.id}}" bindinput="editSheetCustomerName"
-          bindconfirm="saveCustomerSheet" />
+        <view class="input-clear-wrap">
+          <input class="drawer-price-input sheet-name-input" value="{{customerSheet ? customerSheet.value : customerSheetRender.value}}" placeholder="输入客户店名"
+            confirm-type="done" cursor-spacing="28" focus="{{customerSheetFocus}}" adjust-position="{{false}}" bindkeyboardheightchange="onCustomerSheetKeyboardHeight"
+            data-customer="{{customerSheetRender.id}}" bindinput="editSheetCustomerName" bindblur="onCustomerSheetBlur"
+            bindconfirm="saveCustomerSheet" />
+          <view wx:if="{{customerSheet && customerSheet.value && !busy && !polling}}" class="input-clear-btn"
+            aria-label="清空店名" catchtap="clearSheetCustomerName">
+            <text class="input-clear-icon">×</text>
+          </view>
+        </view>
         <view wx:if="{{quickCustomers.length}}" class="quick-customers">
           <text class="quick-customers-label">点选常用熟客</text>
           <view class="quick-customers-list">
@@ -850,8 +880,9 @@
             bindkeyboardheightchange="onPriceEditKeyboardHeight"
             value="{{priceEditSheet ? priceEditSheet.price : priceEditSheetRender.price}}"
             bindinput="editPriceModalInput" bindconfirm="savePriceEditSheet" bindblur="onPriceEditBlur" />
-          <view wx:if="{{priceEditSheet && priceEditSheet.price}}" class="input-clear-btn" aria-label="清空单价" catchtap="clearPriceEditInput">
-            <text class="input-clear-icon">×</text>
+          <view wx:if="{{priceEditSheet && priceEditSheet.price && !busy}}" class="input-clear-pill" aria-label="清空单价" catchtap="clearPriceEditInput">
+            <text class="input-clear-pill-x">×</text>
+            <text>清空</text>
           </view>
         </view>
         <text wx:if="{{priceEditSheet && priceEditSheet.error}}" class="price-edit-error">{{priceEditSheet.error}}</text>
@@ -878,20 +909,32 @@
               <button class="line-step-btn" aria-label="减少数量"
                 disabled="{{busy || (lineEditSheet ? lineEditSheet.minusDisabled : lineEditSheetRender.minusDisabled)}}"
                 data-delta="-1" bindtap="stepLineQuantity">−</button>
-              <input class="line-edit-input line-edit-qty-input num" type="number" placeholder="数量"
-                cursor-spacing="28" adjust-position="{{false}}" bindkeyboardheightchange="onLineEditKeyboardHeight"
-                value="{{lineEditSheet ? lineEditSheet.quantity : lineEditSheetRender.quantity}}"
-                data-field="quantity" bindinput="editLineField" />
+              <view class="input-clear-wrap line-edit-qty-wrap">
+                <input class="line-edit-input line-edit-qty-input num" type="number" placeholder="数量"
+                  cursor-spacing="28" adjust-position="{{false}}" bindkeyboardheightchange="onLineEditKeyboardHeight"
+                  value="{{lineEditSheet ? lineEditSheet.quantity : lineEditSheetRender.quantity}}"
+                  data-field="quantity" bindinput="editLineField" />
+                <view wx:if="{{lineEditSheet && lineEditSheet.quantity && !busy}}" class="input-clear-btn"
+                  aria-label="清空数量" data-field="quantity" catchtap="clearLineField">
+                  <text class="input-clear-icon">×</text>
+                </view>
+              </view>
               <button class="line-step-btn" aria-label="增加数量" disabled="{{busy}}"
                 data-delta="1" bindtap="stepLineQuantity">＋</button>
             </view>
           </view>
           <view class="line-edit-field">
             <text class="line-edit-label">单位</text>
-            <input class="line-edit-input line-edit-unit-input" placeholder="如 箱 / 袋 / 件"
-              cursor-spacing="28" adjust-position="{{false}}" bindkeyboardheightchange="onLineEditKeyboardHeight"
-              value="{{lineEditSheet ? lineEditSheet.unit : lineEditSheetRender.unit}}"
-              data-field="unit" bindinput="editLineField" />
+            <view class="input-clear-wrap">
+              <input class="line-edit-input line-edit-unit-input" placeholder="如 箱 / 袋 / 件"
+                cursor-spacing="28" adjust-position="{{false}}" bindkeyboardheightchange="onLineEditKeyboardHeight"
+                value="{{lineEditSheet ? lineEditSheet.unit : lineEditSheetRender.unit}}"
+                data-field="unit" bindinput="editLineField" />
+              <view wx:if="{{lineEditSheet && lineEditSheet.unit && !busy}}" class="input-clear-btn"
+                aria-label="清空单位" data-field="unit" catchtap="clearLineField">
+                <text class="input-clear-icon">×</text>
+              </view>
+            </view>
             <view class="unit-chips">
               <view wx:for="{{commonUnits}}" wx:key="*this"
                 class="unit-chip {{(lineEditSheet ? lineEditSheet.unit : lineEditSheetRender.unit) === item ? 'is-active' : ''}}"
@@ -900,10 +943,16 @@
           </view>
           <view class="line-edit-field">
             <text class="line-edit-label">规格（选填）</text>
-            <input class="line-edit-input line-edit-spec-input" placeholder="如 1kg / 500g / 10袋装"
-              cursor-spacing="28" adjust-position="{{false}}" bindkeyboardheightchange="onLineEditKeyboardHeight"
-              value="{{lineEditSheet ? lineEditSheet.specification : lineEditSheetRender.specification}}"
-              data-field="specification" bindinput="editLineField" />
+            <view class="input-clear-wrap">
+              <input class="line-edit-input line-edit-spec-input" placeholder="如 1kg / 500g / 10袋装"
+                cursor-spacing="28" adjust-position="{{false}}" bindkeyboardheightchange="onLineEditKeyboardHeight"
+                value="{{lineEditSheet ? lineEditSheet.specification : lineEditSheetRender.specification}}"
+                data-field="specification" bindinput="editLineField" />
+              <view wx:if="{{lineEditSheet && lineEditSheet.specification && !busy}}" class="input-clear-btn"
+                aria-label="清空规格" data-field="specification" catchtap="clearLineField">
+                <text class="input-clear-icon">×</text>
+              </view>
+            </view>
           </view>
         </view>
         <text wx:if="{{lineEditSheet && lineEditSheet.priceMayRecalculate}}" class="line-edit-warn">修改单位或规格后，保存时将重新匹配单价</text>
@@ -990,9 +1039,15 @@
         <button class="dock-btn" aria-label="切换语音或打字" bindtap="toggleInputMode">
           <image class="dock-icon" src="{{inputMode === 'text' ? '/pages/agent/icons/mic.svg' : '/pages/agent/icons/keyboard.svg'}}" />
         </button>
-        <textarea wx:if="{{inputMode === 'text'}}" class="dock-input" value="{{text}}" maxlength="{{textOrderLimit}}" auto-height
-          show-confirm-bar="{{false}}" focus="{{focusInput && !busy}}"
-          placeholder="{{confirmed ? '说少收、补价或查进度…' : '发截图、语音或打字记单…'}}" disabled="{{busy}}" bindinput="editText" />
+        <block wx:if="{{inputMode === 'text'}}">
+          <textarea class="dock-input" value="{{text}}" maxlength="{{textOrderLimit}}" auto-height
+            show-confirm-bar="{{false}}" focus="{{focusInput && !busy}}"
+            placeholder="{{confirmed ? '说少收、补价或查进度…' : '发截图、语音或打字记单…'}}" disabled="{{busy}}" bindinput="editText" />
+          <view wx:if="{{text && !busy}}" class="input-clear-btn input-clear-btn-inline"
+            aria-label="清空输入" catchtap="clearComposerText">
+            <text class="input-clear-icon">×</text>
+          </view>
+        </block>
         <view wx:else class="voice-wrap">
           <view class="voice-pad {{voicePhase === '录音中' ? 'recording' : ''}}" bindtap="voiceTap">
             <image class="voice-icon" src="{{voicePhase === '录音中' ? '/pages/agent/icons/stop.svg' : '/pages/agent/icons/mic.svg'}}" />

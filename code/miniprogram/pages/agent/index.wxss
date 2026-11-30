@@ -412,9 +412,9 @@ page {
 .inline-customer-row + .inline-customer-row { margin-top: 12rpx; }
 .inline-customer-label { color: var(--ink-2); font-size: 28rpx; font-weight: 600; }
 .inline-customer-line { display: flex; align-items: center; gap: 14rpx; width: 100%; }
+.inline-customer-input-wrap { flex: 1 1 0; width: 0; min-width: 0; }
 .inline-customer-input {
-  flex: 1 1 0;
-  width: 0;
+  width: 100%;
   min-width: 0;
   box-sizing: border-box;
   height: 84rpx;
@@ -1334,6 +1334,7 @@ page {
 .drawer-ref-btn { flex: 0 0 auto; min-width: 160rpx; min-height: 80rpx; padding: 10rpx 20rpx; }
 .drawer-spec-toggle { width: 100%; height: 80rpx; margin: 0; }
 .drawer-spec { display: flex; gap: 12rpx; animation: dp-fade-up var(--dur-fast) var(--ease-out); }
+.drawer-field-wrap { flex: 1 1 0; width: 0; min-width: 0; }
 .drawer-field-input {
   flex: 1;
   min-width: 0;
@@ -1622,6 +1623,8 @@ page {
   font-size: 32rpx;
   line-height: 88rpx;
 }
+.line-edit-qty-wrap { flex: 1 1 0; width: 0; min-width: 0; }
+.line-edit-qty-wrap > .line-edit-qty-input { padding: 0 76rpx; }
 .line-edit-qty-input { text-align: center; font-size: 36rpx; font-weight: 700; }
 .unit-chips { display: flex; flex-wrap: wrap; gap: 12rpx; }
 .unit-chip {
@@ -1728,50 +1731,14 @@ page {
 .price-edit-actions .card-btn-ghost { flex: 1 1 0; min-width: 0; height: 88rpx; }
 .price-edit-actions .order-sheet-primary { flex: 1 1 0; height: 88rpx; }
 
-/* ---- 7.1-polish-2A 价格输入框内嵌一键清除 ---- */
-.price-input-box {
-  position: relative;
-  display: flex;
-  align-items: center;
-  width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-}
+/* ---- 7.3-5 价格输入框内嵌清空胶囊（清除控件样式统一继承 app.wxss） ---- */
 .price-input-box > .price-edit-input {
   width: 100%;
-  padding-right: 84rpx;
+  padding-right: 156rpx;
 }
 .price-input-box > .quick-price-input {
   width: 100%;
-  padding-right: 76rpx;
-}
-.input-clear-btn {
-  position: absolute;
-  top: 50%;
-  right: 10rpx;
-  z-index: 2;
-  transform: translateY(-50%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 64rpx;
-  height: 64rpx;
-  border-radius: 50%;
-  transition: background-color var(--dur-fast) var(--ease-out);
-}
-.input-clear-btn:active { background: var(--canvas-sub); }
-.input-clear-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 36rpx;
-  height: 36rpx;
-  background: var(--canvas-sub);
-  border-radius: 50%;
-  color: var(--ink-3);
-  font-size: 28rpx;
-  font-weight: 600;
-  line-height: 1;
+  padding-right: 156rpx;
 }
 
 /* ---- 7.1-5 填价抽屉同屏语音 + 一键清空与左滑删除 ---- */

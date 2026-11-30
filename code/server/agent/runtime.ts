@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import type { CustomerLink, PlanStep, Question, StepState } from '../../miniprogram/core/agent';
 import { isObject, nullablePrice } from '../../miniprogram/core/orders';
-import { resolveCustomerMention, type CustomerDirectory } from '../../miniprogram/core/memory';
+import { normalizeMemoryText, resolveCustomerMention, type CustomerDirectory } from '../../miniprogram/core/memory';
 import { spokenNumbers } from '../../miniprogram/core/spoken-numbers';
 import { textOrderQuestions } from '../../miniprogram/core/text-order';
 import { mergePendingConflicts, mergeSourceMaterialIds, previewTrip, resolveCustomerChoices, type TripDraft } from '../../miniprogram/core/trips';
@@ -991,8 +991,14 @@ export class AgentRuntime {
             const before = workspaceDraft(workspace);
             const directory = await readDirectory(client, account);
             const catalog = await loadCatalog(client, account);
+            const imageCustomers = run.justImportedFromImages.length
+              ? new Set([
+                ...run.justImportedFromImages.map(entry => entry.customer.trim()).filter(Boolean),
+                ...run.customerLinks.flatMap(link => [link.spoken.trim(), link.canonicalName.trim()]).filter(Boolean),
+              ].map(normalizeMemoryText).filter(Boolean))
+              : undefined;
             const prepared = prepareEdits(before, args, [...directory.customers], String(args.source), run.previous,
-              args.confirmed === true, directory, Boolean(catalog.length));
+              args.confirmed === true, directory, Boolean(catalog.length), imageCustomers);
             if (!('draft' in prepared) || !prepared.draft) return prepared;
             const linked = await this.linkCustomers(client, account, prepared.draft, before, directory);
             const priced = await applyCatalogToDraft(client, account, prepared.draft, before, catalog, String(args.source));

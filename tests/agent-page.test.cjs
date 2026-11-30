@@ -6852,3 +6852,126 @@ test('7.3-5 customers and profile clear handlers clear inputs and respect busy g
   assert.equal(profile.data.activationCode, '');
   assert.equal(profile.data.error, '');
 });
+
+// ---- 7.3 终审 Round-1 P0/P1 定点修补回归 ----
+
+test('7.3-fix P0-1 clears stale unsaved drawer price and regular flag when unit or spec changes via line editor', async t => {
+  const draft = order();
+  draft.customers[0].partyId = 'party-1';
+  const base = { ...draft.customers[0].items[0], brand: '', specification: '500g', price: null,
+    priceSource: null, catalogStatus: null, priceHint: null };
+  draft.customers[0].items = [
+    { ...base, id: 'p-fish', product: '鱼卷', quantity: '2', unit: '袋' },
+    { ...base, id: 'p-other', product: '虾丸', quantity: '1', unit: '袋' },
+  ];
+  const { page, handle, setDraft } = setup(t, draft);
+  let current = draft;
+  const puts = [];
+  const pricePosts = [];
+  global.wx.showToast = () => {};
+  handle(request => {
+    if (request.path === `/drafts/${draft.id}` && request.method === 'PUT') {
+      puts.push(request.data);
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    if (request.path === '/customers/party-1/prices' && request.method === 'POST') {
+      pricePosts.push(request.data);
+      request.ok({ price: { id: 'rp-1' } });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+  page.openPriceDrawer(tap({}));
+  page.selectPriceDrawerRow(tap({ line: 'p-fish' }));
+  page.editPriceDrawerPrice({ ...tap({ line: 'p-fish' }), detail: { value: '20' } });
+  page.toggleQuickPriceRemember();
+  // 同页另一行也填未保存价格 35，后续必须不受影响
+  page.selectPriceDrawerRow(tap({ line: 'p-other' }));
+  page.editPriceDrawerPrice({ ...tap({ line: 'p-other' }), detail: { value: '35' } });
+  page.selectPriceDrawerRow(tap({ line: 'p-fish' }));
+  assert.equal(page.data.priceDrawerRows[0].price, '20');
+  assert.equal(page.data.priceDrawerRows[0].rememberRegular, true);
+  assert.equal(page.data.activePriceInput, '20');
+
+  // 点鱼卷行的「改」把单位由 袋 改成 箱 并保存
+  page.openLineEditor(tap({ line: 'p-fish' }));
+  page.pickCommonUnit(tap({ unit: '箱' }));
+  await page.saveLineEdit();
+
+  // 鱼卷行本地未保存袋价与记住熟客价必须同步清空，另一行 35 完整保留
+  const fishRow = page.data.priceDrawerRows.find(row => row.lineId === 'p-fish');
+  const otherRow = page.data.priceDrawerRows.find(row => row.lineId === 'p-other');
+  assert.equal(fishRow.unit, '箱');
+  assert.equal(fishRow.price, '', 'P0-1: 单位变更后必须清空旧单位下未保存单价');
+  assert.equal(fishRow.rememberRegular, false, 'P0-1: 单位变更后必须清空记住熟客价勾选');
+  assert.equal(page.data.activePriceInput, '', 'P0-1: 速填条当前激活行同步清空');
+  assert.equal(otherRow.price, '35', '同抽屉其余未改行未保存单价继续保留');
+
+  // 再次点保存已填价格：只提交虾丸 ¥35，鱼卷仍保持 null 待补价且不误记熟客价
+  await page.savePriceDrawer();
+  const savedFish = current.customers[0].items.find(item => item.id === 'p-fish');
+  const savedOther = current.customers[0].items.find(item => item.id === 'p-other');
+  assert.equal(savedFish.unit, '箱');
+  assert.equal(savedFish.price, null, 'P0-1: 绝不把旧袋价 ¥20 写成箱价');
+  assert.equal(savedOther.price, '35');
+  assert.equal(pricePosts.length, 0, 'P0-1: 绝不把旧袋价按新单位记为熟客价');
+});
+
+test('7.3-fix P0-2 preserves pending image conflicts in undo snapshot when swipe-deleting a conflicted line', async t => {
+  const draft = order();
+  const customerId = draft.customers[0].id;
+  const lineId = draft.customers[0].items[0].id;
+  draft.customers[0].sourceMaterialIds = ['11111111-1111-4111-8111-111111111111'];
+  draft.customers[0].items[0].price = null;
+  draft.customers[0].items[0].quantity = '2';
+  draft.customers[0].items[0].unit = '袋';
+  const conflict = {
+    id: '22222222-2222-4222-8222-222222222222',
+    lineId,
+    product: '水饺',
+    brand: '安井',
+    specification: '500g',
+    unit: '袋',
+    quantity: '5',
+    existingQuantity: '2',
+    existingUnit: '袋',
+  };
+  draft.customers[0].pendingConflicts = [conflict];
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(draft);
+  let current = draft;
+  const puts = [];
+  global.wx.showToast = () => {};
+  handle(request => {
+    if (request.path === `/drafts/${draft.id}` && request.method === 'PUT') {
+      puts.push(request.data);
+      const nextCustomers = request.data.customers.map(c => ({
+        ...c,
+        ...(c.items.some(i => i.id === lineId) && c.pendingConflicts?.length ? { pendingConflicts: c.pendingConflicts } : {}),
+      }));
+      current = { ...current, revision: current.revision + 1, customers: nextCustomers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+  page.openPriceDrawer(tap({}));
+  await page.deleteDraftLine(tap({ customer: customerId, line: lineId }));
+  assert.deepEqual(page.deletedLine.pendingConflicts, [conflict], '删行快照必须留存该行关联的图片冲突');
+
+  await page.undoDeleteLine();
+  const undoBody = puts.at(-1);
+  const restoredCustomer = undoBody.customers.find(c => c.id === customerId);
+  assert.deepEqual(restoredCustomer.pendingConflicts, [conflict], 'P0-2: 撤销删除必须带回原图片数量冲突');
+  assert.equal(page.data.draftSummary.pendingConflicts.length, 1);
+});

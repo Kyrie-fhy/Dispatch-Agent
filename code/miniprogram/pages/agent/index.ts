@@ -4,8 +4,8 @@ import { lineAmount, money, nullablePrice, validTextPrice, yuanToCents } from '.
 import type { ItemInput } from '../../core/orders';
 import { materialImagePattern, Material, MaterialSource } from '../../core/materials';
 import { textOrderLimit, textOrderQuestions } from '../../core/text-order';
-import type { TripDraft, TripPreview } from '../../core/trips';
-import { emptyCustomer } from '../../core/trips';
+import type { PendingImageConflict, TripDraft, TripPreview } from '../../core/trips';
+import { emptyCustomer, mergePendingConflicts } from '../../core/trips';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import { newId } from '../../services/ids';
 import { chooseMaterial, chooseMaterials, clearMaterialPreviewCache, downloadMaterialPreview, forgetStaged,
@@ -67,7 +67,8 @@ type LineEditSheet = { draftCustomerId: string; lineId: string; customerName: st
   priceMayRecalculate: boolean; minusDisabled: boolean; error: string };
 type UndoDeleteBar = { text: string; lineId: string };
 type DeletedLine = { draftCustomerId: string; customer: string; partyId: string | null;
-  lineIndex: number; line: ItemInput; sourceMaterialIds?: string[]; sourceTextExcerpt?: string };
+  lineIndex: number; line: ItemInput; sourceMaterialIds?: string[]; sourceTextExcerpt?: string;
+  pendingConflicts?: PendingImageConflict[] };
 type DrawerVoiceTarget = '' | 'row' | 'batch';
 type DrawerVoicePhase = '' | '准备录音' | '录音中' | '正在识别';
 type PriceEditSheet = { draftCustomerId: string; lineId: string; customerName: string; productName: string;
@@ -2119,6 +2120,7 @@ Page({
       return;
     }
     const beforePrice = nullablePrice(found.line.price);
+    const unitOrSpecChanged = unit !== found.line.unit || specification !== found.line.specification;
     return this.run(async () => {
       const customers = draft.customers.map(customer => ({ ...customer, items: customer.items.map(item =>
         item.id === lineId ? { ...item, quantity, unit, specification } : item) }));
@@ -2126,11 +2128,15 @@ Page({
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
         await this.reload();
         if (this.data.orderSheetOpen && this.data.priceDrawerRows.some(row => row.lineId === lineId)) {
-          // 该行刚通过半弹层提交了新的数量/单位/规格，重置该行未提交的本地规格草稿，保留同页其他行未保存单价。
+          // 该行刚通过半弹层提交了新的数量/单位/规格：重置本地规格草稿；若单位或规格已变更，一并清掉旧单位下未保存的单价与熟客价勾选。
           const cleaned = this.data.priceDrawerRows.map(row => row.lineId === lineId
             ? { ...row, inputQuantity: row.originalQuantity, inputUnit: row.originalUnit,
-              inputSpecification: row.originalSpecification } : row);
-          this.setData({ priceDrawerRows: cleaned });
+              inputSpecification: row.originalSpecification,
+              ...(unitOrSpecChanged ? { price: '', rememberRegular: false } : {}) } : row);
+          this.setData({
+            priceDrawerRows: cleaned,
+            ...(unitOrSpecChanged && this.data.activePriceLineId === lineId ? { activePriceInput: '' } : {}),
+          });
         }
         this.closeLineEditSheet();
         this.syncPriceDrawerRows();
@@ -2428,10 +2434,14 @@ Page({
     const syncOptions = this.data.orderSheetTab === 'pending' && wasActive
       ? { fallbackActiveIndex: prevActiveIndex } : undefined;
     this.resetUndoDelete();
+    const lineConflicts = (customer.pendingConflicts ?? [])
+      .filter(conflict => conflict.lineId === lineId)
+      .map(conflict => ({ ...conflict }));
     this.deletedLine = { draftCustomerId: customer.id, customer: customer.customer,
       partyId: customer.partyId ?? null, lineIndex, line: { ...line },
       sourceMaterialIds: customer.sourceMaterialIds?.slice(),
-      ...(customer.sourceTextExcerpt ? { sourceTextExcerpt: customer.sourceTextExcerpt } : {}) };
+      ...(customer.sourceTextExcerpt ? { sourceTextExcerpt: customer.sourceTextExcerpt } : {}),
+      ...(lineConflicts.length ? { pendingConflicts: lineConflicts } : {}) };
     const customers = draft.customers
       .map(entry => entry.id === customer.id
         ? { ...entry, items: entry.items.filter(item => item.id !== lineId) }
@@ -2490,7 +2500,9 @@ Page({
         let customers = draft.customers.map(entry => {
           if (entry.id !== snapshot.draftCustomerId) return entry;
           const at = Math.min(snapshot.lineIndex, entry.items.length);
-          return { ...entry, items: [...entry.items.slice(0, at), { ...restoredLine }, ...entry.items.slice(at)] };
+          const pendingConflicts = mergePendingConflicts(entry.pendingConflicts, snapshot.pendingConflicts);
+          return { ...entry, items: [...entry.items.slice(0, at), { ...restoredLine }, ...entry.items.slice(at)],
+            ...(pendingConflicts?.length ? { pendingConflicts } : {}) };
         });
         if (!customers.some(entry => entry.id === snapshot.draftCustomerId)) {
           // 门店已被删行带走时重建该门店，并移除自动补出的空占位客户。
@@ -2498,7 +2510,8 @@ Page({
           customers = [...kept, { id: snapshot.draftCustomerId, customer: snapshot.customer,
             partyId: snapshot.partyId, items: [{ ...restoredLine }],
             ...(snapshot.sourceMaterialIds?.length ? { sourceMaterialIds: snapshot.sourceMaterialIds } : {}),
-            ...(snapshot.sourceTextExcerpt ? { sourceTextExcerpt: snapshot.sourceTextExcerpt } : {}) }];
+            ...(snapshot.sourceTextExcerpt ? { sourceTextExcerpt: snapshot.sourceTextExcerpt } : {}),
+            ...(snapshot.pendingConflicts?.length ? { pendingConflicts: snapshot.pendingConflicts } : {}) }];
         }
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers,
           ...(autoPriced ? { repriceLineIds: [snapshot.line.id],

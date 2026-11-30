@@ -126,6 +126,21 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
       const trimmed = customer.sourceTextExcerpt.trim();
       if (trimmed) sourceTextExcerpt = trimmed;
     }
+    let pendingConflicts: typeof customer.pendingConflicts;
+    if (customer.pendingConflicts !== undefined) {
+      for (const conflict of customer.pendingConflicts) {
+        const textValues = [conflict.id, conflict.lineId, conflict.product, conflict.brand,
+          conflict.specification, conflict.unit, conflict.quantity, conflict.existingQuantity, conflict.existingUnit];
+        if (!validSheetKey(conflict.id) || !validSheetKey(conflict.lineId)
+          || !conflict.product.trim()
+          || (conflict.quantity.trim() && !/^[1-9]\d*$/.test(conflict.quantity.trim()))
+          || (conflict.existingQuantity.trim() && !/^[1-9]\d*$/.test(conflict.existingQuantity.trim()))
+          || textValues.some(entry => !cleanText(entry, 200) || /[\x00-\x1F\x7F]/.test(entry))) {
+          throw new HttpError(400, 'invalid_draft', '草稿的待确认图片冲突格式不正确');
+        }
+      }
+      if (customer.pendingConflicts.length) pendingConflicts = customer.pendingConflicts;
+    }
     const fields = [customer.id, customer.customer];
     const items = customer.items.map(draftItemFields);
     for (const item of items) fields.push(...Object.values(itemFields(item)));
@@ -135,7 +150,7 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }),
       ...(sourceMaterialIds?.length ? { sourceMaterialIds } : {}),
       ...(sourceTextExcerpt ? { sourceTextExcerpt } : {}),
-      ...(customer.pendingConflicts?.length ? { pendingConflicts: customer.pendingConflicts } : {}) };
+      ...(pendingConflicts?.length ? { pendingConflicts } : {}) };
   });
   return { draft: { id, revision: draft.revision, customers }, requestId: body.requestId,
     ...(repriceLineIds?.length ? { repriceLineIds } : {}),

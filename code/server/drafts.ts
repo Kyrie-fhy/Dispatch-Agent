@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { nullablePrice } from '../miniprogram/core/orders';
-import { clipSourceTextExcerpt, CustomerDraft, emptyTrip, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
+import { clipSourceTextExcerpt, CustomerDraft, emptyTrip, mergePendingConflicts, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
 import { loadCatalog } from './catalog';
 import { setAccount, transaction } from './database';
@@ -183,7 +183,7 @@ export class DraftStore {
         'SELECT id FROM dispatch.materials WHERE account_id = $1 AND draft_id = $2 AND id = ANY($3::uuid[])',
         [accountId, draft.id, restoredMaterialIds])).rows.map(({ id }) => id) : []);
       const customers = draft.customers.map(customer => {
-        const { sourceMaterialIds: requested, sourceTextExcerpt: requestedExcerpt, pendingConflicts: _ignoredConflicts, ...fields } = customer;
+        const { sourceMaterialIds: requested, sourceTextExcerpt: requestedExcerpt, pendingConflicts: requestedConflicts, ...fields } = customer;
         // 已有客户继承服务端记录，撤销重建的客户只能恢复本草稿的材料。
         const sourceMaterialIds = mergeSourceMaterialIds(sourceMaterialIdsById.has(customer.id)
           ? sourceMaterialIdsById.get(customer.id) : requested?.filter(id => allowedMaterials.has(id)));
@@ -202,7 +202,19 @@ export class DraftStore {
           }
           return nextItem;
         });
-        const pendingConflicts = reconcilePendingConflicts({ ...fields, items }, priorCustomer);
+        const keptConflicts = reconcilePendingConflicts({ ...fields, items }, priorCustomer);
+        // 已有行冲突严格由服务端继承；撤销删除恢复的新行在客户拥有已核验截图材料且数量/单位一致时允许还原原冲突。
+        const itemsById = new Map(items.map(item => [item.id, item]));
+        const restoredConflicts = sourceMaterialIds?.length && requestedConflicts?.length
+          ? requestedConflicts.filter(conflict => {
+              if (oldLines.has(conflict.lineId)) return false;
+              const restoredLine = itemsById.get(conflict.lineId);
+              return Boolean(restoredLine
+                && conflict.existingQuantity === restoredLine.quantity
+                && conflict.existingUnit === restoredLine.unit);
+            })
+          : undefined;
+        const pendingConflicts = mergePendingConflicts(keptConflicts, restoredConflicts);
         return { ...fields, ...(sourceMaterialIds ? { sourceMaterialIds } : {}),
           ...(sourceTextExcerpt ? { sourceTextExcerpt } : {}),
           ...(pendingConflicts ? { pendingConflicts } : {}), items };

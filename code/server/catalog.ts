@@ -6,6 +6,7 @@ import {
 } from '../miniprogram/core/catalog';
 import { money, nullablePrice, yuanToCents, type ItemInput } from '../miniprogram/core/orders';
 import { toPinyinTokens } from '../miniprogram/core/pinyin';
+import { spokenNumbers } from '../miniprogram/core/spoken-numbers';
 import type { CustomerDraft, TripDraft } from '../miniprogram/core/trips';
 import { readAccount, requireActiveAccount, workspaceDraft, writeAccount } from './account-workspace';
 import { clipDecisions, type ControlDecision } from './agent/decisions';
@@ -199,6 +200,19 @@ function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined
   };
 }
 
+function isPurePriceReply(sourceText: string | undefined, price: string): boolean {
+  if (!sourceText) return false;
+  const normalized = sourceText.normalize('NFKC').trim();
+  if (!normalized) return false;
+  const numbers = spokenNumbers(normalized);
+  if (numbers.length !== 1 || numbers[0].value === null) return false;
+  const cents = yuanToCents(String(numbers[0].value));
+  if (!Number.isSafeInteger(cents) || cents <= 0 || cents !== yuanToCents(price)) return false;
+  const rest = (normalized.slice(0, numbers[0].start) + normalized.slice(numbers[0].end))
+    .replace(/[\s,，。.;；!！?？:：¥￥元块]/g, '');
+  return rest.length === 0;
+}
+
 export async function applyCatalogToDraft(client: PoolClient, accountId: string, draft: TripDraft, before: TripDraft,
   catalog?: readonly CatalogVariant[], sourceText?: string) {
   const lines: string[] = [];
@@ -220,9 +234,61 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   const variants = catalog ?? await loadCatalog(client, accountId);
   const partyIds = [...new Set(changed.flatMap(({ customer }) => customer.partyId ? [customer.partyId] : []))];
   const customerPrices = await readCustomerPrices(client, accountId, partyIds);
-  if (!variants.length && !customerPrices.length
-    && !(sourceText === undefined && changed.some(({ item }) => nullablePrice(item.price) !== null))) {
-    return { lines, changes };
+  if (!variants.length && !customerPrices.length) {
+    if (sourceText !== undefined) {
+      const freshTextPriced = changed.filter(({ item }) => {
+        const incoming = nullablePrice(item.price);
+        if (incoming === null) return false;
+        const prior = previously.get(item.id)?.item;
+        if (prior) return nullablePrice(prior.price) !== incoming;
+        return item.priceSource == null;
+      });
+      if (!freshTextPriced.length) return { lines, changes };
+      const directory = sourceText ? await readDirectory(client, accountId) : undefined;
+      const allTargets = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim()).map(item => {
+        const previous = previously.get(item.id);
+        const aliases = directory?.aliases.filter(alias => alias.customerId === customer.partyId) ?? [];
+        return { item, quote: {
+          products: [item.product, previous?.item.product ?? ''],
+          customers: [customer.customer, previous?.customer ?? '', ...aliases.map(alias => alias.alias)],
+          specifications: [item.specification, item.brand],
+          unit: item.unit,
+          requireProductMention: !previous?.item.product.trim(),
+        } };
+      }));
+      const quotes = allTargets.map(row => row.quote);
+      const quoteByItem = new Map(allTargets.map(row => [row.item, row.quote]));
+      for (const { customer, item, index } of freshTextPriced) {
+        const incomingPrice = nullablePrice(item.price)!;
+        const previous = previously.get(item.id)?.item;
+        const quote = quoteByItem.get(item);
+        const quoted = quote ? quotedLinePrices(sourceText, quote, quotes) : [];
+        const purePriceReply = Boolean(previous && nullablePrice(previous.price) === null
+          && changed.length === 1 && !itemIdentityChanged(item, previous) && isPurePriceReply(sourceText, incomingPrice));
+        if (quoted.includes(yuanToCents(incomingPrice)) || purePriceReply) {
+          customer.items[index] = { ...item, priceSource: 'spoken' };
+          continue;
+        }
+        const protectPrevious = previous && !itemIdentityChanged(item, previous)
+          && (previous.priceSource == null || previous.priceSource === 'manual' || previous.priceSource === 'spoken');
+        customer.items[index] = { ...item, price: protectPrevious ? previous.price : null,
+          priceSource: protectPrevious ? previous.priceSource : null };
+        if (!protectPrevious) {
+          const target = `${customer.customer} ${item.product}`.trim();
+          decisions.push({
+            ruleId: 'catalog.ungrounded_text_price_cleared',
+            decision: 'block',
+            layer: 'catalog',
+            reason: `原话未明确报出单价 ¥${incomingPrice}，已留空待补`,
+            ...(target ? { target } : {}),
+          });
+        }
+      }
+      return { lines, changes, ...(decisions.length ? { decisions: clipDecisions(decisions) } : {}) };
+    }
+    if (!changed.some(({ item }) => nullablePrice(item.price) !== null)) {
+      return { lines, changes };
+    }
   }
   const sales = variants.length ? await readHistoricalSales(client, accountId, partyIds) : [];
   const directory = sourceText ? await readDirectory(client, accountId) : undefined;
@@ -293,16 +359,28 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         && (priceChanged || previous?.unit !== input.unit || (input.priceSource === 'spoken' && previous?.priceSource !== 'spoken')));
     const quoted = sourceText ? quotedLinePrices(sourceText, quote, quotes) : [];
     const imagePrice = sourceText === undefined && freshPrice;
+    const purePriceReply = Boolean(freshPrice && previous && nullablePrice(previous.price) === null
+      && changed.length === 1 && !itemIdentityChanged(input, previous) && isPurePriceReply(sourceText, incomingPrice));
     let candidate = input;
     if (imagePrice) {
       candidate = { ...input, price: null, priceSource: null };
-    } else if (freshPrice && quoted.includes(yuanToCents(incomingPrice))) {
+    } else if (freshPrice && (quoted.includes(yuanToCents(incomingPrice)) || purePriceReply)) {
       candidate = { ...input, priceSource: 'spoken' };
     } else if (freshPrice) {
       const protectPrevious = previous && !itemIdentityChanged(input, previous)
         && (previous.priceSource == null || previous.priceSource === 'manual' || previous.priceSource === 'spoken');
       candidate = { ...input, price: protectPrevious ? previous.price : null,
         priceSource: protectPrevious ? previous.priceSource : null };
+      if (!protectPrevious) {
+        const target = `${customer.customer} ${input.product || item.product}`.trim();
+        decisions.push({
+          ruleId: 'catalog.ungrounded_text_price_cleared',
+          decision: 'block',
+          layer: 'catalog',
+          reason: `原话未明确报出单价 ¥${incomingPrice}，已留空待补`,
+          ...(target ? { target } : {}),
+        });
+      }
     }
     const next = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales, unitGrounded ? customerPrices : []);
     const lineTarget = `${customer.customer} ${next.product || item.product}`.trim();

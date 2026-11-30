@@ -601,7 +601,7 @@ test('admin reads two accounts, images, prompts and full harness events without 
     assert.equal(prompts.status, 200);
     assert.equal(prompts.data.prompts.length, 7);
     const versions = prompts.data.prompts.map(entry => entry.version);
-    for (const version of ['s7d-text-v3', 's7d-image-v4', 'a1-agent-v5', 'a2-delivery-v3']) {
+    for (const version of ['s7d-text-v3', 's7d-image-v5', 'a1-agent-v5', 'a2-delivery-v3']) {
       assert.ok(versions.includes(version), version);
     }
     assert.equal(prompts.data.prompts.find(entry => entry.id === 'text-order').prompts[0].text, textPrompt);

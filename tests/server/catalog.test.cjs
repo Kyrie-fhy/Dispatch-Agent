@@ -9,7 +9,7 @@ const { prepareEdits } = require('../../code/server-dist/server/agent/edit');
 const { setAccount, transaction } = require('../../code/server-dist/server/database');
 const { MemoryStore, readCustomerPrices, readHistoricalSales } = require('../../code/server-dist/server/memory');
 const { mergeOrder, sameOrSimilarProduct } = require('../../code/server-dist/server/text-orders');
-const { imagePrompt, imagePromptVersion } = require('../../code/server-dist/server/text-model');
+const { configuredImageModel, imagePrompt, imagePromptVersion } = require('../../code/server-dist/server/text-model');
 const { previewTrip } = require('../../code/server-dist/miniprogram/core/trips');
 const {
   gradeCase, runCase, isolatedDatabase, start, login, read, agentInput, waitForAgent, uploadImage, toolReply, saveCustomers,
@@ -844,11 +844,74 @@ const memoryCatalogRows = [
 ];
 
 test('catalog image instructions preserve the shared prefix and ignore notification banners', () => {
-  assert.equal(imagePromptVersion, 's7d-image-v4');
+  assert.equal(imagePromptVersion, 's7d-image-v5');
+  assert.match(imagePrompt, /手写单、发货单或纸条.*店名、简称或分店编号.*丽湾海景.*3店.*customer/);
+  assert.match(imagePrompt, /完整保留，不要截断或丢弃分店号/);
+  assert.match(imagePrompt, /以纸面明确店名为准.*单聊截图.*单聊标题/);
+  assert.match(imagePrompt, /封闭框选或圈选标记.*红框、红圈.*只提取框选或圈选范围内的货品行.*框选范围之外的货品全部忽略/);
+  assert.match(imagePrompt, /明显划掉、涂改或打叉，忽略该行/);
+  assert.match(imagePrompt, /框选标记只用来限定货品范围，不排除框外顶部或角落标注的客户店名.*写入每条被框选货品的 customer 字段/);
+  assert.match(imagePrompt, /多个并列清单从左到右逐列由上到下读取.*别遗漏顶部拥挤和末尾单独的货品行/);
+  assert.match(imagePrompt, /数量和规格都不能当作单价/);
+  assert.match(imagePrompt, /只允许 add/);
   assert.match(imagePrompt, /逗号或顿号.*共享品牌或系列前缀.*延续到同句后续货品/);
   assert.match(imagePrompt, /锁鲜撒尿牛丸，鱼子包，龙虾味球各一件.*不要补写原图未出现的品牌、克重或单价/);
   assert.match(imagePrompt, /忽略屏幕顶部的系统状态栏、微信或应用通知横幅.*不要把顶部通知当作客户店名/);
   assert.match(imagePrompt, /不要计算金额或确认出单/);
+});
+
+test('configuredImageModel defaults to deepseek-flash and supports DISPATCH_IMAGE_MODEL override', async t => {
+  assert.equal(configuredImageModel({ DISPATCH_IMAGE_MODEL: 'custom-vision' }), undefined);
+  const originalFetch = global.fetch;
+  t.after(() => { global.fetch = originalFetch; });
+
+  const requestedModels = [];
+  global.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    requestedModels.push(body.model);
+    return new Response(JSON.stringify({
+      id: `req-${requestedModels.length}`,
+      usage: { prompt_tokens: 120, completion_tokens: 24 },
+      choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ operations: [], question: '' }) } }],
+    }));
+  };
+
+  const defaultTraces = [];
+  const defaultModel = configuredImageModel({ DISPATCH_TEXT_MODEL_KEY: 'fixture-key' }, undefined, { backoffMs: () => 1 });
+  await defaultModel({ content: Buffer.from('img-default'), mime: 'image/png' }, {
+    signal: new AbortController().signal,
+    trace: trace => defaultTraces.push(trace),
+  });
+  assert.equal(requestedModels[0], 'deepseek-flash');
+  assert.equal(defaultTraces.length, 1);
+  assert.equal(defaultTraces[0].model, 'deepseek-flash');
+  assert.equal(defaultTraces[0].promptVersion, 's7d-image-v5');
+  assert.equal(defaultTraces[0].outcome, 'received_json');
+
+  const blankTraces = [];
+  const blankModel = configuredImageModel({ DISPATCH_TEXT_MODEL_KEY: 'fixture-key', DISPATCH_IMAGE_MODEL: '   ' }, undefined, { backoffMs: () => 1 });
+  await blankModel({ content: Buffer.from('img-blank'), mime: 'image/png' }, {
+    signal: new AbortController().signal,
+    trace: trace => blankTraces.push(trace),
+  });
+  assert.equal(requestedModels[1], 'deepseek-flash');
+  assert.equal(blankTraces.length, 1);
+  assert.equal(blankTraces[0].model, 'deepseek-flash');
+
+  const customTraces = [];
+  const customModel = configuredImageModel({
+    DISPATCH_TEXT_MODEL_KEY: 'fixture-key',
+    DISPATCH_IMAGE_MODEL: '  deepseek-vision-v5  ',
+  }, undefined, { backoffMs: () => 1 });
+  await customModel({ content: Buffer.from('img-custom'), mime: 'image/png' }, {
+    signal: new AbortController().signal,
+    trace: trace => customTraces.push(trace),
+  });
+  assert.equal(requestedModels[2], 'deepseek-vision-v5');
+  assert.equal(customTraces.length, 1);
+  assert.equal(customTraces[0].model, 'deepseek-vision-v5');
+  assert.equal(customTraces[0].promptVersion, 's7d-image-v5');
+  assert.equal(customTraces[0].outcome, 'received_json');
 });
 
 test('catalog uses memory only when the reported unit is grounded or omitted', async () => {

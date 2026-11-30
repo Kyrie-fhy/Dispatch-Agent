@@ -3,7 +3,7 @@ import { HttpError } from './http-error';
 import { isRetryableStatus, linkedTimeoutSignal, parseJsonRetryable, readJsonRetryable, RetryableError, type RetryOptions, runWithSingleRetry } from './retry';
 
 export const textPromptVersion = 's7d-text-v3';
-export const imagePromptVersion = 's7d-image-v4';
+export const imagePromptVersion = 's7d-image-v5';
 
 export const textPrompt = `你负责把配送员的新文字整理为待人工核对的订单草稿。只返回 JSON 对象。
 格式：{"operations":[{"action":"add","customer":"老王","product":"水饺","brand":"安井","specification":"500g","unit":"箱","quantity":"2","price":""}],"question":""}
@@ -23,7 +23,9 @@ export type ModelTrace = {
 
 export const imagePrompt = `从一张配送订单图片提取新增货品明细，只返回 JSON 对象。
 示例：{"operations":[{"action":"add","customer":"老王","product":"水饺","brand":"安井","specification":"500g","unit":"箱","quantity":"2","price":""}],"question":""}
-按图片出现顺序提取。聊天截图以清晰的订单文字为准，连续气泡中的新货品都要提取。忽略语音占位、头像、时间和嵌入的单据缩略图；可用明确的单聊标题作为客户待核对名称，群聊或无法确定客户时留空。独立的手写单只读主要纸面，多个并列清单从左到右逐列由上到下读取，别遗漏顶部拥挤和末尾单独的货品行。
+按图片出现顺序提取。聊天截图以清晰的订单文字为准，连续气泡中的新货品都要提取。忽略语音占位、头像、时间和嵌入的单据缩略图。
+客户店名提取规则：除微信单聊顶部标题外，手写单、发货单或纸条纸面顶部、抬头、角落、侧边或客户栏书写的店名、简称或分店编号（如「丽湾海景」「3店」「丽湾海景3店」）必须提取到 customer 字段；若同时写了门店名与分店号（如「丽湾海景 3店」），完整保留，不要截断或丢弃分店号。微信聊天截图内发的手写单照片若纸面已明确写有客户店名，以纸面明确店名为准；纸面无店名且为单聊截图时再采用单聊标题；群聊且纸面无明确店名、或确实无法确定客户时留空。
+视觉圈选与划掉规则：若图片中存在人工画出的封闭框选或圈选标记（如红框、红圈、荧光笔框选、括号框住的货品区域），只提取框选或圈选范围内的货品行，框选范围之外的货品全部忽略，不得录入。若某一行货品被明显划掉、涂改或打叉，忽略该行。框选标记只用来限定货品范围，不排除框外顶部或角落标注的客户店名，该店名仍须正常读取并写入每条被框选货品的 customer 字段。若图片没有任何框选或圈选标记，再按独立手写单只读主要纸面、多个并列清单从左到右逐列由上到下读取的规则提取全部货品行，别遗漏顶部拥挤和末尾单独的货品行。
 每条货品单独成行，保留原图名称和数量单位，注意区分手写的斤、个、件和袋。数量和以元计的单价使用字符串，括号内的规格保留原样。数量和规格都不能当作单价。看不清、被遮挡或没写的字段留空，别猜测。货品名不清但数量清楚也保留该行，product 留空；缺品牌、规格或单价时，照常返回货品明细。单个字段不清不影响其他行。不要提取电话、地址或其他与订单无关的文字。
 同一条消息用逗号或顿号并列多样货品，且开头有共享品牌或系列前缀时，将该前缀延续到同句后续货品。例如「锁鲜撒尿牛丸，鱼子包，龙虾味球各一件」中的后两款也带「锁鲜」。不要补写原图未出现的品牌、克重或单价。
 忽略屏幕顶部的系统状态栏、微信或应用通知横幅，以及聊天右侧己方头像和非下单确认语。不要把顶部通知当作客户店名。
@@ -37,7 +39,7 @@ export function configuredTextModel(env: NodeJS.ProcessEnv, record?: (trace: Mod
 
 export function configuredImageModel(env: NodeJS.ProcessEnv, record?: (trace: ModelTrace) => void,
   retryOptions?: RetryOptions): ImageModel | undefined {
-  const call = configuredModel(env, 'extract_image', imagePromptVersion, 'deepseek-flash', imagePrompt, record, retryOptions);
+  const call = configuredModel(env, 'extract_image', imagePromptVersion, env.DISPATCH_IMAGE_MODEL?.trim() || 'deepseek-flash', imagePrompt, record, retryOptions);
   return call && (({ content, mime }, options) => call([
     { type: 'text', text: '请提取订单明细，返回 JSON。' },
     { type: 'image_url', image_url: { url: `data:${mime};base64,${content.toString('base64')}`, detail: 'original' } },

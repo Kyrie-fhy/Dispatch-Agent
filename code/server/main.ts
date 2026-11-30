@@ -148,6 +148,42 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
     sendJson(response, 200, await catalog.summary(account));
     return;
   }
+  if (method === 'GET' && path === '/v1/catalog/search') {
+    const query = new URL(request.url ?? path, 'http://127.0.0.1').searchParams.get('q') ?? '';
+    sendJson(response, 200, await catalog.search(account, query));
+    return;
+  }
+  if (method === 'GET' && path === '/v1/customers') {
+    sendJson(response, 200, await memory.listCustomers(account));
+    return;
+  }
+  if (method === 'POST' && path === '/v1/customers') {
+    sendJson(response, 201, await memory.createCustomer(account, await readJson(request, response)));
+    return;
+  }
+  const customerRoute = /^\/v1\/customers\/([^/]+)(?:\/(aliases|prices)(?:\/([^/]+))?)?$/.exec(path);
+  if (customerRoute && uuidPattern.test(customerRoute[1])) {
+    const [, customerId, resource, priceId] = customerRoute;
+    if (method === 'GET' && !resource) {
+      sendJson(response, 200, await memory.customerDetail(account, customerId));
+      return;
+    }
+    if (method === 'POST' && resource === 'aliases' && !priceId) {
+      sendJson(response, 200, await memory.addCustomerAlias(account, customerId, await readJson(request, response)));
+      return;
+    }
+    if (method === 'POST' && resource === 'prices' && !priceId) {
+      sendJson(response, 200, await memory.upsertCustomerPrice(account, customerId, await readJson(request, response)));
+      return;
+    }
+    if (method === 'DELETE' && resource === 'prices' && priceId && uuidPattern.test(priceId)) {
+      const suppliedId = new URL(request.url ?? path, 'http://127.0.0.1').searchParams.get('requestId')
+        ?? request.headers['x-request-id'];
+      const { requestId } = readCommand(suppliedId === undefined ? await readJson(request, response) : { requestId: suppliedId });
+      sendJson(response, 200, await memory.deleteCustomerPrice(account, customerId, priceId, requestId));
+      return;
+    }
+  }
   if (method === 'POST' && path === '/v1/agent/catalog-choice') {
     sendJson(response, 200, await catalog.chooseDraftCatalog(account, await readJson(request, response)));
     return;
@@ -158,6 +194,10 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
   }
   if (method === 'POST' && path === '/v1/agent/price-adopt') {
     sendJson(response, 200, await memory.adoptDraftPrices(account, await readJson(request, response)));
+    return;
+  }
+  if (method === 'POST' && path === '/v1/agent/customer-price') {
+    sendJson(response, 200, await memory.setCustomerPrice(account, await readJson(request, response)));
     return;
   }
   if (method === 'GET' && path === '/v1/customer-aliases') {
@@ -253,14 +293,25 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
       return;
     }
   }
-  const materialRoute = /^\/v1\/materials\/([^/]+)(?:\/(chunks))?$/.exec(path);
+  const materialRoute = /^\/v1\/materials\/([^/]+)(?:\/(chunks|content))?$/.exec(path);
   if (materialRoute && uuidPattern.test(materialRoute[1])) {
-    const [, id, chunks] = materialRoute;
-    if (method === 'GET' && !chunks) {
+    const [, id, sub] = materialRoute;
+    if (method === 'GET' && !sub) {
       sendJson(response, 200, { material: await materials.read(account, id) });
       return;
     }
-    if (method === 'PUT' && chunks) {
+    if (method === 'GET' && sub === 'content') {
+      const image = await materials.readContent(account, id);
+      response.writeHead(200, {
+        'Content-Type': image.mime,
+        'Content-Length': String(image.content.length),
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      response.end(image.content);
+      return;
+    }
+    if (method === 'PUT' && sub === 'chunks') {
       if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/octet-stream') {
         throw new HttpError(415, 'invalid_content_type', '请发送文件分块');
       }
@@ -273,6 +324,17 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
       sendJson(response, 200, { material: await materials.append(account, id, Number(offset), content) });
       return;
     }
+  }
+  const clearRoute = /^\/v1\/drafts\/([^/]+)\/clear$/.exec(path);
+  if (method === 'POST' && clearRoute && uuidPattern.test(clearRoute[1])) {
+    sendJson(response, 200, { draft: await store.clear(account, clearRoute[1], await readJson(request, response)) });
+    return;
+  }
+  const conflictRoute = /^\/v1\/drafts\/([^/]+)\/conflicts\/([^/]+)\/resolve$/.exec(path);
+  if (method === 'POST' && conflictRoute && uuidPattern.test(conflictRoute[1]) && uuidPattern.test(conflictRoute[2])) {
+    sendJson(response, 200, { draft: await store.resolveConflict(account, conflictRoute[1], conflictRoute[2],
+      await readJson(request, response)) });
+    return;
   }
   if (method === 'GET' && draftId) {
     sendJson(response, 200, { draft: await store.draft(account, draftId) });

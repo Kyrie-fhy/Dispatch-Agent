@@ -160,7 +160,7 @@ export const adminDataScript = `
 
   var catalogStatusLabel = { active: '在售', discontinued: '已下架' };
   var priceSourceLabel = {
-    customer_history: '熟客价', catalog: '库内价', spoken: '原话价', manual: '手改价'
+    customer_price: '熟客价', customer_history: '熟客价', catalog: '库内价', spoken: '原话价', manual: '手改价'
   };
   var catalogTone = function (status) {
     if (status === 'active') return 'ok';
@@ -255,7 +255,7 @@ export const adminDataScript = `
     var priceHtml = result.priceCents === null || result.priceCents === undefined
       ? '<span class="badge warn">留空待补价</span>'
       : '<span class="money result-price">' + moneyText(result.priceCents) + '</span> ' +
-        badge(source, result.priceSource === 'customer_history' ? 'info' : 'ok');
+        badge(source, result.priceSource === 'customer_history' || result.priceSource === 'customer_price' ? 'info' : 'ok');
     var item = result.item;
     var candidates = Array.isArray(result.candidates) ? result.candidates : [];
     if (!candidates.length && item) candidates = [item];
@@ -263,6 +263,7 @@ export const adminDataScript = `
       '<div class="result-price-wrap">' + priceHtml + '</div></div>';
     html += '<p class="result-reason">' + esc(result.reason || (result.priceCents === null
       ? '库内没有可直接套用的价格，AI 会留空等你补价，不会算成 ¥0.00。'
+      : result.priceSource === 'customer_price' ? '已带出这位熟客显式保存的单价。'
       : '已按当前货品库' + (result.priceSource === 'customer_history' ? '和这位熟客的历史成交价' : '') + '给出参考价。')) + '</p>';
     if (item) {
       html += '<div class="result-hit"><b>' + esc(item.product) + '</b> ' +
@@ -1070,7 +1071,7 @@ export const adminDataScript = `
         var source = line.priceSource ? (priceSourceLabel[line.priceSource] || '手动价') : '留空待补价';
         var price = line.price === null || line.price === undefined
           ? '<span class="badge warn">留空待补价</span>' : '<span class="money">¥' + esc(line.price) + '</span>';
-        var flags = badge(source, line.priceSource === 'customer_history' ? 'info' : 'ok');
+        var flags = badge(source, line.priceSource === 'customer_history' || line.priceSource === 'customer_price' ? 'info' : 'ok');
         if (line.status === 'discontinued') flags += badge('已下架', 'warn');
         if (line.matchMethod === 'homophone') flags += badge('同音纠偏', 'info');
         if (line.priceHint) flags += '<span class="line-sub">' + esc(line.priceHint) + '</span>';

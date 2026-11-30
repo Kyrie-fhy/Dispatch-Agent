@@ -1,19 +1,20 @@
+import { randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
 import {
-  collectHistoricalSales, CustomerAlias, CustomerDirectory, DraftPriceCustomer, draftCustomersForPriceSuggestions,
+  collectHistoricalSales, CustomerAlias, CustomerDirectory, type CustomerPriceRecord, DraftPriceCustomer, draftCustomersForPriceSuggestions,
   HistoricalSheet, lookupHistoricalPrice, normalizeMemoryText, ProductMention, resolveCustomerMention,
   suggestDraftCustomerMentions, suggestDraftPrices,
 } from '../miniprogram/core/memory';
 import { isObject, money } from '../miniprogram/core/orders';
-import { missingDraft, readAccount, readParties, readWorkspace, workspaceDraft, writeAccount } from './account-workspace';
+import { missingDraft, readAccount, readParties, readWorkspace, requireActiveAccount, workspaceDraft, writeAccount } from './account-workspace';
 import { checkDraft } from './agent/store';
 import { clearCatalogIdentity, itemIdentityChanged, readSaveDraft } from './draft-input';
 import { HttpError } from './http-error';
 import { readCommand, readId, readPreviewInput, uuidPattern, validSheetKey } from './request-input';
 import { catalogPriceUpdate, loadCatalog, suggestCatalogChoices, summarizeCatalog, type CatalogPriceUpdate } from './catalog';
-import { matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
+import { catalogKey, customerPriceKey, disambiguateCatalogMatch, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { sameOrSimilarProduct } from './text-orders';
-import type { CustomerDraft } from '../miniprogram/core/trips';
+import { mergePendingConflicts, mergeSourceMaterialIds, type CustomerDraft } from '../miniprogram/core/trips';
 
 export interface AliasCommand {
   requestId: string;
@@ -117,14 +118,66 @@ function fillEmptyVariant(item: { brand: string; specification: string }, brand:
   if (!item.specification.trim() && spec.trim()) item.specification = spec.trim();
 }
 
-function readAliasCommand(value: unknown) {
-  const input = readCommand(value);
-  const { alias } = input;
+function readCustomerAlias(alias: unknown) {
   const normalizedAlias = typeof alias === 'string' ? normalizeMemoryText(alias) : '';
   if (!validSheetKey(alias) || !normalizedAlias) {
     throw new HttpError(400, 'invalid_customer_alias', '请输入有效的客户简称');
   }
-  return { requestId: input.requestId, alias, normalizedAlias };
+  return { alias, normalizedAlias };
+}
+
+function customerNotFound() {
+  return new HttpError(404, 'customer_not_found', '未找到本账号的客户');
+}
+
+async function readCustomer(client: PoolClient, accountId: string, customerId: string) {
+  const { rows: [customer] } = await client.query<{ id: string; name: string }>(
+    'SELECT id, name FROM dispatch.parties WHERE account_id = $1 AND id = $2', [accountId, customerId]);
+  if (!customer) throw customerNotFound();
+  return customer;
+}
+
+function invalidCustomerPrice() {
+  return new HttpError(400, 'invalid_customer_price', '请提供有效的货品名称、计价单位和整数分单价');
+}
+
+function readExternalPriceItem({ product, unit, brand = '', specification = '' }: Record<string, unknown>) {
+  if (!validSheetKey(product) || !validSheetKey(unit) || (brand !== '' && !validSheetKey(brand))
+    || (specification !== '' && !validSheetKey(specification))) throw invalidCustomerPrice();
+  return { product, brand, specification, unit };
+}
+
+function readCatalogPriceSnapshot(body: Record<string, unknown>) {
+  const fields = [
+    ['product', 'expectedProduct', 'normalizedProduct'],
+    ['brand', 'expectedBrand', 'normalizedBrand'],
+    ['specification', 'expectedSpecification', 'normalizedSpec'],
+    ['unit', 'expectedUnit', 'normalizedUnit'],
+  ] as const;
+  return fields.flatMap(([field, expected, key]) => [body[expected], body[field]].flatMap(value => {
+    if (value === undefined) return [];
+    if (value !== '' && !validSheetKey(value)) throw invalidCustomerPrice();
+    return [[key, customerPriceKey({ product: '', unit: '', [field]: value })[key]] as const];
+  }));
+}
+
+async function saveCustomerPrice(client: PoolClient, accountId: string, customerId: string, catalogVariantId: string | null,
+  key: ReturnType<typeof customerPriceKey>, unitPriceCents: number) {
+  const conflict = catalogVariantId
+    ? `(account_id, customer_id, catalog_variant_id) WHERE catalog_variant_id IS NOT NULL
+       DO UPDATE SET normalized_product = excluded.normalized_product, normalized_brand = excluded.normalized_brand,
+                     normalized_spec = excluded.normalized_spec, normalized_unit = excluded.normalized_unit,`
+    : `(account_id, customer_id, normalized_product, normalized_brand, normalized_spec, normalized_unit)
+       WHERE catalog_variant_id IS NULL DO UPDATE SET`;
+  const { rows: [saved] } = await client.query<{ id: string; updatedAt: Date }>(`
+    INSERT INTO dispatch.customer_prices (account_id, id, customer_id, catalog_variant_id,
+      normalized_product, normalized_brand, normalized_spec, normalized_unit, price_cents)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    ON CONFLICT ${conflict} price_cents = excluded.price_cents, updated_at = clock_timestamp()
+    RETURNING id, updated_at AS "updatedAt"
+  `, [accountId, randomUUID(), customerId, catalogVariantId,
+    key.normalizedProduct, key.normalizedBrand, key.normalizedSpec, key.normalizedUnit, unitPriceCents]);
+  return saved;
 }
 
 async function readAliases(client: PoolClient, accountId: string): Promise<CustomerAlias[]> {
@@ -221,6 +274,23 @@ export async function readHistoricalSales(client: PoolClient, accountId: string,
   return collectHistoricalSales(rows);
 }
 
+export async function readCustomerPrices(client: PoolClient, accountId: string,
+  customerIds: readonly string[]): Promise<CustomerPriceRecord[]> {
+  if (!customerIds.length) return [];
+  const { rows } = await client.query<Omit<CustomerPriceRecord, 'priceCents' | 'updatedAt'> & {
+    priceCents: string; updatedAt: Date;
+  }>(`
+    SELECT id, customer_id AS "customerId", catalog_variant_id AS "catalogVariantId",
+           normalized_product AS "normalizedProduct", normalized_brand AS "normalizedBrand",
+           normalized_spec AS "normalizedSpec", normalized_unit AS "normalizedUnit",
+           price_cents AS "priceCents", updated_at AS "updatedAt"
+    FROM dispatch.customer_prices
+    WHERE account_id = $1 AND customer_id = ANY($2::uuid[])
+    ORDER BY updated_at DESC, id
+  `, [accountId, customerIds]);
+  return rows.map(row => ({ ...row, priceCents: Number(row.priceCents), updatedAt: row.updatedAt.toISOString() }));
+}
+
 async function suggestPrices(client: PoolClient, accountId: string, customers: readonly DraftPriceCustomer[]) {
   const requestedIds = [...new Set(customers.flatMap(({ customerId, items }) =>
     customerId && uuidPattern.test(customerId) && items.some(item => item.unitPriceCents === null) ? [customerId] : []))];
@@ -238,6 +308,160 @@ async function suggestPrices(client: PoolClient, accountId: string, customers: r
 
 export class MemoryStore {
   constructor(private readonly pool: Pool) {}
+
+  listCustomers(accountId: string) {
+    return readAccount(this.pool, accountId, async client => {
+      await requireActiveAccount(client, accountId);
+      const { rows } = await client.query<{
+        id: string; name: string; aliasCount: number; regularPriceCount: number; lastDeliveredAt: Date | null;
+      }>(`
+        WITH aliases AS (
+          SELECT customer_id, count(*)::int AS count FROM dispatch.customer_aliases
+          WHERE account_id = $1 GROUP BY customer_id
+        ), prices AS (
+          SELECT customer_id, count(*)::int AS count FROM dispatch.customer_prices
+          WHERE account_id = $1 GROUP BY customer_id
+        ), delivered AS (
+          SELECT s.party_id, max(issued.saved_at) AS last_delivered_at
+          FROM dispatch.sheets s JOIN dispatch.trip_versions issued
+            ON issued.account_id = s.account_id AND issued.trip_id = s.trip_id AND issued.version = 1
+          WHERE s.account_id = $1 AND s.delivery_completed GROUP BY s.party_id
+        )
+        SELECT p.id, p.name, coalesce(aliases.count, 0) AS "aliasCount", coalesce(prices.count, 0) AS "regularPriceCount",
+               delivered.last_delivered_at AS "lastDeliveredAt"
+        FROM dispatch.parties p LEFT JOIN aliases ON aliases.customer_id = p.id
+        LEFT JOIN prices ON prices.customer_id = p.id LEFT JOIN delivered ON delivered.party_id = p.id
+        WHERE p.account_id = $1 ORDER BY delivered.last_delivered_at DESC NULLS LAST, p.name, p.id
+      `, [accountId]);
+      return { customers: rows.map(customer => ({ ...customer, lastDeliveredAt: customer.lastDeliveredAt?.toISOString() ?? null })) };
+    });
+  }
+
+  createCustomer(accountId: string, value: unknown) {
+    const { requestId, name, aliases = [] } = readCommand(value);
+    if (!validSheetKey(name) || !normalizeMemoryText(name)) {
+      throw new HttpError(400, 'invalid_customer_name', '请输入有效的客户名称');
+    }
+    if (!Array.isArray(aliases) || aliases.length > 20) {
+      throw new HttpError(400, 'invalid_customer_alias', '请提供有效的客户简称，最多 20 条');
+    }
+    const initialAliases = Array.from(aliases, readCustomerAlias);
+    const normalizedName = normalizeMemoryText(name);
+    return writeAccount(this.pool, accountId, requestId, { action: 'create-customer', name, aliases }, async client => {
+      const customers = await readParties(client, accountId);
+      if (customers.some(entry => normalizeMemoryText(entry.name) === normalizedName)) {
+        throw new HttpError(409, 'customer_already_exists', '已有同名熟客，请直接打开维护');
+      }
+      const customer = { id: randomUUID(), name };
+      await client.query('INSERT INTO dispatch.parties (account_id, id, name) VALUES ($1, $2, $3)', [accountId, customer.id, name]);
+      const nextCustomers = [...customers, customer];
+      const savedAliases: CustomerAlias[] = [];
+      const seen = new Set([normalizedName]);
+      for (const entry of initialAliases) {
+        if (seen.has(entry.normalizedAlias)) continue;
+        savedAliases.push(await writeAlias(client, accountId, {
+          ...entry, customerId: customer.id, allowRebind: false, allowCanonicalConflict: false,
+        }, nextCustomers));
+        seen.add(entry.normalizedAlias);
+      }
+      return { customer, aliases: savedAliases };
+    });
+  }
+
+  customerDetail(accountId: string, customerId: string) {
+    readId(customerId, '客户编号');
+    return readAccount(this.pool, accountId, async client => {
+      await requireActiveAccount(client, accountId);
+      const customer = await readCustomer(client, accountId, customerId);
+      const { rows: aliases } = await client.query<Pick<CustomerAlias, 'alias' | 'normalizedAlias'>>(`
+        SELECT alias, normalized_alias AS "normalizedAlias" FROM dispatch.customer_aliases
+        WHERE account_id = $1 AND customer_id = $2 ORDER BY normalized_alias
+      `, [accountId, customerId]);
+      const prices = await readCustomerPrices(client, accountId, [customerId]);
+      const catalog = new Map((await loadCatalog(client, accountId)).map(variant => [variant.variantId, variant]));
+      const regularPrices = prices.map(price => {
+        const { id, catalogVariantId, priceCents, updatedAt } = price;
+        const current = catalogVariantId ? catalog.get(catalogVariantId) : undefined;
+        const key = current && customerPriceKey({ ...current, unit: current.unit ?? '' });
+        const variant = key && key.normalizedProduct === price.normalizedProduct && key.normalizedBrand === price.normalizedBrand
+          && key.normalizedSpec === price.normalizedSpec && key.normalizedUnit === price.normalizedUnit ? current : undefined;
+        return { id, catalogVariantId, priceCents, updatedAt,
+          product: variant?.product ?? price.normalizedProduct, brand: variant?.brand ?? price.normalizedBrand,
+          specification: variant?.specification ?? price.normalizedSpec, unit: variant ? variant.unit : price.normalizedUnit,
+          catalogPriceCents: variant?.priceCents ?? null, catalogStatus: variant?.status ?? null };
+      });
+      const sales = (await readHistoricalSales(client, accountId, [customerId]))
+        .filter(sale => sale.deliveryCompleted && (sale.receivedQuantity ?? 0) > 0 && sale.unitPriceCents !== null)
+        .sort((a, b) => compareText(b.issuedAt, a.issuedAt) || compareText(b.tripId, a.tripId) || b.linePosition - a.linePosition);
+      const seen = new Set<string>();
+      const recentHistory = [];
+      for (const { productName, brand, spec, unit, unitPriceCents, issuedAt, catalogVariantId = null } of sales) {
+        const key = catalogVariantId || JSON.stringify([productName, brand, spec, unit]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        recentHistory.push({ productName, brand, spec, unit, unitPriceCents, issuedAt, catalogVariantId });
+        if (recentHistory.length === 30) break;
+      }
+      return { customer, aliases, regularPrices, recentHistory };
+    });
+  }
+
+  async addCustomerAlias(accountId: string, customerId: string, value: unknown) {
+    readId(customerId, '客户编号');
+    return { alias: await this.bindCustomerAlias(accountId, isObject(value) ? { ...value, customerId } : value) };
+  }
+
+  upsertCustomerPrice(accountId: string, customerId: string, value: unknown) {
+    readId(customerId, '客户编号');
+    const body = readCommand(value);
+    const { requestId, unitPriceCents } = body;
+    if (typeof unitPriceCents !== 'number' || !Number.isSafeInteger(unitPriceCents) || unitPriceCents < 1) {
+      throw invalidCustomerPrice();
+    }
+    const target = body.catalogVariantId === undefined
+      ? { catalogVariantId: null, item: readExternalPriceItem(body) }
+      : { catalogVariantId: readId(body.catalogVariantId, '货品规格编号') };
+    const snapshot = target.catalogVariantId === null ? [] : readCatalogPriceSnapshot(body);
+    const command = { action: 'upsert-customer-price', customerId, ...target, unitPriceCents,
+      ...(snapshot.length ? { snapshot } : {}) };
+    return writeAccount(this.pool, accountId, requestId, command, async client => {
+      await readCustomer(client, accountId, customerId);
+      const { catalogVariantId } = target;
+      let item;
+      if (catalogVariantId === null) {
+        item = target.item;
+      } else {
+        const variant = (await loadCatalog(client, accountId)).find(entry => entry.variantId === catalogVariantId);
+        if (!variant) throw new HttpError(404, 'catalog_variant_not_found', '未找到本账号的货品规格');
+        const current = customerPriceKey({ ...variant, unit: variant.unit ?? '' });
+        if (snapshot.some(([key, expected]) => current[key] !== expected)) {
+          throw new HttpError(409, 'catalog_variant_changed', '该货品在货品库中的规格或单位已变更，请按最新规格重新定价');
+        }
+        if (variant.unit === null) {
+          throw new HttpError(400, 'missing_unit_for_customer_price', '该货品规格未标计价单位，请先补单位或按库外货品定价');
+        }
+        const { product, brand, specification, unit } = variant;
+        item = { product, brand, specification, unit };
+      }
+      const key = customerPriceKey(item);
+      if (!key.normalizedProduct || !key.normalizedUnit) throw invalidCustomerPrice();
+      const { id, updatedAt } = await saveCustomerPrice(client, accountId, customerId, catalogVariantId, key, unitPriceCents);
+      return { price: { id, customerId, catalogVariantId, ...item, priceCents: unitPriceCents, updatedAt: updatedAt.toISOString() } };
+    });
+  }
+
+  deleteCustomerPrice(accountId: string, customerId: string, priceId: string, requestId: string) {
+    readId(customerId, '客户编号');
+    readId(priceId, '价格编号');
+    readCommand({ requestId });
+    return writeAccount(this.pool, accountId, requestId, { action: 'delete-customer-price', customerId, priceId }, async client => {
+      await readCustomer(client, accountId, customerId);
+      const { rowCount } = await client.query(`
+        DELETE FROM dispatch.customer_prices WHERE account_id = $1 AND customer_id = $2 AND id = $3 RETURNING id
+      `, [accountId, customerId, priceId]);
+      return { removed: Boolean(rowCount), id: priceId };
+    });
+  }
 
   customerDirectory(accountId: string): Promise<CustomerDirectory> {
     return readAccount(this.pool, accountId, client => readDirectory(client, accountId));
@@ -279,9 +503,15 @@ export class MemoryStore {
       const draft = workspaceDraft(workspace);
       const confirmed = workspace.currentTripId === draftId;
       const catalog = await loadCatalog(client, accountId);
+      const byVariant = new Map(catalog.map(variant => [variant.variantId, variant]));
       return {
         catalogSummary: summarizeCatalog(catalog),
         catalogChoices: confirmed ? [] : suggestCatalogChoices(draft, catalog),
+        catalogPrices: confirmed ? [] : draft.customers.flatMap(customer => customer.items.flatMap(item => {
+          const variant = item.catalogVariantId && byVariant.get(item.catalogVariantId);
+          return variant ? [{ draftCustomerId: customer.id, lineId: item.id, variantId: variant.variantId,
+            priceCents: variant.priceCents, unit: variant.unit, status: variant.status }] : [];
+        })),
         draftId, revision: workspace.revision, confirmed,
         customers: directory.customers.map(({ id, name }) => ({ id, name })),
         mentions: confirmed ? [] : suggestDraftCustomerMentions(draft.customers, directory),
@@ -313,7 +543,7 @@ export class MemoryStore {
         if (alreadyLinked) throw new HttpError(409, 'customer_already_linked', '这位客户已关联熟客');
         const customerId = input.customerId!;
         const party = customers.find(entry => entry.id === customerId);
-        if (!party) throw new HttpError(404, 'customer_not_found', '未找到本账号的客户');
+        if (!party) throw customerNotFound();
         const spoken = customer.customer.trim();
         const sibling = draft.customers.find(entry => entry !== customer && entry.partyId === party.id);
         const overlap = sibling ? overlappingItems(sibling, customer) : [];
@@ -327,6 +557,14 @@ export class MemoryStore {
         if (sibling) {
           const items = input.merge === 'keep_existing' ? customer.items.filter(item => !overlap.includes(item)) : customer.items;
           sibling.items.push(...items);
+          const sourceMaterialIds = mergeSourceMaterialIds(sibling.sourceMaterialIds, customer.sourceMaterialIds);
+          if (sourceMaterialIds) sibling.sourceMaterialIds = sourceMaterialIds;
+          else delete sibling.sourceMaterialIds;
+          const keptIds = new Set(sibling.items.map(item => item.id));
+          const pendingConflicts = mergePendingConflicts(sibling.pendingConflicts, customer.pendingConflicts)
+            ?.filter(conflict => keptIds.has(conflict.lineId));
+          if (pendingConflicts?.length) sibling.pendingConflicts = pendingConflicts;
+          else delete sibling.pendingConflicts;
           pricedCustomer = sibling;
           draft.customers = draft.customers.filter(entry => entry !== customer);
         } else {
@@ -364,16 +602,17 @@ export class MemoryStore {
         const catalog = await loadCatalog(client, accountId);
         const sales = choice === 'existing' && catalog.length
           ? await readHistoricalSales(client, accountId, [input.customerId!]) : [];
+        const customerPrices = choice === 'existing' ? await readCustomerPrices(client, accountId, [input.customerId!]) : [];
         pricedCustomer.items = pricedCustomer.items.map(item => {
           let updated = item;
-          if (choice === 'existing' && item.catalogVariantId
-            && (item.priceSource === 'catalog' || (!item.price && !item.priceSource))) {
-            const match = matchCatalogItem(item, catalog);
-            const next = resolveCatalogAutoPrice(item, match, input.customerId, sales);
-            if (next.priceSource !== 'catalog') updated = next;
-          } else if (choice === 'unlink' && item.priceSource === 'customer_history') {
+          if (choice === 'existing' && (item.priceSource === 'catalog' || item.priceSource === 'customer_history'
+            || item.priceSource === 'customer_price' || (!item.price && !item.priceSource))) {
+            const match = disambiguateCatalogMatch(item, matchCatalogItem(item, catalog), input.customerId, sales, customerPrices);
+            const next = resolveCatalogAutoPrice(item, match, input.customerId, sales, customerPrices);
+            if (item.catalogVariantId || next.priceSource === 'customer_price'
+              || (match.status === 'active' && match.customerDisambiguated)) updated = next;
+          } else if (choice === 'unlink' && (item.priceSource === 'customer_history' || item.priceSource === 'customer_price')) {
             updated = resolveCatalogAutoPrice(item, matchCatalogItem(item, catalog));
-            if (!catalog.length) updated = { ...item, price: null, priceSource: null };
           }
           const update = updated === item ? null : catalogPriceUpdate(pricedCustomer, item, updated);
           if (update) priceUpdates.push(update);
@@ -391,6 +630,85 @@ export class MemoryStore {
           ...(priceUpdates.length ? { priceUpdates } : {}) })]);
       return { revision: nextRevision, remembered, ...(rememberIssue ? { rememberIssue } : {}),
         ...(priceUpdates.length ? { priceUpdates } : {}) };
+    });
+  }
+
+  async setCustomerPrice(accountId: string, value: unknown) {
+    const { requestId, draftId, revision } = readPreviewInput(value);
+    const { draftCustomerId, lineId, unitPriceCents, rememberRegular = false, forgetRegular = false } = value as Record<string, unknown>;
+    if (!validSheetKey(draftCustomerId) || !validSheetKey(lineId) || typeof unitPriceCents !== 'number'
+      || !Number.isSafeInteger(unitPriceCents) || unitPriceCents < 1 || typeof rememberRegular !== 'boolean'
+      || typeof forgetRegular !== 'boolean' || (rememberRegular && forgetRegular)) {
+      throw new HttpError(400, 'invalid_customer_price', '请提供有效的单价和熟客价操作');
+    }
+    const command = { action: 'customer-price', draftId, revision, draftCustomerId, lineId,
+      unitPriceCents, rememberRegular, forgetRegular };
+    return writeAccount(this.pool, accountId, requestId, command, async (client, workspace) => {
+      checkDraft(workspace, draftId, revision, true);
+      const running = await client.query(
+        "SELECT 1 FROM dispatch.agent_turns WHERE account_id = $1 AND status = 'running'", [accountId]);
+      if (running.rowCount) throw new HttpError(429, 'agent_busy', '助手正在处理上一条消息，请稍后再改价。');
+      const draft = workspaceDraft(workspace);
+      const customer = draft.customers.find(entry => entry.id === draftCustomerId);
+      const item = customer?.items.find(entry => entry.id === lineId);
+      if (!customer || !item?.product.trim()) throw new HttpError(404, 'draft_line_not_found', '未找到这条草稿明细');
+      if (rememberRegular && (typeof customer.partyId !== 'string'
+        || !(await client.query('SELECT 1 FROM dispatch.parties WHERE account_id = $1 AND id = $2',
+          [accountId, customer.partyId])).rowCount)) {
+        throw new HttpError(409, 'customer_not_linked', '请先将这位客户关联为熟客，再记住熟客价');
+      }
+      const loadedVariant = (rememberRegular || forgetRegular) && item.catalogVariantId
+        ? (await loadCatalog(client, accountId)).find(entry => entry.variantId === item.catalogVariantId) : undefined;
+      const itemKey = customerPriceKey(item);
+      // 后台可能沿用规格编号却改了单位或规格；只有草稿行与当前规格完全一致时才能把熟客价绑到该规格。
+      const variantKey = loadedVariant ? customerPriceKey({ ...loadedVariant, unit: loadedVariant.unit ?? '' }) : undefined;
+      const variant = loadedVariant && variantKey
+        && itemKey.normalizedUnit === variantKey.normalizedUnit
+        && itemKey.normalizedSpec === variantKey.normalizedSpec
+        && itemKey.normalizedProduct === variantKey.normalizedProduct
+        && itemKey.normalizedBrand === variantKey.normalizedBrand ? loadedVariant : undefined;
+      const key = variant && variantKey ? variantKey : itemKey;
+      const identity = [key.normalizedProduct, key.normalizedBrand, key.normalizedSpec, key.normalizedUnit];
+      let forgotten = false;
+      if (rememberRegular) {
+        if (!key.normalizedUnit) throw new HttpError(400, 'missing_unit_for_customer_price', '请先填写计价单位，再记住熟客价');
+        if (!key.normalizedProduct) throw new HttpError(400, 'invalid_customer_price', '请先填写有效的货品名称');
+        await saveCustomerPrice(client, accountId, customer.partyId!, variant?.variantId ?? null, key, unitPriceCents);
+      } else if (forgetRegular && typeof customer.partyId === 'string') {
+        const result = await client.query(`
+          DELETE FROM dispatch.customer_prices WHERE account_id = $1 AND customer_id = $2
+            AND (catalog_variant_id = $3 OR (catalog_variant_id IS NULL AND normalized_product = $4
+              AND normalized_brand = $5 AND normalized_spec = $6 AND normalized_unit = $7))
+        `, [accountId, customer.partyId, variant?.variantId ?? null, ...identity]);
+        forgotten = Boolean(result.rowCount);
+      }
+
+      const before = { ...item };
+      item.price = money(unitPriceCents);
+      const restoresCatalog = forgetRegular && variant?.status === 'active' && variant.unit === catalogKey(item.unit)
+        && variant.priceCents === unitPriceCents;
+      item.priceSource = rememberRegular ? 'customer_price'
+        : restoresCatalog ? 'catalog' : 'manual';
+      const previousHints = item.priceHint?.split(' · ') ?? [];
+      const warnings = previousHints.filter(hint => /^原报「.+」已按「.+」匹配$/.test(hint));
+      if ((variant?.status === 'discontinued' || item.catalogStatus === 'discontinued')
+        || previousHints.some(hint => hint.startsWith('已下架'))) warnings.unshift('已下架，请核实库存');
+      item.priceHint = warnings.join(' · ') || null;
+
+      const { draft: saved } = readSaveDraft(draftId, { ...draft, revision, requestId });
+      const nextRevision = revision + 1;
+      const update = catalogPriceUpdate(customer, before, item);
+      const priceUpdates = update ? [update] : [];
+      const result = { revision: nextRevision, item, remembered: rememberRegular, ...(forgotten ? { forgotten: true } : {}),
+        priceUpdates };
+      await client.query('UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3 WHERE account_id = $1',
+        [accountId, nextRevision, JSON.stringify(saved.customers)]);
+      await client.query(`INSERT INTO dispatch.agent_events (account_id, draft_id, kind, payload)
+        VALUES ($1, $2, 'card', $3)`, [accountId, draftId, JSON.stringify({
+        action: 'customer-price', draftCustomerId, lineId, remembered: rememberRegular, ...(forgotten ? { forgotten: true } : {}),
+        priceUpdates,
+      })]);
+      return result;
     });
   }
 
@@ -446,23 +764,24 @@ export class MemoryStore {
     });
   }
 
-  async bindCustomerAlias(accountId: string, input: BindCustomerAliasInput): Promise<CustomerAlias> {
-    const { requestId, alias, normalizedAlias } = readAliasCommand(input);
+  async bindCustomerAlias(accountId: string, value: unknown): Promise<CustomerAlias> {
+    const input = readCommand(value);
+    const { requestId } = input;
+    const { alias, normalizedAlias } = readCustomerAlias(input.alias);
     const customerId = readId(input.customerId, '客户编号');
     const allowRebind = input.allowRebind === true;
     const allowCanonicalConflict = input.allowCanonicalConflict === true;
     const command = { action: 'bind-customer-alias', alias, customerId, allowRebind, allowCanonicalConflict };
     return writeAccount(this.pool, accountId, requestId, command, async client => {
       const customers = await readParties(client, accountId);
-      if (!customers.some(customer => customer.id === customerId)) {
-        throw new HttpError(404, 'customer_not_found', '未找到本账号的客户');
-      }
+      if (!customers.some(customer => customer.id === customerId)) throw customerNotFound();
       return writeAlias(client, accountId, { alias, normalizedAlias, customerId, allowRebind, allowCanonicalConflict }, customers);
     });
   }
 
   async unbindCustomerAlias(accountId: string, input: unknown): Promise<{ removed: CustomerAlias | null }> {
-    const { requestId, alias, normalizedAlias } = readAliasCommand(input);
+    const { requestId, alias: rawAlias } = readCommand(input);
+    const { alias, normalizedAlias } = readCustomerAlias(rawAlias);
     return writeAccount(this.pool, accountId, requestId, { action: 'unbind-customer-alias', alias }, async client => {
       const { rows: [removed] } = await client.query<CustomerAlias>(`
         DELETE FROM dispatch.customer_aliases WHERE account_id = $1 AND normalized_alias = $2

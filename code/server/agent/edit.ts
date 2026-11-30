@@ -145,8 +145,12 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
     .map(option => ({ question, option }))) ?? [];
   const selectedMatch = matches.length === 1 ? matches[0] : undefined;
   const selected = selectedMatch?.option ?? '';
+  const imageQuantityAnswer = selectedMatch?.question.options.some(option =>
+    option === '保留原明细' || /^保留「[\s\S]+」原明细$/.test(option))
+    ? selected.match(/(?:^| )(?:改成|加上) [1-9]\d* .+$/)?.[0].trim() : undefined;
   const targetSource = selectedMatch
-    ? [response, priorText ?? '', selectedMatch.question.customer, selectedMatch.question.text].map(normalized).join(' ')
+    ? [response, imageQuantityAnswer ? '' : priorText ?? '', selectedMatch.question.customer,
+      selectedMatch.question.text].map(normalized).join(' ')
     : response;
   const checkRepeat = !confirmed && !selected;
   const issues = (message: string) => withDecisions({ issues: [{ code: 'edit_needs_review', message }] });
@@ -284,7 +288,7 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
     const namesProduct = Boolean(row.item.product && targetSource.includes(normalized(row.item.product)));
     const uniqueRow = actualRows.length === 1 && !draft.customers.some(customer =>
       customer !== old.customer && customer.customer.trim() && targetSource.includes(normalized(customer.customer)));
-    const explicit = changeVerb.test(response + selected);
+    const explicit = changeVerb.test(imageQuantityAnswer ?? (response + selected));
     const fields = safeFields(op, invalidTool);
     const unitChanged = fields.unit !== undefined && fields.unit !== row.item.unit;
     const productChanged = fields.product !== undefined && fields.product !== row.item.product;
@@ -306,13 +310,19 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
       const value = fields[field];
       if (typeof value !== 'string' || (value === row.item[field] && !(field === 'price' && (unitChanged || productChanged)))) continue;
       const increment = field === 'quantity'
-        ? statedQuantity(selected || response, normalized(row.item.unit), incrementVerb) ||
+        ? statedQuantity(imageQuantityAnswer ?? (selected || response), normalized(row.item.unit), incrementVerb) ||
           (selected && priorText && incrementVerb.test(selected)
             ? statedQuantity(normalized(priorText), row.item.unit, repeatVerb) : undefined)
         : undefined;
       const append = increment !== undefined && Number(row.item.quantity) + increment === Number(value);
       const eligible = field !== 'price' || /单价|价格|每[公斤斤箱袋件个包]/.test(response);
-      if (!includesValue(response, value) && !includesValue(selected, value) && !append) {
+      const quantityAnswer = field === 'quantity' ? imageQuantityAnswer : undefined;
+      const replaceTarget = quantityAnswer && /^改成 /.test(quantityAnswer)
+        ? statedQuantity(quantityAnswer, normalized(row.item.unit), /^改成\s*(.+)/) : undefined;
+      const valueGrounded = quantityAnswer
+        ? (replaceTarget !== undefined ? Number(value) === replaceTarget : append)
+        : (includesValue(response, value) || includesValue(selected, value) || append);
+      if (!valueGrounded) {
         decisions.push({
           ruleId: 'edit.ungrounded_update_value',
           decision: 'block',

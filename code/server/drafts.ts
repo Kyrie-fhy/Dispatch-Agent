@@ -1,15 +1,31 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
-import { matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
+import { matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { nullablePrice } from '../miniprogram/core/orders';
-import { emptyTrip, TripDraft } from '../miniprogram/core/trips';
+import { CustomerDraft, emptyTrip, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
 import { loadCatalog } from './catalog';
 import { setAccount, transaction } from './database';
 import { itemIdentityChanged, reconcileManualItem, SaveDraftInput } from './draft-input';
 import { businessSession, disabledAccount, lockAccountActivity, missingDraft, readAccount, readParties, readWorkspace, workspaceDraft, writeAccount } from './account-workspace';
+import { checkDraft } from './agent/store';
 import { HttpError } from './http-error';
-import { readHistoricalSales } from './memory';
+import { readCustomerPrices, readHistoricalSales } from './memory';
+import { readCommand, validRevision } from './request-input';
+import { isPlaceholder } from './text-orders';
+
+export function reconcilePendingConflicts(customer: CustomerDraft, prior?: CustomerDraft): PendingImageConflict[] | undefined {
+  const existing = prior?.pendingConflicts;
+  if (!existing?.length) return undefined;
+  const currentItems = new Map(customer.items.map(item => [item.id, item]));
+  const priorItems = new Map((prior?.items ?? []).map(item => [item.id, item]));
+  const kept = existing.filter(conflict => {
+    const line = currentItems.get(conflict.lineId);
+    const oldLine = priorItems.get(conflict.lineId);
+    return Boolean(line && oldLine && line.quantity === oldLine.quantity && line.unit === oldLine.unit);
+  });
+  return kept.length ? kept : undefined;
+}
 
 const developmentAccounts = new Set(['a', 'b']);
 const sessionLifetimeSeconds = 60 * 60 * 8;
@@ -133,8 +149,10 @@ export class DraftStore {
   }
 
   async save(accountId: string, input: SaveDraftInput): Promise<TripDraft> {
-    const { draft, requestId } = input;
-    return writeAccount(this.pool, accountId, requestId, { action: 'save-draft', draft }, async (client, current) => {
+    const { draft, requestId, repriceLineIds, repriceVariants } = input;
+    return writeAccount(this.pool, accountId, requestId,
+      { action: 'save-draft', draft, ...(repriceLineIds?.length ? { repriceLineIds } : {}),
+        ...(repriceVariants && Object.keys(repriceVariants).length ? { repriceVariants } : {}) }, async (client, current) => {
       if (current.id !== draft.id) throw missingDraft();
       if (current.currentTripId === draft.id) {
         throw new HttpError(409, 'draft_confirmed', '本趟已确认，请开始下一趟');
@@ -151,25 +169,64 @@ export class DraftStore {
       }
       const oldLines = new Map(current.customers.flatMap(customer => customer.items.map(item =>
         [item.id, { item, partyId: customer.partyId, customerId: customer.id }] as const)));
-      const customers = draft.customers.map(customer => ({ ...customer, items: customer.items.map(item => {
-        const prior = oldLines.get(item.id);
-        return reconcileManualItem(item, prior?.item, prior?.partyId === customer.partyId && prior?.customerId === customer.id);
-      }) }));
-      // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库与熟客成交价，
+      const sourceMaterialIdsById = new Map(current.customers.map(customer => [customer.id, customer.sourceMaterialIds]));
+      const priorCustomersById = new Map(current.customers.map(customer => [customer.id, customer]));
+      const restoredMaterialIds = [...new Set([
+        ...draft.customers.flatMap(customer => sourceMaterialIdsById.has(customer.id) ? [] : customer.sourceMaterialIds ?? []),
+        ...draft.customers.flatMap(customer => customer.items.flatMap(item =>
+          oldLines.has(item.id) || !item.sourceMaterialId ? [] : [item.sourceMaterialId])),
+      ])];
+      const allowedMaterials = new Set(restoredMaterialIds.length ? (await client.query<{ id: string }>(
+        'SELECT id FROM dispatch.materials WHERE account_id = $1 AND draft_id = $2 AND id = ANY($3::uuid[])',
+        [accountId, draft.id, restoredMaterialIds])).rows.map(({ id }) => id) : []);
+      const customers = draft.customers.map(customer => {
+        const { sourceMaterialIds: requested, pendingConflicts: _ignoredConflicts, ...fields } = customer;
+        // 已有客户继承服务端记录，撤销重建的客户只能恢复本草稿的材料。
+        const sourceMaterialIds = mergeSourceMaterialIds(sourceMaterialIdsById.has(customer.id)
+          ? sourceMaterialIdsById.get(customer.id) : requested?.filter(id => allowedMaterials.has(id)));
+        const items = fields.items.map(item => {
+          const prior = oldLines.get(item.id);
+          const nextItem = reconcileManualItem(item, prior?.item, prior?.partyId === customer.partyId && prior?.customerId === customer.id);
+          if (!prior && item.sourceMaterialId && allowedMaterials.has(item.sourceMaterialId)) {
+            nextItem.sourceMaterialId = item.sourceMaterialId;
+          }
+          return nextItem;
+        });
+        const pendingConflicts = reconcilePendingConflicts({ ...fields, items }, priorCustomersById.get(customer.id));
+        return { ...fields, ...(sourceMaterialIds ? { sourceMaterialIds } : {}),
+          ...(pendingConflicts ? { pendingConflicts } : {}), items };
+      });
+      // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库、熟客价与成交价，
       // 唯一对上规格就自动带价；仍对不上则刷新最新的参考价提示。
+      // 撤销删除恢复的行在服务端已不存在，只能凭客户端明确点名的 repriceLineIds 重查，
+      // 且仍要求单价为空，新建手动行不因普通保存被自动配价。
+      const repriceSet = new Set(repriceLineIds ?? []);
       const requery = customers.flatMap(customer => customer.items.flatMap((item, index) => {
         const prior = oldLines.get(item.id);
-        if (!prior || !itemIdentityChanged(item, prior.item) || nullablePrice(item.price) !== null) return [];
+        if (!prior) {
+          return repriceSet.has(item.id) && nullablePrice(item.price) === null ? [{ customer, index }] : [];
+        }
+        if (!itemIdentityChanged(item, prior.item) || nullablePrice(item.price) !== null) return [];
         return [{ customer, index }];
       }));
       if (requery.length) {
         const catalog = await loadCatalog(client, accountId);
-        if (catalog.length) {
-          const partyIds = [...new Set(requery.flatMap(({ customer }) => customer.partyId ? [customer.partyId] : []))];
-          const sales = partyIds.length ? await readHistoricalSales(client, accountId, partyIds) : [];
+        const partyIds = [...new Set(requery.flatMap(({ customer }) => customer.partyId ? [customer.partyId] : []))];
+        const customerPrices = await readCustomerPrices(client, accountId, partyIds);
+        if (catalog.length || customerPrices.length) {
+          const sales = catalog.length ? await readHistoricalSales(client, accountId, partyIds) : [];
           for (const { customer, index } of requery) {
             const item = customer.items[index];
-            customer.items[index] = resolveCatalogAutoPrice(item, matchCatalogItem(item, catalog), customer.partyId, sales);
+            const prior = oldLines.get(item.id);
+            const match = matchCatalogItem(item, catalog);
+            // 撤销恢复时客户端可提名手选过的规格，但只能在服务端当前候选中核验后使用。
+            const requested = !prior && repriceVariants ? repriceVariants[item.id] : undefined;
+            const selected = requested ? catalog.find(variant => variant.variantId === requested) : undefined;
+            const allowed = Boolean(selected) && (('variant' in match && match.variant.variantId === selected!.variantId)
+              || (match.status === 'ambiguous' && match.candidates.some(candidate => candidate.variantId === selected!.variantId)));
+            customer.items[index] = resolveCatalogAutoPrice(item,
+              allowed && selected ? matchCatalogChoice(item, selected) : match,
+              customer.partyId, sales, customerPrices);
           }
         }
       }
@@ -178,5 +235,85 @@ export class DraftStore {
         WHERE account_id = $1`, [accountId, saved.revision, JSON.stringify(saved.customers)]);
       return saved;
     });
+  }
+
+  async clear(accountId: string, draftId: string, value: unknown): Promise<TripDraft> {
+    const body = readCommand(value);
+    const { requestId, revision } = body;
+    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
+    return writeAccount(this.pool, accountId, requestId, { action: 'clear-draft', draftId, revision }, async (client, current) => {
+      checkDraft(current, draftId, revision);
+      const { rowCount } = await client.query(
+        "SELECT 1 FROM dispatch.agent_turns WHERE account_id = $1 AND status = 'running'", [accountId]);
+      if (rowCount) throw new HttpError(429, 'agent_busy', '助手正在处理上一条消息，请稍后再清空。');
+      const clearedCustomers = current.customers.filter(customer => customer.customer.trim()
+        || customer.items.some(item => !isPlaceholder(item))).length;
+      const clearedItems = current.customers.reduce((sum, customer) =>
+        sum + customer.items.filter(item => !isPlaceholder(item)).length, 0);
+      // 换发全新 draft_id：旧草稿的对话、材料与事件全部留在库中供后台只读回查，
+      // 助手页按新草稿查询自然拿到空对话，旧材料也不再属于当前趟。
+      const next = emptyTrip(randomUUID);
+      await client.query(`UPDATE dispatch.workspaces SET draft_id = $2, draft_revision = $3, draft_customers = $4
+        WHERE account_id = $1`, [accountId, next.id, next.revision, JSON.stringify(next.customers)]);
+      // 只释放旧草稿的去重记录，清空后同一张图、同一段文字可以重新录入。
+      await client.query('DELETE FROM dispatch.image_order_inputs WHERE account_id = $1 AND draft_id = $2', [accountId, draftId]);
+      await client.query('DELETE FROM dispatch.text_order_inputs WHERE account_id = $1 AND draft_id = $2', [accountId, draftId]);
+      await client.query(`INSERT INTO dispatch.agent_events (account_id, draft_id, kind, payload)
+        VALUES ($1, $2, 'card', $3)`,
+      [accountId, draftId, JSON.stringify({ action: 'clear-draft', clearedCustomers, clearedItems, nextDraftId: next.id })]);
+      return { id: next.id, revision: next.revision, customers: next.customers };
+    });
+  }
+
+  async resolveConflict(accountId: string, draftId: string, conflictId: string, value: unknown): Promise<TripDraft> {
+    const body = readCommand(value);
+    const { requestId, revision, action } = body;
+    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
+    if (action !== 'replace' && action !== 'add' && action !== 'keep') {
+      throw new HttpError(400, 'invalid_conflict_action', '请选择有效的冲突处理方式');
+    }
+    return writeAccount(this.pool, accountId, requestId,
+      { action: 'resolve-conflict', draftId, revision, conflictId, mode: action }, async (client, current) => {
+        checkDraft(current, draftId, revision, true);
+        const customers = structuredClone(current.customers);
+        let found: { customer: CustomerDraft; conflict: PendingImageConflict } | undefined;
+        for (const customer of customers) {
+          const conflict = customer.pendingConflicts?.find(entry => entry.id === conflictId);
+          if (conflict) {
+            found = { customer, conflict };
+            break;
+          }
+        }
+        if (!found) throw new HttpError(404, 'conflict_not_found', '该图片冲突已处理或不存在');
+        const { customer, conflict } = found;
+        const line = customer.items.find(item => item.id === conflict.lineId);
+        if (line && action !== 'keep') {
+          if (!/^[1-9]\d*$/.test(conflict.quantity) || !Number.isSafeInteger(Number(conflict.quantity))) {
+            throw new HttpError(400, 'invalid_conflict_action', '新图数量无效，请手动修改或保留原明细');
+          }
+          const incomingQty = Number(conflict.quantity);
+          if (action === 'replace') {
+            line.quantity = String(incomingQty);
+          } else {
+            if (!/^[1-9]\d*$/.test(line.quantity) || !Number.isSafeInteger(Number(line.quantity))) {
+              throw new HttpError(400, 'invalid_conflict_action', '原明细数量无效，请直接修改数量');
+            }
+            const total = Number(line.quantity) + incomingQty;
+            if (!Number.isSafeInteger(total)) throw new HttpError(400, 'invalid_conflict_action', '数量超出可计算范围');
+            line.quantity = String(total);
+          }
+          if (!line.unit.trim() && conflict.unit.trim()) line.unit = conflict.unit.trim();
+        }
+        const remaining = (customer.pendingConflicts ?? [])
+          .filter(entry => entry.id !== conflictId)
+          .map(entry => line && action !== 'keep' && entry.lineId === line.id
+            ? { ...entry, existingQuantity: line.quantity, existingUnit: line.unit } : entry);
+        if (remaining.length) customer.pendingConflicts = remaining;
+        else delete customer.pendingConflicts;
+        const saved = workspaceDraft({ id: draftId, revision: current.revision + 1, customers, currentTripId: current.currentTripId });
+        await client.query('UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3 WHERE account_id = $1',
+          [accountId, saved.revision, JSON.stringify(saved.customers)]);
+        return saved;
+      });
   }
 }

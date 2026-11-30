@@ -1545,7 +1545,7 @@ test('S7c merges image, text and speech and isolates late results by revision an
   assert.equal(complete.revision, draft.revision + 1);
   assert.equal(complete.customers[0].items.length, 1);
   assert.deepEqual(complete.customers[0].items[0], { id: originalItemId, product: '水饺', brand: '安井',
-    specification: '500g', unit: '箱', quantity: '2', price: '82' });
+    specification: '500g', unit: '箱', quantity: '2', price: '82', sourceMaterialId: image });
   const firstPreview = await preview(api, a, complete, 'mixed-preview');
   assert.equal(firstPreview.data.preview.totalCents, 16400);
   assert.equal((await api.request(`/v1/trips/${complete.id}`, { token: a })).status, 404);

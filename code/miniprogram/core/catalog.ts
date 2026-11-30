@@ -1,4 +1,4 @@
-import { lookupDeliveredPrice, normalizeMemoryText, type HistoricalSale } from './memory';
+import { lookupDeliveredPrice, normalizeMemoryText, type CustomerPriceRecord, type HistoricalSale } from './memory';
 import { spokenNumbers } from './spoken-numbers';
 import { money, nullablePrice, yuanToCents, type ItemInput } from './orders';
 import { pinyinSimilarity, toFuzzyPinyinTokens, toPinyinTokens } from './pinyin';
@@ -217,12 +217,23 @@ export function parseCatalogCsv(input: string, maxRows = Infinity): CatalogRow[]
 
 type MatchFields = Pick<ItemInput, 'product' | 'brand' | 'specification' | 'unit' | 'catalogProductId' | 'catalogVariantId' | 'catalogStatus' | 'priceHint'>;
 export type CatalogMatch = (
-  | { status: 'active' | 'discontinued'; variant: CatalogVariant }
+  | { status: 'active'; variant: CatalogVariant; unitSynonym?: { from: string; to: string };
+    autoMatchedNote?: string; customerDisambiguated?: boolean }
+  | { status: 'discontinued'; variant: CatalogVariant }
   | { status: 'unit_mismatch'; candidates: CatalogVariant[]; hint: string; selectedVariant?: CatalogVariant }
   | { status: 'ambiguous' | 'unmatched' | 'external'; candidates: CatalogVariant[]; hint?: string }
 ) & { matchMethod?: 'homophone' | 'similar' };
 
 function specKey(value: string) { return catalogKey(normalizeCatalogSpec(value)); }
+
+export function customerPriceKey(input: { product: string; brand?: string; specification?: string; unit: string }) {
+  return {
+    normalizedProduct: specKey(input.product),
+    normalizedBrand: catalogKey(input.brand),
+    normalizedSpec: specKey(input.specification ?? ''),
+    normalizedUnit: catalogKey(input.unit),
+  };
+}
 
 // A specification mixes hard facts (weight, volume, count, size) with soft text
 // (flavor, grade, series or package wording). Only the hard facts may lock a price.
@@ -348,8 +359,20 @@ function unitMismatch(item: MatchFields, candidates: CatalogVariant[]): Extract<
 }
 
 export function matchCatalogChoice(item: MatchFields, variant: CatalogVariant): CatalogMatch {
-  if (variant.unit !== null && variant.unit === catalogKey(item.unit)) return { status: variant.status, variant };
-  return { ...unitMismatch(item, [variant]), selectedVariant: variant };
+  const unit = catalogKey(item.unit);
+  if (variant.unit !== null && variant.unit === unit) return { status: variant.status, variant };
+  return matchSynonymUnit(unit, [variant]) ?? { ...unitMismatch(item, [variant]), selectedVariant: variant };
+}
+
+const unitSynonyms: ReadonlyMap<string, string> = new Map([['件', '箱']]);
+
+function matchSynonymUnit(unit: string, candidates: readonly CatalogVariant[]): CatalogMatch | undefined {
+  const synonym = unitSynonyms.get(unit);
+  if (!synonym) return;
+  const mapped = candidates.filter(variant => variant.unit === synonym);
+  if (mapped.length === 1 && mapped[0].status === 'active') {
+    return { status: 'active', variant: mapped[0], unitSynonym: { from: unit, to: synonym } };
+  }
 }
 
 const hanLength = (name: string) => name.match(/\p{Script=Han}/gu)?.length ?? 0;
@@ -372,6 +395,24 @@ function isContiguousSubarray(needle: readonly string[], haystack: readonly stri
   return haystack.some((_, start) => needle.every((token, offset) => haystack[start + offset] === token));
 }
 
+function isContiguousSuffix(needle: readonly string[], haystack: readonly string[]): boolean {
+  const start = haystack.length - needle.length;
+  return needle.length > 0 && start >= 0 && needle.every((token, offset) => token === haystack[start + offset]);
+}
+
+function isOrderedSubsequence(needle: readonly string[], haystack: readonly string[]): boolean {
+  let index = 0;
+  for (const token of haystack) {
+    if (needle[index] === token) index++;
+  }
+  return index === needle.length;
+}
+
+function sameProductEnding(query: readonly string[], term: readonly string[]): boolean {
+  return query.length > 0 && term.length > 0 && query[query.length - 1] === term[term.length - 1]
+    && isOrderedSubsequence(query, term);
+}
+
 const specNumbers = (value: string) => value.match(/\d+(?:[./-]\d+)*/g) ?? [];
 
 function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]): CatalogMatch {
@@ -379,6 +420,7 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
   const name = specKey(item.product);
   if (item.catalogProductId || item.catalogVariantId || hanLength(name) < 2) return unmatched;
   const spec = parseSpecTokens(item.specification);
+  const productHardSpecs = parseSpecTokens(item.product).hardSpecs;
   const brand = catalogKey(item.brand);
   const keysByVariant = catalog.map(variant => ({ variant, keys: variantKeys(variant) }));
   const sounds = new Map<string, string>();
@@ -396,6 +438,7 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
   const brands = [...new Set(keysByVariant.flatMap(({ keys }) => [...keys.brands]))];
   if (!brand && brands.some(key => sameSound(name, key))) return unmatched;
   const scope = keysByVariant.filter(({ keys }) => hardSpecsMatch(keys, spec)
+    && productHardSpecs.every(token => keys.hardDetails.has(token))
     && (!brand || brandRestFor(brand, keys.brands, sameSound) !== null));
   const variantModifiers = (keys: ReturnType<typeof variantKeys>) => {
     const rest = brand ? brandRestFor(brand, keys.brands, sameSound) ?? '' : '';
@@ -435,40 +478,54 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
       return qualifier ? term.slice(qualifier.length) : term;
     }));
     let score = 0;
+    let highConfidenceHit = false;
     for (const base of bases) {
       for (const query of nameQueries([base], groups)) {
         const queryTokens = toFuzzyPinyinTokens(query);
-        const queryNumbers = specNumbers(query);
+        const queryNumbers = JSON.stringify(specNumbers(query));
         const distinctSounds = new Set(queryTokens.filter(token =>
           !genericSyllables.has(token) && !/^[a-z0-9]$/.test(token)));
         for (const term of terms) {
           if (modifiers.length && !modifiers.some(modifier => containsSoundSequence(term, modifier))) continue;
-          if (!toFuzzyPinyinTokens(term).some(token => distinctSounds.has(token))) continue;
-          let value = pinyinSimilarity(query, term);
-          // A known brand plus a short name still needs an explicit, contiguous sound match.
           const termTokens = toFuzzyPinyinTokens(term);
-          if (qualified && hanLength(query) >= 2 && nameModifiers.length === 0 && distinctSounds.size >= 1
-            && JSON.stringify(queryNumbers) === JSON.stringify(specNumbers(term))
+          if (!termTokens.some(token => distinctSounds.has(token))) continue;
+          const sameNumbers = queryNumbers === JSON.stringify(specNumbers(term));
+          let value = pinyinSimilarity(query, term);
+          // A near match can suggest a choice even when its numeric details forbid automatic pricing.
+          if (sameNumbers && value >= 0.84 && queryTokens[0] === termTokens[0]
+            && sameProductEnding(queryTokens, termTokens)) highConfidenceHit = true;
+          if (hanLength(query) >= 2 && nameModifiers.length === 0 && distinctSounds.size >= 1 && sameNumbers
             && queryTokens.length >= 2 && isContiguousSubarray(queryTokens, termTokens)
             && queryTokens.some(token => distinctSounds.has(token))) {
-            value = Math.max(value, 0.62);
+            if (qualified) {
+              value = Math.max(value, 0.62);
+            } else if (isContiguousSuffix(queryTokens, termTokens)) {
+              value = Math.max(value, 0.78);
+            } else {
+              value = Math.max(value, 0.74);
+            }
           }
           score = Math.max(score, value);
         }
       }
     }
-    return score >= (qualified ? 0.55 : 0.72) ? [{ variant, score }] : [];
+    return score >= (qualified ? 0.55 : 0.72) ? [{ variant, score, highConfidenceHit }] : [];
   }).sort((a, b) => b.score - a.score || Number(b.variant.status === 'active') - Number(a.variant.status === 'active')
     || Number(b.variant.unit === unit) - Number(a.variant.unit === unit)
     || byCatalogOrder(a.variant, b.variant));
   if (!ranked.length) return unmatched;
-  const products = new Map<string, CatalogVariant[]>();
-  for (const { variant } of ranked) {
-    const variants = products.get(variant.productId);
-    if (variants) variants.push(variant);
-    else if (products.size < 3) products.set(variant.productId, [variant]);
+  const active = ranked.filter(({ variant }) => variant.status === 'active');
+  const activeProducts = new Set(active.map(({ variant }) => variant.productId));
+  // A second active product at 0.80 or above is already in ranked and prevents a unique result.
+  // Bare suffix matches stay ambiguous choices so out-of-catalog goods (e.g. 牛肉丸 vs 素牛肉丸) are never auto-renamed or priced.
+  if (activeProducts.size === 1 && active.some(entry => hanLength(product) >= 4 && entry.highConfidenceHit)) {
+    const classified = classifyCatalogMatches(item, active.map(({ variant }) => variant));
+    if (classified.status === 'active') {
+      return { ...classified, matchMethod: 'similar', autoMatchedNote: `已按「${classified.variant.product}」自动匹配` };
+    }
+    if (classified.status === 'unit_mismatch') return { ...classified, matchMethod: 'similar' };
   }
-  const candidates = [...products.values()].flatMap(variants => variants.slice(0, products.size === 1 ? 6 : 1));
+  const candidates = ranked.map(({ variant }) => variant);
   return { status: 'ambiguous', candidates, matchMethod: 'similar',
     hint: '未完全对上，找到相近货品，请选定或按库外新货保留' };
 }
@@ -511,15 +568,80 @@ function classifyCatalogMatches(item: MatchFields, candidates: CatalogVariant[])
   const exact = candidates.filter(variant => variant.unit !== null && variant.unit === unit);
   if (exact.length === 1) return { status: exact[0].status, variant: exact[0] };
   if (exact.length > 1) return { status: 'ambiguous', candidates, hint: '库内有多个相同计价单位的规格，请选定' };
-  return unitMismatch(item, candidates);
+  return matchSynonymUnit(unit, candidates) ?? unitMismatch(item, candidates);
+}
+
+function lookupCustomerPrice(customerPrices: readonly CustomerPriceRecord[], customerId: string | null | undefined,
+  target: Parameters<typeof customerPriceKey>[0], variantId: string | null) {
+  if (!customerId) return;
+  const key = customerPriceKey(target);
+  if (variantId) {
+    // A catalog variant may keep its ID while the back office changes its selling unit or spec.
+    // The saved price only applies when the current unit and spec still match the snapshot.
+    const exact = customerPrices.find(record => record.customerId === customerId && record.catalogVariantId === variantId
+      && record.normalizedUnit === key.normalizedUnit && record.normalizedSpec === key.normalizedSpec);
+    if (exact) return exact;
+  }
+  if (!key.normalizedUnit) return;
+  // 四字段回退只允许借用未绑定任何规格的库外/无绑定熟客价，绝不跨规格 ID 盗用。
+  return customerPrices.find(record => record.customerId === customerId && record.catalogVariantId === null
+    && record.normalizedProduct === key.normalizedProduct && record.normalizedBrand === key.normalizedBrand
+    && record.normalizedSpec === key.normalizedSpec && record.normalizedUnit === key.normalizedUnit);
+}
+
+export function disambiguateCatalogMatch(item: MatchFields, match: CatalogMatch, customerId: string | null | undefined,
+  sales: readonly HistoricalSale[] = [], customerPrices: readonly CustomerPriceRecord[] = []): CatalogMatch {
+  if (!customerId) return match;
+  const unit = catalogKey(item.unit);
+  if (match.status !== 'ambiguous' && (match.status !== 'unit_mismatch' || unit)) return match;
+  const hardSpecs = [...parseSpecTokens(item.product).hardSpecs, ...parseSpecTokens(item.specification).hardSpecs];
+  let pool = match.candidates.filter((variant): variant is CatalogVariant & { unit: string } => {
+    if (variant.status !== 'active' || variant.unit === null) return false;
+    if (!hardSpecs.length) return true;
+    const { hardDetails } = variantKeys(variant);
+    return hardSpecs.every(token => hardDetails.has(token));
+  });
+  let unitSynonym: { from: string; to: string } | undefined;
+  if (unit) {
+    const exact = pool.filter(variant => variant.unit === unit);
+    if (exact.length) {
+      pool = exact;
+    } else {
+      const synonym = unitSynonyms.get(unit);
+      if (!synonym) return match;
+      pool = pool.filter(variant => variant.unit === synonym);
+      unitSynonym = { from: unit, to: synonym };
+    }
+  }
+  if (!pool.length) return match;
+  const byRegular = pool.filter(variant => lookupCustomerPrice(customerPrices, customerId, variant, variant.variantId));
+  const byHistory = pool.map(variant => ({ variant, result: lookupDeliveredPrice(sales, customerId, {
+    catalogVariantId: variant.variantId, productName: variant.product, brand: variant.brand,
+    spec: variant.specification, unit: variant.unit,
+  }) })).filter(entry => entry.result.status !== 'no_match');
+  if (byHistory.length > 1 || byHistory[0]?.result.status === 'conflict') return match;
+  const remembered = byRegular.length ? byRegular : byHistory.map(entry => entry.variant);
+  if (remembered.length !== 1) return match;
+  const [variant] = remembered;
+  if (match.matchMethod === 'similar') {
+    const query = toFuzzyPinyinTokens(specKey(item.product));
+    if (![...variantKeys(variant).names].some(name => sameProductEnding(query, toFuzzyPinyinTokens(name)))) return match;
+  }
+  return {
+    status: 'active', variant,
+    ...(unitSynonym ? { unitSynonym } : {}),
+    ...(match.matchMethod ? { matchMethod: match.matchMethod } : {}),
+    autoMatchedNote: '按熟客常买款匹配', customerDisambiguated: true,
+  };
 }
 
 export function resolveCatalogAutoPrice(item: ItemInput, match: CatalogMatch, customerId?: string | null,
-  sales: readonly HistoricalSale[] = []): ItemInput {
+  sales: readonly HistoricalSale[] = [], customerPrices: readonly CustomerPriceRecord[] = []): ItemInput {
   const price = nullablePrice(item.price);
   // Older drafts did not record provenance, so preserve their non-empty prices as manual.
   const source = item.priceSource ?? (price === null ? null : 'manual');
-  const protectedPrice = match.matchMethod !== 'similar' && price !== null && (source === 'spoken' || source === 'manual');
+  const protectedPrice = !(match.matchMethod === 'similar' && !('variant' in match))
+    && price !== null && (source === 'spoken' || source === 'manual');
   const next: ItemInput = {
     ...item, price: protectedPrice ? price : null, priceSource: protectedPrice ? source : null,
     catalogProductId: null, catalogVariantId: null, catalogStatus: match.status, priceHint: null,
@@ -540,6 +662,12 @@ export function resolveCatalogAutoPrice(item: ItemInput, match: CatalogMatch, cu
         next.catalogStatus = 'discontinued';
         if (!match.hint.startsWith('已下架')) next.priceHint = `已下架，请核实库存。 ${match.hint}`;
       }
+    } else if (!protectedPrice && (match.status === 'unmatched' || match.status === 'external')) {
+      const regular = lookupCustomerPrice(customerPrices, customerId, item, null);
+      if (regular) {
+        next.price = money(regular.priceCents);
+        next.priceSource = 'customer_price';
+      }
     }
     return next;
   }
@@ -552,13 +680,27 @@ export function resolveCatalogAutoPrice(item: ItemInput, match: CatalogMatch, cu
     next.priceHint = '已下架，请核实库存';
     return next;
   }
+  if (match.unitSynonym) {
+    next.priceHint = `原报「${match.unitSynonym.from}」已按「${match.unitSynonym.to}」匹配`;
+  } else if (item.catalogVariantId === variant.variantId && item.unit === variant.unit) {
+    next.priceHint = item.priceHint?.split(' · ').find(hint => /^原报「.+」已按「.+」匹配$/.test(hint)) ?? null;
+  }
+  if (match.autoMatchedNote) {
+    next.priceHint = [...new Set([next.priceHint, match.autoMatchedNote].filter(Boolean))].join(' · ');
+  }
   if (protectedPrice) return next;
+  const regular = lookupCustomerPrice(customerPrices, customerId, { ...variant, unit: variant.unit ?? '' }, variant.variantId);
+  if (regular) {
+    next.price = money(regular.priceCents);
+    next.priceSource = 'customer_price';
+    return next;
+  }
   const history = customerId ? lookupDeliveredPrice(sales, customerId, {
     catalogVariantId: variant.variantId, productName: variant.product, brand: variant.brand,
     spec: variant.specification, unit: variant.unit,
   }) : { status: 'no_match' as const };
   if (history.status === 'conflict') {
-    next.priceHint = '最近一张已送达单据有多个成交价，请核对';
+    next.priceHint = [next.priceHint, '最近一张已送达单据有多个成交价，请核对'].filter(Boolean).join(' · ');
   } else if (history.status === 'matched') {
     next.price = money(history.unitPriceCents);
     next.priceSource = 'customer_history';
@@ -574,6 +716,8 @@ export interface QuotedPriceLine {
   customers?: readonly string[];
   specifications?: readonly string[];
   unit: string;
+  // 同义单位归一后，原话里按“每件”或“每箱”报的价都算这一行。
+  units?: readonly string[];
   requireProductMention?: boolean;
 }
 
@@ -600,8 +744,8 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const preUnit = local.match(leadingUnit)?.[1];
     const perUnit = after.match(trailingUnit)?.[1];
     const matchesUnit = (row: QuotedPriceLine) => {
-      const unit = catalogKey(row.unit);
-      return (!preUnit || catalogKey(preUnit) === unit) && (!perUnit || catalogKey(perUnit) === unit);
+      const units = new Set([row.unit, ...(row.units ?? [])].map(catalogKey).filter(Boolean));
+      return (!preUnit || units.has(catalogKey(preUnit))) && (!perUnit || units.has(catalogKey(perUnit)));
     };
     if (!matchesUnit(line)) continue;
     const marked = /[元块]/.test(quoted) || /[¥￥]\s*$/.test(local) || preUnit || priceLabel.test(local);

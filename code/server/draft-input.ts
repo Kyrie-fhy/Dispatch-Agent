@@ -17,11 +17,11 @@ function itemFields({ id, product, brand, specification, unit, quantity, price }
   return { id, product, brand, specification, unit, quantity, price };
 }
 
-const catalogFields = ['catalogProductId', 'catalogVariantId', 'catalogStatus', 'priceSource', 'priceHint'] as const;
+const catalogFields = ['catalogProductId', 'catalogVariantId', 'catalogStatus', 'priceSource', 'priceHint', 'sourceMaterialId'] as const;
 
 function draftItemFields(item: ItemInput): ItemInput {
   const validId = (id: string | null | undefined) => id == null || (typeof id === 'string' && uuidPattern.test(id));
-  if (!validId(item.catalogProductId) || !validId(item.catalogVariantId)
+  if (!validId(item.catalogProductId) || !validId(item.catalogVariantId) || !validId(item.sourceMaterialId)
     || (item.catalogStatus != null && !catalogStatuses.includes(item.catalogStatus))
     || (item.priceSource != null && !itemPriceSources.includes(item.priceSource))
     || (item.priceHint != null && (typeof item.priceHint !== 'string' || !cleanText(item.priceHint, 4000)))) {
@@ -54,7 +54,7 @@ export function reconcileManualItem(item: ItemInput, previous?: ItemInput, sameC
   const price = nullablePrice(item.price);
   if (price !== nullablePrice(previous?.price ?? null)) {
     next.priceSource = price === null ? null : 'manual';
-  } else if (previous?.priceSource === 'customer_history' && (!sameIdentity || !sameCustomer)
+  } else if ((previous?.priceSource === 'customer_history' || previous?.priceSource === 'customer_price') && (!sameIdentity || !sameCustomer)
     || previous?.priceSource === 'catalog' && !sameIdentity) {
     next.price = null;
     next.priceSource = null;
@@ -67,6 +67,10 @@ export function reconcileManualItem(item: ItemInput, previous?: ItemInput, sameC
 export interface SaveDraftInput {
   draft: TripDraft;
   requestId: string;
+  // 撤销删除时由服务端重新查价的安全清单；客户端元数据一律不直接采信。
+  repriceLineIds?: string[];
+  // 恢复已删除行时，客户端只能提名原规格 ID；服务端仍须核验它属于当前候选。
+  repriceVariants?: Record<string, string>;
 }
 
 export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
@@ -78,10 +82,37 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
   if (!isTripDraft(draft) || !validRevision(draft.revision, true)) {
     throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
   }
+  let repriceLineIds: string[] | undefined;
+  if (body.repriceLineIds !== undefined) {
+    if (!Array.isArray(body.repriceLineIds) || body.repriceLineIds.some(lineId => !validSheetKey(lineId))) {
+      throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
+    }
+    repriceLineIds = [...new Set(body.repriceLineIds as string[])];
+    if (repriceLineIds.length > 64) throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
+  }
+  let repriceVariants: Record<string, string> | undefined;
+  if (body.repriceVariants !== undefined) {
+    const value = body.repriceVariants;
+    const entries = isObject(value) && !Array.isArray(value) ? Object.entries(value) : [];
+    if (!isObject(value) || Array.isArray(value) || entries.length > 64
+      || entries.some(([lineId, variantId]) => !validSheetKey(lineId)
+        || typeof variantId !== 'string' || !uuidPattern.test(variantId))) {
+      throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
+    }
+    if (entries.length) repriceVariants = Object.fromEntries(entries) as Record<string, string>;
+  }
 
   const customers = draft.customers.map(customer => {
     if (typeof customer.partyId === 'string' && !uuidPattern.test(customer.partyId)) {
       throw new HttpError(400, 'invalid_customer', '请重新选择已有客户');
+    }
+    let sourceMaterialIds: string[] | undefined;
+    if (customer.sourceMaterialIds !== undefined) {
+      if (!Array.isArray(customer.sourceMaterialIds) || customer.sourceMaterialIds.length > 20
+        || customer.sourceMaterialIds.some(id => typeof id !== 'string' || !uuidPattern.test(id))) {
+        throw new HttpError(400, 'invalid_draft', '草稿的来源截图不正确');
+      }
+      sourceMaterialIds = [...new Set(customer.sourceMaterialIds)];
     }
     const fields = [customer.id, customer.customer];
     const items = customer.items.map(draftItemFields);
@@ -89,9 +120,13 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     if (!fields.every(value => value === null || cleanText(value, 200))) {
       throw new HttpError(400, 'invalid_draft', '草稿字段过长或包含无效字符');
     }
-    return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }) };
+    return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }),
+      ...(sourceMaterialIds?.length ? { sourceMaterialIds } : {}),
+      ...(customer.pendingConflicts?.length ? { pendingConflicts: customer.pendingConflicts } : {}) };
   });
-  return { draft: { id, revision: draft.revision, customers }, requestId: body.requestId };
+  return { draft: { id, revision: draft.revision, customers }, requestId: body.requestId,
+    ...(repriceLineIds?.length ? { repriceLineIds } : {}),
+    ...(repriceVariants ? { repriceVariants } : {}) };
 }
 
 export function readAmendmentInput(value: unknown) {

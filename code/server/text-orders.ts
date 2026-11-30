@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
+import { matchCatalogItem, type CatalogVariant } from '../miniprogram/core/catalog';
 import { resolveCustomerMention } from '../miniprogram/core/memory';
-import { emptyItem, isObject, ItemInput } from '../miniprogram/core/orders';
+import { emptyItem, isObject, ItemInput, yuanToCents } from '../miniprogram/core/orders';
 import { textFields, textOrderLimit, validTextField } from '../miniprogram/core/text-order';
-import { CustomerDraft, TripDraft } from '../miniprogram/core/trips';
+import { CustomerDraft, mergeSourceMaterialIds, TripDraft } from '../miniprogram/core/trips';
 import { missingDraft, readAccount, readAccountResult, readParties, readWorkspace, Workspace, workspaceDraft, writeAccount } from './account-workspace';
 import { applyCatalogToDraft, loadCatalog } from './catalog';
 import { clearCatalogIdentity, itemIdentityChanged } from './draft-input';
@@ -83,12 +84,48 @@ export function safeFields(op: Record<string, unknown>, invalidModel: () => neve
   return fields;
 }
 
-type ProductConflict = { customer: string; product: string; brand: string; specification: string; unit: string;
+export type ProductConflict = { customer: string; product: string; brand: string; specification: string; unit: string;
   quantity: string; existingRow: Pick<ItemInput, 'id' | 'product' | 'brand' | 'specification' | 'unit' | 'quantity'> };
 
+export type SkippedDuplicate = { customer: string; product: string; brand: string; specification: string;
+  unit: string; quantity: string };
+
+export type ImageSaveMeta = { conflicts: readonly ProductConflict[]; skippedDuplicates: readonly SkippedDuplicate[] };
+
+const normalizedOrEmpty = (value: string | null | undefined) => normalized(value ?? '');
+
+// 续截图片的同款判定：只有数量、单位齐全且一致，且品牌/规格/报价无冲突时才视为同一行。
+// 任一关键字段缺失或不同都进入冲突分流，交给人工确认，避免静默吞掉真实增量。
+export function isExactImageDuplicate(existing: ItemInput, incoming: Partial<Fields>): boolean {
+  if (!incoming.product || normalized(existing.product) !== normalized(incoming.product)) return false;
+  const existingQuantity = normalizedOrEmpty(existing.quantity);
+  const incomingQuantity = normalizedOrEmpty(incoming.quantity);
+  const existingUnit = normalizedOrEmpty(existing.unit);
+  const incomingUnit = normalizedOrEmpty(incoming.unit);
+  if (!existingQuantity || !incomingQuantity || existingQuantity !== incomingQuantity) return false;
+  if (!existingUnit || !incomingUnit || existingUnit !== incomingUnit) return false;
+  const brand = normalizedOrEmpty(incoming.brand);
+  if (brand && normalizedOrEmpty(existing.brand) !== brand) return false;
+  const specification = normalizedOrEmpty(incoming.specification);
+  if (specification && normalizedOrEmpty(existing.specification) !== specification) return false;
+  const price = normalizedOrEmpty(incoming.price);
+  if (price && yuanToCents(normalizedOrEmpty(existing.price)) !== yuanToCents(price)) return false;
+  return true;
+}
+
+function withoutSourceMaterialIds(customers: CustomerDraft[]): CustomerDraft[] {
+  return customers.map(({ sourceMaterialIds, ...customer }) => customer);
+}
+
 function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>, text: string | undefined,
-  agent: boolean, conflicts: ProductConflict[]): TripDraft | null {
+  agent: boolean, conflicts: ProductConflict[], skippedDuplicates: SkippedDuplicate[],
+  materialId?: string, catalog?: readonly CatalogVariant[]): TripDraft | null {
   const image = text === undefined;
+  const attachSource = (owner: CustomerDraft) => {
+    if (!image || !materialId) return;
+    const merged = mergeSourceMaterialIds(owner.sourceMaterialIds, [materialId]);
+    if (merged) owner.sourceMaterialIds = merged;
+  };
   const partyChoice = (owner: CustomerDraft, name: string) => {
     if (agent) return owner.partyId === null || (name && !partyNames.size) ? null : undefined;
     return !name || partyNames.has(normalized(name)) ? undefined : null;
@@ -114,6 +151,8 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
   let unnamedImageCustomer: CustomerDraft | undefined;
   // Resolve short supplements against the original rows, before applying any changes in this response.
   const original = targetRows(draft);
+  const preExistingItemIds = new Set(original.map(({ item }) => item.id));
+  const skippedItemIds = new Set<string>();
   const compact = (value: string) => normalized(value).toLowerCase().replace(/\s/g, '');
   const source = compact(text ?? '');
   const referenceScore = ({ customer, item }: typeof original[number]) =>
@@ -189,25 +228,68 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
         owner.partyId = partyChoice(owner, customer);
       }
       if (image && !customer) unnamedImageCustomer = owner;
-      const duplicate = owner.items.find(item => sameOrSimilarProduct(item, fields));
+      const match = image && catalog?.length && product
+        ? matchCatalogItem({ ...emptyItem(''), unit: '', ...fields }, catalog) : undefined;
+      const variant = match && 'variant' in match ? match.variant : undefined;
+      const catalogFields = variant ? { ...fields, product: variant.product, brand: variant.brand,
+        specification: variant.specification, unit: variant.unit ?? fields.unit ?? '' } : undefined;
+      const matchesCatalog = (item: ItemInput) => Boolean(variant && catalogFields && preExistingItemIds.has(item.id)
+        && item.catalogProductId === variant.productId && normalized(item.unit) === normalized(catalogFields.unit));
+      const duplicate = owner.items.find(item => sameOrSimilarProduct(item, fields) || matchesCatalog(item));
       if (duplicate && product) {
         const customerLabel = owner.customer || '未填写客户';
-        if (!agent || image) {
+        const comparable = catalogFields && matchesCatalog(duplicate) ? catalogFields : fields;
+        if (!agent) {
           needsReview(`「${customerLabel} · ${product}」草稿里已有同款，请补充品牌/规格/单位，或直接修改现有明细。`);
         }
+        // 只有原行确实来自历史截图时，图片通道的同款完全重复（续截重叠）才自动跳过，不阻断同图后续新货。
+        if (image && preExistingItemIds.has(duplicate.id) && !skippedItemIds.has(duplicate.id)
+          && Boolean(duplicate.sourceMaterialId) && duplicate.sourceMaterialId !== materialId
+          && isExactImageDuplicate(duplicate, comparable)) {
+          skippedItemIds.add(duplicate.id);
+          attachSource(owner);
+          skippedDuplicates.push({ customer: customerLabel, product, brand: fields.brand ?? '',
+            specification: fields.specification ?? '', unit: fields.unit ?? '', quantity: fields.quantity ?? '' });
+          continue;
+        }
+        // 文字通道同款，或图片通道同款异数/缺数/缺单位/异价/手工原行补单：只拦冲突行，其余新货继续入单。
         const { price, ...existingRow } = fieldsOf(duplicate);
-        conflicts.push({ customer: customerLabel, product, brand: fields.brand ?? '', specification: fields.specification ?? '',
-          unit: fields.unit ?? '', quantity: fields.quantity ?? '', existingRow: { id: duplicate.id, ...existingRow } });
+        const conflictProduct = comparable.product ?? product;
+        const conflictBrand = comparable.brand ?? '';
+        const conflictSpec = comparable.specification ?? '';
+        const conflictUnit = comparable.unit ?? '';
+        const conflictQuantity = fields.quantity ?? '';
+        conflicts.push({ customer: customerLabel, product: conflictProduct, brand: conflictBrand,
+          specification: conflictSpec, unit: conflictUnit, quantity: conflictQuantity,
+          existingRow: { id: duplicate.id, ...existingRow } });
+        if (image) {
+          attachSource(owner);
+          const existingConflicts = owner.pendingConflicts ?? [];
+          const tracked = existingConflicts.some(entry => entry.lineId === duplicate.id
+            && entry.quantity === conflictQuantity && entry.unit === conflictUnit);
+          if (!tracked && existingConflicts.length < 64) {
+            owner.pendingConflicts = [...existingConflicts, {
+              id: randomUUID(), lineId: duplicate.id, product: conflictProduct, brand: conflictBrand,
+              specification: conflictSpec, unit: conflictUnit, quantity: conflictQuantity,
+              existingQuantity: existingRow.quantity, existingUnit: existingRow.unit,
+            }];
+          }
+        }
         continue;
       }
       const blank = owner.items.findIndex(isPlaceholder);
-      const item = { ...emptyItem(blank < 0 ? randomUUID() : owner.items[blank].id), unit: '', price: null, ...fields };
+      const item: ItemInput = { ...emptyItem(blank < 0 ? randomUUID() : owner.items[blank].id), unit: '', price: null, ...fields,
+        ...(image && materialId ? { sourceMaterialId: materialId } : {}) };
       if (blank < 0) owner.items.push(item);
-      else owner.items[blank] = item;
+      else {
+        preExistingItemIds.delete(item.id);
+        owner.items[blank] = item;
+      }
+      attachSource(owner);
     }
   }
-  if (JSON.stringify(next.customers) === JSON.stringify(draft.customers)) {
-    if (conflicts.length) return null;
+  if (JSON.stringify(withoutSourceMaterialIds(next.customers)) === JSON.stringify(withoutSourceMaterialIds(draft.customers))) {
+    if (conflicts.length || skippedDuplicates.length) return null;
     needsReview(image ? '图片没有新增可填写的内容，请核对草稿。' : '这段文字没有新增可填写的内容，请核对草稿。');
   }
   return { ...next, revision: draft.revision + 1 };
@@ -215,18 +297,24 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
 
 class OrderReview extends Error {}
 
-export function mergeOrder(draft: TripDraft, output: unknown, partyNames: Set<string>, text?: string, agent = false) {
+export function mergeOrder(draft: TripDraft, output: unknown, partyNames: Set<string>, text?: string, agent = false,
+  materialId?: string, catalog?: readonly CatalogVariant[]) {
   const conflicts: ProductConflict[] = [];
+  const skippedDuplicates: SkippedDuplicate[] = [];
   try {
-    const next = prepareOrder(draft, output, partyNames, text, agent, conflicts);
-    if (next) return { draft: next, issues: [], conflicts };
+    const next = prepareOrder(draft, output, partyNames, text, agent, conflicts, skippedDuplicates, materialId, catalog);
+    if (next) return { draft: next, issues: [], conflicts, skippedDuplicates, allSkipped: false };
+    if (!conflicts.length && skippedDuplicates.length) {
+      return { draft: null, issues: [], conflicts, skippedDuplicates, allSkipped: true };
+    }
     const [conflict] = conflicts;
-    return { draft: null, issues: [{ code: 'text_needs_review',
-      message: `「${conflict.customer} · ${conflict.product}」草稿里已有同款，请说明是再加一行还是修改已有数量。` }], conflicts };
+    return { draft: null, issues: [{ code: text === undefined ? 'image_needs_review' : 'text_needs_review',
+      message: `「${conflict.customer} · ${conflict.product}」草稿里已有同款，请说明是再加一行还是修改已有数量。` }],
+    conflicts, skippedDuplicates, allSkipped: false };
   } catch (error) {
     if (!(error instanceof OrderReview)) throw error;
     return { draft: null, issues: [{ code: text === undefined ? 'image_needs_review' : 'text_needs_review', message: error.message }],
-      conflicts: [] };
+      conflicts: [], skippedDuplicates: [], allSkipped: false };
   }
 }
 
@@ -234,9 +322,14 @@ type ApplyHooks = {
   signal: AbortSignal;
   trace: (trace: ModelTrace) => void;
   prepare: (client: PoolClient, draft: TripDraft, before: TripDraft) => Promise<TripDraft>;
-  saved: (client: PoolClient, draft: TripDraft, digest: string) => Promise<void>;
+  saved: (client: PoolClient, draft: TripDraft, digest: string, meta?: ImageSaveMeta) => Promise<void>;
   recognized?: { digest: string; output: unknown };
 };
+
+type OrderIssues = { code: string; message: string }[];
+type OrganizeDraft = { draft: TripDraft; conflicts: ProductConflict[]; skippedDuplicates: SkippedDuplicate[] };
+type OrganizeIssues = { issues: OrderIssues; conflicts: ProductConflict[]; skippedDuplicates: SkippedDuplicate[];
+  allSkipped: boolean };
 
 function checkBasis(current: Workspace, input: Input) {
   if (current.id !== input.draftId) throw missingDraft();
@@ -258,7 +351,10 @@ export class TextOrders {
 
   async apply(account: string, input: Input, checkSession: () => Promise<unknown>): Promise<{ draft: TripDraft }> {
     const result = await this.organize(account, input, checkSession);
-    if ('draft' in result) return result;
+    if ('draft' in result) return { draft: result.draft };
+    if (result.allSkipped) {
+      throw new HttpError(422, 'image_needs_review', '图片内容均已在草稿中，未重复录入。');
+    }
     const [issue] = result.issues;
     throw new HttpError(422, issue.code, issue.message);
   }
@@ -277,7 +373,7 @@ export class TextOrders {
   }
 
   private async organize(account: string, input: Input, checkSession: () => Promise<unknown>, hooks?: ApplyHooks)
-    : Promise<{ draft: TripDraft } | { issues: { code: string; message: string }[] }> {
+    : Promise<OrganizeDraft | OrganizeIssues> {
     const image = 'materialId' in input;
     const basis = { draftId: input.draftId, revision: input.revision };
     const command = image
@@ -292,7 +388,7 @@ export class TextOrders {
       const snapshot = await readAccount(this.pool, account, async client => {
         const current = await readWorkspace(client, account);
         if (current.id !== input.draftId) throw missingDraft();
-        const { previous } = await readAccountResult<{ draft: TripDraft }>(client, account, input.requestId, command);
+        const { previous } = await readAccountResult<OrganizeDraft>(client, account, input.requestId, command);
         if (previous && current.currentTripId !== current.id && previous.result.draft.revision === current.revision) {
           return { replay: previous.result } as const;
         }
@@ -301,7 +397,8 @@ export class TextOrders {
         if (textDigest) await checkDuplicate(client, account, input.draftId, textDigest);
         const picture = image ? await readOrderImage(client, account, input.draftId, input.materialId) : null;
         const partyNames = new Set((await readParties(client, account)).map(party => normalized(party.name)));
-        return { draft, partyNames, picture } as const;
+        const catalog = image ? await loadCatalog(client, account) : undefined;
+        return { draft, partyNames, picture, catalog } as const;
       });
       if (snapshot.replay) return snapshot.replay;
       let output: unknown;
@@ -321,8 +418,13 @@ export class TextOrders {
         }
         output = await this.model({ text: input.text, current });
       }
-      const merged = mergeOrder(snapshot.draft, output, snapshot.partyNames, image ? undefined : input.text, Boolean(hooks));
-      if (!merged.draft) return { issues: merged.issues };
+      const merged = mergeOrder(snapshot.draft, output, snapshot.partyNames, image ? undefined : input.text, Boolean(hooks),
+        image ? input.materialId : undefined, snapshot.catalog);
+      if (!merged.draft) {
+        // 整图均为续截重复或仅剩冲突行时不写工作区、不递增 revision，原样回传分流结果。
+        return { issues: merged.issues, conflicts: merged.conflicts,
+          skippedDuplicates: merged.skippedDuplicates, allSkipped: merged.allSkipped };
+      }
       const candidate = merged.draft;
       hooks?.signal.throwIfAborted();
       await checkSession();
@@ -348,20 +450,21 @@ export class TextOrders {
               customer.customer = mention.canonicalName;
               customer.partyId = mention.customerId;
             }
-            await applyCatalogToDraft(client, account, draft, before, catalog, image ? undefined : input.text);
           }
+          if (catalog.length || image) await applyCatalogToDraft(client, account, draft, before, catalog, image ? undefined : input.text);
         }
         await client.query('UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3 WHERE account_id = $1',
           [account, draft.revision, JSON.stringify(draft.customers)]);
         if (picture) {
           await client.query('INSERT INTO dispatch.image_order_inputs (account_id, draft_id, image_digest) VALUES ($1,$2,$3)',
             [account, draft.id, picture.digest]);
-          await hooks?.saved(client, draft, picture.digest);
+          await hooks?.saved(client, draft, picture.digest,
+            { conflicts: merged.conflicts, skippedDuplicates: merged.skippedDuplicates });
         } else {
           await client.query('INSERT INTO dispatch.text_order_inputs (account_id, draft_id, text_digest) VALUES ($1,$2,$3)',
             [account, draft.id, textDigest]);
         }
-        return { draft };
+        return { draft, conflicts: merged.conflicts, skippedDuplicates: merged.skippedDuplicates };
       });
     } finally {
       this.running.delete(account);

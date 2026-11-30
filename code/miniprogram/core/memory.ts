@@ -9,6 +9,18 @@ export interface CustomerAlias {
   normalizedAlias: string;
 }
 
+export interface CustomerPriceRecord {
+  id: string;
+  customerId: string;
+  catalogVariantId: string | null;
+  normalizedProduct: string;
+  normalizedBrand: string;
+  normalizedSpec: string;
+  normalizedUnit: string;
+  priceCents: number;
+  updatedAt: string;
+}
+
 export interface CustomerDirectory {
   customers: readonly Party[];
   aliases: readonly CustomerAlias[];

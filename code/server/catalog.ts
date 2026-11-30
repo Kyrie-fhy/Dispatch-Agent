@@ -1,19 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import {
-  catalogKey, matchCatalogChoice, matchCatalogItem, modifierStems, normalizeCatalogSpec, parseCatalogCsv, parseSpecTokens,
-  quotedLinePrices, resolveCatalogAutoPrice, type CatalogMatch, type CatalogRow, type CatalogVariant,
+  catalogKey, disambiguateCatalogMatch, matchCatalogChoice, matchCatalogItem, modifierStems, normalizeCatalogSpec,
+  parseCatalogCsv, parseSpecTokens, quotedLinePrices, resolveCatalogAutoPrice, type CatalogMatch, type CatalogRow, type CatalogVariant,
 } from '../miniprogram/core/catalog';
 import { money, nullablePrice, yuanToCents, type ItemInput } from '../miniprogram/core/orders';
 import { toPinyinTokens } from '../miniprogram/core/pinyin';
 import type { CustomerDraft, TripDraft } from '../miniprogram/core/trips';
-import { readAccount, workspaceDraft, writeAccount } from './account-workspace';
+import { readAccount, requireActiveAccount, workspaceDraft, writeAccount } from './account-workspace';
 import { clipDecisions, type ControlDecision } from './agent/decisions';
 import { checkDraft } from './agent/store';
 import { setAccount, transaction } from './database';
 import { itemIdentityChanged } from './draft-input';
 import { HttpError } from './http-error';
-import { readDirectory, readHistoricalSales } from './memory';
+import { readCustomerPrices, readDirectory, readHistoricalSales } from './memory';
 import { readId, readPreviewInput, uuidPattern, validSheetKey } from './request-input';
 
 export type CatalogPriceUpdate = {
@@ -29,7 +29,7 @@ export type CatalogPriceUpdate = {
 
 export function catalogPriceUpdate(customer: CustomerDraft, before: ItemInput, item: ItemInput): CatalogPriceUpdate | null {
   if (nullablePrice(before.price) === item.price && (before.priceSource ?? null) === item.priceSource) return null;
-  const labels = { catalog: '库内价', customer_history: '熟客价', spoken: '原话价', manual: '手改价' };
+  const labels = { catalog: '库内价', customer_history: '熟客价', customer_price: '熟客价', spoken: '原话价', manual: '手改价' };
   const describe = (line: ItemInput) => line.price ? `${line.priceSource ? labels[line.priceSource] + ' ' : ''}¥${line.price}` : '待补价';
   return {
     draftCustomerId: customer.id, lineId: item.id, product: item.product,
@@ -69,6 +69,19 @@ export function summarizeCatalog(catalog: readonly CatalogVariant[]) {
   };
 }
 
+function catalogChoiceCandidates(match: CatalogMatch): CatalogVariant[] {
+  if (match.status !== 'ambiguous') return [];
+  if (match.matchMethod !== 'similar') return match.candidates;
+  // Keep the full candidate pool for memory checks and limit the choices shown on the card.
+  const products = new Map<string, CatalogVariant[]>();
+  for (const variant of match.candidates) {
+    const variants = products.get(variant.productId);
+    if (variants) variants.push(variant);
+    else if (products.size < 3) products.set(variant.productId, [variant]);
+  }
+  return [...products.values()].flatMap(variants => variants.slice(0, products.size === 1 ? 6 : 1));
+}
+
 export function suggestCatalogChoices(draft: TripDraft, catalog: readonly CatalogVariant[]) {
   if (!catalog.length) return [];
   return draft.customers.flatMap(customer => customer.items.flatMap(item => {
@@ -76,7 +89,7 @@ export function suggestCatalogChoices(draft: TripDraft, catalog: readonly Catalo
     const match = matchCatalogItem(item, catalog);
     if (match.status !== 'ambiguous') return [];
     return [{ draftCustomerId: customer.id, lineId: item.id, status: match.status, priceHint: match.hint ?? null,
-      candidates: match.candidates.map(({ productId, variantId, product, brand, specification, unit, priceCents, status }) =>
+      candidates: catalogChoiceCandidates(match).map(({ productId, variantId, product, brand, specification, unit, priceCents, status }) =>
         ({ productId, variantId, product, brand, specification, unit, priceCents, status })) }];
   }));
 }
@@ -99,8 +112,28 @@ function pinyinMentions(source: string) {
   };
 }
 
+const explicitSalesUnitPattern = /(?:^|[^\d.])(?:\d+|[一二两三四五六七八九十百千万半]+)\s*(?:箱|件|袋|包|盒|板|卷|斤|条|个|瓶|桶|提|排|串|罐|听|支|根|块|片|份|组|套)/;
+const explicitWeightUnitPattern = /(?:^|[^\d.])(?:\d+|[一二两三四五六七八九十百千万半]+)\s*(?:公斤|kg)(?![a-z])/i;
+
+function sourceMentionsExplicitUnit(rawSource: string, productMentions: readonly string[], specText: string, singleItem: boolean) {
+  const clauses = rawSource.split(/[，,。；;\n！？!?]+/).map(part => part.trim()).filter(Boolean);
+  const terms = productMentions.map(catalogKey).filter(Boolean);
+  const matched = clauses.filter(clause => {
+    const key = catalogKey(clause);
+    return terms.some(term => key.includes(term));
+  });
+  const scopes = matched.length ? matched : singleItem ? [rawSource] : [];
+  const escapedSpec = specText.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return scopes.some(scope => {
+    if (explicitSalesUnitPattern.test(scope)) return true;
+    if (!explicitWeightUnitPattern.test(scope)) return false;
+    const withoutSpec = escapedSpec ? scope.replace(new RegExp(escapedSpec, 'gi'), '') : scope;
+    return explicitWeightUnitPattern.test(withoutSpec);
+  });
+}
+
 function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined, source: string,
-  catalog: readonly CatalogVariant[], mention: ReturnType<typeof pinyinMentions>) {
+  catalog: readonly CatalogVariant[], mention: ReturnType<typeof pinyinMentions>, rawSource: string, singleItem: boolean) {
   const brand = catalogKey(item.brand);
   const specification = catalogKey(normalizeCatalogSpec(item.specification));
   const productName = catalogKey(item.product);
@@ -156,9 +189,12 @@ function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined
   const hasSpec = !specification || item.specification === previous?.specification || Boolean(nextSpecification);
   const unitKey = catalogKey(item.unit);
   const unitGrounded = !unitKey || item.unit === previous?.unit || source.includes(unitKey);
+  const spokenProduct = mention(catalogKey(product));
+  const omittedSpokenUnit = !unitKey && (!(previous?.product.trim()) || item.unit !== previous.unit)
+    && sourceMentionsExplicitUnit(rawSource, [product, spokenProduct ?? ''], nextSpecification, singleItem);
   return {
     item: { ...item, product, brand: hasBrand ? item.brand : '', specification: hasSpec ? nextSpecification : '' },
-    unitGrounded, spokenProduct: mention(catalogKey(product)),
+    unitGrounded, omittedSpokenUnit, spokenProduct,
     spokenBrandProduct: hasBrand && brand && product && !productName.startsWith(brand) ? mention(brand + catalogKey(product)) : undefined,
   };
 }
@@ -182,40 +218,63 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   }));
   if (!changed.length) return { lines, changes };
   const variants = catalog ?? await loadCatalog(client, accountId);
-  if (!variants.length) return { lines, changes };
-  const sales = await readHistoricalSales(client, accountId, [...new Set(changed.flatMap(({ customer }) =>
-    customer.partyId ? [customer.partyId] : []))]);
+  const partyIds = [...new Set(changed.flatMap(({ customer }) => customer.partyId ? [customer.partyId] : []))];
+  const customerPrices = await readCustomerPrices(client, accountId, partyIds);
+  if (!variants.length && !customerPrices.length
+    && !(sourceText === undefined && changed.some(({ item }) => nullablePrice(item.price) !== null))) {
+    return { lines, changes };
+  }
+  const sales = variants.length ? await readHistoricalSales(client, accountId, partyIds) : [];
   const directory = sourceText ? await readDirectory(client, accountId) : undefined;
-  const normalizedSource = sourceText === undefined ? undefined : catalogKey(normalizeCatalogSpec(sourceText));
+  const rawNormalizedSource = sourceText === undefined ? undefined : normalizeCatalogSpec(sourceText);
+  const normalizedSource = rawNormalizedSource === undefined ? undefined : catalogKey(rawNormalizedSource);
   const mention = normalizedSource === undefined ? undefined : pinyinMentions(normalizedSource);
   const changedItems = new Set(changed.map(row => row.item));
+  const singleChangedItem = changed.length === 1;
+  const unitSynonymUnits = (hint: string | null | undefined) => {
+    const units: string[] = [];
+    for (const match of hint?.matchAll(/原报「([^」]+)」已按「([^」]+)」匹配/g) ?? []) units.push(match[1], match[2]);
+    return units;
+  };
   const targets = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim() || changedItems.has(item)).map(item => {
     const previous = previously.get(item.id);
     const aliases = directory?.aliases.filter(alias => alias.customerId === customer.partyId) ?? [];
-    const grounded = normalizedSource !== undefined && mention && changedItems.has(item)
-      ? groundedCatalogDetails(item, previous?.item, normalizedSource, variants, mention)
-      : { item, unitGrounded: true, spokenProduct: undefined, spokenBrandProduct: undefined };
+    const grounded = normalizedSource !== undefined && rawNormalizedSource !== undefined && mention && changedItems.has(item)
+      ? groundedCatalogDetails(item, previous?.item, normalizedSource, variants, mention, rawNormalizedSource, singleChangedItem)
+      : { item, unitGrounded: true, omittedSpokenUnit: false, spokenProduct: undefined, spokenBrandProduct: undefined };
     const input = grounded.item;
     const strippedDetail = changedItems.has(item) && (input.product !== item.product
       || input.brand !== item.brand || input.specification !== item.specification);
-    const rawMatch = matchCatalogItem(input, variants);
+    const catalogMatch = matchCatalogItem(input, variants);
+    const rawMatch = customer.partyId && grounded.unitGrounded && !grounded.omittedSpokenUnit
+      ? disambiguateCatalogMatch(input, catalogMatch, customer.partyId, sales, customerPrices)
+      : catalogMatch;
     const match: CatalogMatch = !grounded.unitGrounded && 'variant' in rawMatch
       ? { status: 'unit_mismatch', candidates: [rawMatch.variant], matchMethod: rawMatch.matchMethod,
         hint: '原话未提到该计价单位，请核对单位后再配价' }
       : rawMatch;
     const matchedVariants = 'variant' in match ? [match.variant] : match.candidates;
-    return { item, input, strippedDetail, match, spokenProduct: grounded.spokenProduct, spokenBrandProduct: grounded.spokenBrandProduct, quote: {
+    // 已归一到「箱」的明细下一轮仍可能按原报单位「件」改价，旧 priceHint 里的归一记录也算原话单位。
+    const quoteUnits = [...new Set([
+      ...('unitSynonym' in match && match.unitSynonym ? [input.unit, match.unitSynonym.to] : []),
+      ...unitSynonymUnits(item.priceHint), ...unitSynonymUnits(previous?.item.priceHint),
+    ].map(unit => unit.trim()).filter(Boolean))];
+    return { item, input, strippedDetail, match, unitGrounded: grounded.unitGrounded,
+      spokenProduct: grounded.spokenProduct, spokenBrandProduct: grounded.spokenBrandProduct, quote: {
       products: [input.product, grounded.spokenProduct ?? '', previous?.item.product ?? '', ...matchedVariants.flatMap(variant => variant.aliases)],
       customers: [customer.customer, previous?.customer ?? '', ...aliases.map(alias => alias.alias)],
       specifications: [input.specification, input.brand,
-        ...('variant' in match && match.variant.flavorOrGrade ? [match.variant.flavorOrGrade] : [])], unit: input.unit,
+        ...('variant' in match && match.variant.flavorOrGrade ? [match.variant.flavorOrGrade] : [])],
+      unit: match.status === 'active' && match.customerDisambiguated && !catalogKey(input.unit)
+        ? match.variant.unit ?? input.unit : input.unit,
+      ...(quoteUnits.length ? { units: quoteUnits } : {}),
       requireProductMention: !previous?.item.product.trim(),
     } };
   }));
   const quotes = targets.map(row => row.quote);
   const byItem = new Map(targets.map(row => [row.item, row]));
   for (const { customer, item, index } of changed) {
-    const { input, strippedDetail, match, quote, spokenProduct, spokenBrandProduct } = byItem.get(item)!;
+    const { input, strippedDetail, match, unitGrounded, quote, spokenProduct, spokenBrandProduct } = byItem.get(item)!;
     const previous = previously.get(item.id)?.item;
     if (strippedDetail) {
       decisions.push({
@@ -227,9 +286,11 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       });
     }
     const incomingPrice = nullablePrice(input.price);
-    const freshPrice = incomingPrice !== null && (input.priceSource == null || input.priceSource === 'spoken')
-      && (nullablePrice(previous?.price ?? null) !== incomingPrice || previous?.unit !== input.unit
-        || (input.priceSource === 'spoken' && previous?.priceSource !== 'spoken'));
+    const priceChanged = nullablePrice(previous?.price ?? null) !== incomingPrice;
+    // 无货品库时，文字改价可能仍带着旧的熟客价来源，须按原话重新核价。
+    const freshPrice = incomingPrice !== null && ((input.priceSource === 'customer_price' && priceChanged)
+      || (input.priceSource == null || input.priceSource === 'spoken')
+        && (priceChanged || previous?.unit !== input.unit || (input.priceSource === 'spoken' && previous?.priceSource !== 'spoken')));
     const quoted = sourceText ? quotedLinePrices(sourceText, quote, quotes) : [];
     const imagePrice = sourceText === undefined && freshPrice;
     let candidate = input;
@@ -243,9 +304,25 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       candidate = { ...input, price: protectPrevious ? previous.price : null,
         priceSource: protectPrevious ? previous.priceSource : null };
     }
-    const next = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales);
+    const next = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales, unitGrounded ? customerPrices : []);
     const lineTarget = `${customer.customer} ${next.product || item.product}`.trim();
-    if (match.status === 'unit_mismatch' && next.price === null) {
+    if (match.status === 'active' && match.customerDisambiguated) {
+      decisions.push({
+        ruleId: 'catalog.customer_memory_disambiguated',
+        decision: 'modify',
+        layer: 'catalog',
+        reason: '按熟客历史常买规格自动消歧并带出单价',
+        target: lineTarget,
+      });
+    } else if (match.status === 'active' && match.autoMatchedNote) {
+      decisions.push({
+        ruleId: 'catalog.unique_similar_matched',
+        decision: 'modify',
+        layer: 'catalog',
+        reason: match.autoMatchedNote,
+        target: lineTarget,
+      });
+    } else if (match.status === 'unit_mismatch' && next.price === null) {
       decisions.push({
         ruleId: 'catalog.unit_mismatch_price_cleared',
         decision: 'block',
@@ -272,10 +349,11 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         ...(lineTarget ? { target: lineTarget } : {}),
       });
     }
-    if (quoted.length > 1 && (next.priceSource === 'catalog' || next.priceSource === 'customer_history')) {
+    if (quoted.length > 1 && (next.priceSource === 'catalog' || next.priceSource === 'customer_history'
+      || next.priceSource === 'customer_price')) {
       next.price = null;
       next.priceSource = null;
-      next.priceHint = '原话有多个单价，请核对';
+      next.priceHint = [next.priceHint, '原话有多个单价，请核对'].filter(Boolean).join(' · ');
       decisions.push({
         ruleId: 'catalog.multi_quote_price_cleared',
         decision: 'block',
@@ -390,6 +468,22 @@ export class CatalogStore {
     return readAccount(this.pool, accountId, async client => summarizeCatalog(await loadCatalog(client, accountId)));
   }
 
+  search(accountId: string, query: string) {
+    return readAccount(this.pool, accountId, async client => {
+      await requireActiveAccount(client, accountId);
+      const catalog = await loadCatalog(client, accountId);
+      const term = catalogKey(query);
+      const matches = term ? catalog.filter(variant =>
+        [variant.product, variant.brand, variant.specification, ...variant.aliases, ...(variant.brandAliases ?? [])]
+          .some(text => catalogKey(text).includes(term)))
+        : catalog.filter(variant => variant.status === 'active' && variant.unit !== null);
+      return { variants: matches.sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active')
+        || Number(b.unit !== null) - Number(a.unit !== null)).slice(0, 30)
+        .map(({ productId, variantId, product, brand, specification, unit, priceCents, status }) =>
+          ({ productId, variantId, product, brand, specification, unit, priceCents, status })) };
+    });
+  }
+
   async importCsv(account: string, csv: string | Buffer) {
     const sha256 = createHash('sha256').update(csv).digest();
     const rows = parseCatalogCsv(typeof csv === 'string' ? csv : new TextDecoder('utf-8', { fatal: true }).decode(csv));
@@ -447,12 +541,15 @@ export class CatalogStore {
         const available = matchCatalogItem(item, catalog);
         let match: CatalogMatch = { status: 'external', candidates: [] };
         if (selected) {
-          const variant = available.status === 'ambiguous' && available.candidates.find(candidate => candidate.variantId === selected);
+          const variant = catalogChoiceCandidates(available).find(candidate => candidate.variantId === selected);
           if (!variant) throw new HttpError(409, 'catalog_choice_changed', '候选规格已更新，请刷新后重新选择');
           match = matchCatalogChoice(item, variant);
         }
-        const sales = match.status === 'active' && customer.partyId ? await readHistoricalSales(client, accountId, [customer.partyId]) : [];
-        const next = { ...resolveCatalogAutoPrice(item, match, customer.partyId, sales), unit: item.unit };
+        const partyIds = customer.partyId ? [customer.partyId] : [];
+        const sales = match.status === 'active' ? await readHistoricalSales(client, accountId, partyIds) : [];
+        const customerPrices = await readCustomerPrices(client, accountId, partyIds);
+        const next = resolveCatalogAutoPrice(item, match, customer.partyId, sales, customerPrices);
+        if (match.status !== 'active' || !match.unitSynonym) next.unit = item.unit;
         customer.items[index] = next;
         const revision = basis.revision + 1;
         const update = catalogPriceUpdate(customer, item, next);

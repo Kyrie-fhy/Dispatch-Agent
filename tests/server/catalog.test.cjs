@@ -2,13 +2,14 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const { Pool } = require('pg');
-const { catalogCsvColumns, parseCatalogCsv } = require('../../code/server-dist/miniprogram/core/catalog');
+const { catalogCsvColumns, customerPriceKey, parseCatalogCsv } = require('../../code/server-dist/miniprogram/core/catalog');
 const { applyCatalogToDraft, CatalogStore, loadCatalog, suggestCatalogChoices } = require('../../code/server-dist/server/catalog');
 const { readAccount } = require('../../code/server-dist/server/account-workspace');
 const { prepareEdits } = require('../../code/server-dist/server/agent/edit');
 const { setAccount, transaction } = require('../../code/server-dist/server/database');
-const { readHistoricalSales } = require('../../code/server-dist/server/memory');
+const { MemoryStore, readCustomerPrices, readHistoricalSales } = require('../../code/server-dist/server/memory');
 const { mergeOrder, sameOrSimilarProduct } = require('../../code/server-dist/server/text-orders');
+const { imagePrompt, imagePromptVersion } = require('../../code/server-dist/server/text-model');
 const { previewTrip } = require('../../code/server-dist/miniprogram/core/trips');
 const {
   gradeCase, runCase, isolatedDatabase, start, login, read, agentInput, waitForAgent, uploadImage, toolReply, saveCustomers,
@@ -310,6 +311,205 @@ test('catalog migration, import, pricing and choices through isolated PostgreSQL
   }
 });
 
+test('explicit customer prices persist across drafts, stay account scoped and can restore the catalog price', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const adminToken = 'customer-price-catalog-test-token';
+  const api = await start(db, {
+    adminToken,
+    intentModel: async () => ({ draft: true, query: false, preview: false, answering: false }),
+    agentModel: async messages => {
+      const { text } = JSON.parse(messages.at(-1).content);
+      if (text.includes('单价改成18元')) {
+        return toolReply('edit_draft', { operations: [{ action: 'update', target: 1, price: '18' }] });
+      }
+      const unit = text.includes('件') ? '件' : '袋';
+      const product = text.includes('试销糕') ? '试销糕' : '虾丸';
+      const price = text.includes('每件109元') ? '109' : undefined;
+      return toolReply('edit_draft', { operations: [add('记价店', product, { unit, quantity: '1', price })] });
+    },
+  }, Number(process.env.DISPATCH_API_PORT || 0));
+  const app = new Pool({ connectionString: db.appUrl });
+  try {
+    const a = await login(api, 'a');
+    const b = await login(api, 'b');
+    const { rows: accounts } = await db.owner.query('SELECT id, identity_subject FROM dispatch.accounts');
+    const accountA = accounts.find(row => row.identity_subject === 'a').id;
+    const accountB = accounts.find(row => row.identity_subject === 'b').id;
+    await new CatalogStore(db.owner).importCsv(accountA, csv([original[0]]));
+    await confirmSale(api, a, '记价店', [canonical('125')], { completed: true });
+    await confirmSale(api, b, '记价店', [item('试销糕', { unit: '袋', price: '17' })], { completed: true });
+    const { rows: parties } = await db.owner.query('SELECT account_id, id FROM dispatch.parties WHERE name = $1', ['记价店']);
+    const partyA = parties.find(row => row.account_id === accountA).id;
+    const partyB = parties.find(row => row.account_id === accountB).id;
+    assert.equal((await db.owner.query("SELECT 1 FROM dispatch.schema_migrations WHERE name = '014_customer_prices.sql'")).rowCount, 1);
+    const path = '/v1/agent/customer-price';
+    const command = (draft, customer, line, changes) => ({
+      requestId: randomUUID(), draftId: draft.id, revision: draft.revision,
+      draftCustomerId: customer.id, lineId: line.id, ...changes,
+    });
+    const expectedError = async (result, status, code) => {
+      const response = await result;
+      assert.equal(response.status, status, JSON.stringify(response.data));
+      assert.equal(response.data.error, code);
+    };
+    const memory = (token, draft) => api.request('/v1/agent/memory?draftId=' + draft.id, { token });
+    const preview = (token, draft) => post(api, token, '/v1/trips/preview', {
+      draftId: draft.id, revision: draft.revision, requestId: randomUUID(),
+    });
+    const confirm = (token, previewId) => post(api, token, '/v1/trips/confirm', { previewId, requestId: randomUUID() });
+    const clear = (token, current) => saveCustomers(api, token, current, [{
+      id: randomUUID(), customer: '', items: [item('', { unit: '', quantity: '' })],
+    }]);
+
+    await runTurn(api, a, await read(api, a), '记价店虾丸1件');
+    let draft = await read(api, a);
+    let [customer] = draft.customers;
+    let [line] = customer.items;
+    assert.equal(customer.partyId, partyA);
+    assert.deepEqual([line.unit, line.price, line.priceSource, line.priceHint],
+      ['箱', '125.00', 'customer_history', '原报「件」已按「箱」匹配']);
+    assert.deepEqual((await memory(a, draft)).data.catalogPrices, [{
+      draftCustomerId: customer.id, lineId: line.id, variantId: line.catalogVariantId,
+      priceCents: 13000, unit: '箱', status: 'active',
+    }]);
+    const unresolved = { id: randomUUID(), customer: '待关联店', items: [item('试销糕')] };
+    draft = await saveCustomers(api, a, draft, [...draft.customers, unresolved]);
+    await expectedError(post(api, a, path, command(draft, unresolved, unresolved.items[0], {
+      unitPriceCents: 9900, rememberRegular: true,
+    })), 409, 'customer_not_linked');
+    assert.equal((await db.owner.query('SELECT count(*)::int AS count FROM dispatch.parties')).rows[0].count, parties.length);
+    draft = await saveCustomers(api, a, draft, [customer]);
+    const oldPreview = (await preview(a, draft)).data.preview.previewId;
+
+    const remember = command(draft, customer, line, { unitPriceCents: 9900, rememberRegular: true });
+    for (const changes of [
+      { forgetRegular: true }, { rememberRegular: 'true' },
+      { unitPriceCents: 0 }, { unitPriceCents: 3.5 }, { unitPriceCents: Number.MAX_SAFE_INTEGER + 1 },
+    ]) {
+      await expectedError(post(api, a, path, { ...remember, ...changes }), 400, 'invalid_customer_price');
+    }
+    await expectedError(post(api, a, path, { ...remember, lineId: 'missing-line' }), 404, 'draft_line_not_found');
+    const runningId = randomUUID();
+    await db.owner.query(`
+      INSERT INTO dispatch.agent_turns (account_id, id, draft_id, start_revision, end_revision, before_customers, status)
+      VALUES ($1, $2, $3, $4, $4, '[]', 'running')
+    `, [accountA, runningId, draft.id, draft.revision]);
+    await expectedError(post(api, a, path, remember), 429, 'agent_busy');
+    await db.owner.query('DELETE FROM dispatch.agent_turns WHERE account_id = $1 AND id = $2', [accountA, runningId]);
+    const saved = await post(api, a, path, remember);
+    assert.equal(saved.status, 200, JSON.stringify(saved.data));
+    assert.deepEqual([saved.data.revision, saved.data.remembered, saved.data.item.price, saved.data.item.priceSource, saved.data.item.priceHint],
+      [draft.revision + 1, true, '99.00', 'customer_price', line.priceHint]);
+    assert.match(saved.data.priceUpdates[0].text, /熟客价 ¥99\.00/);
+    assert.deepEqual(await post(api, a, path, remember), saved);
+    await expectedError(post(api, a, path, { ...remember, unitPriceCents: 9800 }), 409, 'request_conflict');
+    await expectedError(post(api, a, path, { ...remember, requestId: randomUUID() }), 409, 'draft_changed');
+    assert.equal((await confirm(a, oldPreview)).status, 409);
+
+    const [record] = await readAccount(app, accountA, client => readCustomerPrices(client, accountA, [partyA]));
+    assert.equal(record.catalogVariantId, line.catalogVariantId);
+    assert.equal(record.priceCents, 9900);
+    assert.deepEqual(await readAccount(app, accountB, client => readCustomerPrices(client, accountA, [partyA])), []);
+    await transaction(app, async client => {
+      await setAccount(client, accountB);
+      assert.equal((await client.query('SELECT 1 FROM dispatch.customer_prices')).rowCount, 0);
+      assert.equal((await client.query('DELETE FROM dispatch.customer_prices WHERE id = $1', [record.id])).rowCount, 0);
+    });
+    const updated = await post(api, a, path, {
+      ...remember, requestId: randomUUID(), revision: saved.data.revision, unitPriceCents: 9800,
+    });
+    assert.equal(updated.status, 200, JSON.stringify(updated.data));
+    const records = await readAccount(app, accountA, client => readCustomerPrices(client, accountA, [partyA]));
+    assert.deepEqual(records.map(row => [row.id, row.priceCents]), [[record.id, 9800]]);
+    const adminPath = account => `/admin/api/accounts/${account}/catalog/test-query`;
+    const trial = await post(api, adminToken, adminPath(accountA), { customerId: partyA, query: '虾丸1件' });
+    assert.equal(trial.status, 200, JSON.stringify(trial.data));
+    assert.deepEqual([trial.data.priceSource, trial.data.priceCents], ['customer_price', 9800]);
+    await expectedError(post(api, adminToken, adminPath(accountB), { customerId: partyA, query: '虾丸1件' }), 404, 'customer_not_found');
+
+    draft = await read(api, a);
+    const ready = await preview(a, draft);
+    assert.equal(ready.status, 200, JSON.stringify(ready.data));
+    assert.equal((await confirm(a, ready.data.preview.previewId)).status, 200);
+    assert.deepEqual((await memory(a, draft)).data.catalogPrices, []);
+    await nextTrip(api, a, draft.id);
+    await runTurn(api, a, await read(api, a), '记价店虾丸1件，每件109元');
+    draft = await read(api, a);
+    [customer] = draft.customers;
+    [line] = customer.items;
+    assert.deepEqual([line.unit, line.price, line.priceSource], ['箱', '109', 'spoken']);
+    await clear(a, draft);
+    await runTurn(api, a, await read(api, a), '记价店虾丸1件');
+    draft = await read(api, a);
+    [customer] = draft.customers;
+    [line] = customer.items;
+    assert.deepEqual([line.price, line.priceSource], ['98.00', 'customer_price']);
+
+    line.unit = '盒';
+    draft = await saveCustomers(api, a, draft, draft.customers);
+    assert.equal(state(draft)[0].price, null);
+    state(draft)[0].unit = '件';
+    draft = await saveCustomers(api, a, draft, draft.customers);
+    [customer] = draft.customers;
+    [line] = customer.items;
+    assert.deepEqual([line.unit, line.price, line.priceSource, line.priceHint],
+      ['箱', '98.00', 'customer_price', '原报「件」已按「箱」匹配']);
+    const choice = (current, owner, extra) => post(api, a, '/v1/agent/customer-choice', {
+      draftId: current.id, revision: current.revision, requestId: randomUUID(), draftCustomerId: owner.id, ...extra,
+    });
+    const unlinked = await choice(draft, customer, { choice: 'unlink', spoken: '待核对店名' });
+    assert.equal(unlinked.status, 200, JSON.stringify(unlinked.data));
+    assert.deepEqual(unlinked.data.priceUpdates.map(row => [row.price, row.priceSource]), [['130.00', 'catalog']]);
+    const relinked = await choice(await read(api, a), customer, { choice: 'existing', customerId: partyA });
+    assert.equal(relinked.status, 200, JSON.stringify(relinked.data));
+    assert.deepEqual(relinked.data.priceUpdates.map(row => [row.price, row.priceSource]), [['98.00', 'customer_price']]);
+    draft = await read(api, a);
+    const forgotten = await post(api, a, path, command(draft, customer, line, { unitPriceCents: 13000, forgetRegular: true }));
+    assert.equal(forgotten.status, 200, JSON.stringify(forgotten.data));
+    assert.deepEqual([forgotten.data.forgotten, forgotten.data.remembered, forgotten.data.item.price, forgotten.data.item.priceSource],
+      [true, false, '130.00', 'catalog']);
+    assert.deepEqual(await readAccount(app, accountA, client => readCustomerPrices(client, accountA, [partyA])), []);
+    assert.equal((await db.owner.query(`
+      SELECT count(*)::int AS count FROM dispatch.agent_events
+      WHERE account_id = $1 AND kind = 'card' AND payload->>'action' = 'customer-price'
+    `, [accountA])).rows[0].count, 3);
+    assert.equal((await post(api, adminToken, `/admin/api/accounts/${accountA}/disable`, {})).status, 200);
+    await expectedError(post(api, a, path, remember), 401, 'session_required');
+    await assert.rejects(
+      new MemoryStore(app).setCustomerPrice(accountA, { ...remember, requestId: randomUUID(), revision: draft.revision }),
+      error => error?.status === 403 && error?.code === 'account_disabled',
+    );
+
+    await runTurn(api, b, await read(api, b), '记价店试销糕1袋');
+    let externalDraft = await read(api, b);
+    const [externalCustomer] = externalDraft.customers;
+    const [externalLine] = externalCustomer.items;
+    assert.equal(externalCustomer.partyId, partyB);
+    assert.equal(externalLine.price, null);
+    const rememberExternal = command(externalDraft, externalCustomer, externalLine, { unitPriceCents: 1600, rememberRegular: true });
+    const external = await post(api, b, path, rememberExternal);
+    assert.equal(external.status, 200, JSON.stringify(external.data));
+    const [externalRecord] = await readAccount(app, accountB, client => readCustomerPrices(client, accountB, [partyB]));
+    assert.deepEqual([externalRecord.catalogVariantId, externalRecord.normalizedUnit, externalRecord.priceCents], [null, '袋', 1600]);
+    externalDraft = await read(api, b);
+    state(externalDraft)[0].unit = '盒';
+    externalDraft = await saveCustomers(api, b, externalDraft, externalDraft.customers);
+    assert.equal(state(externalDraft)[0].price, null);
+    state(externalDraft)[0].unit = '袋';
+    externalDraft = await saveCustomers(api, b, externalDraft, externalDraft.customers);
+    assert.deepEqual([state(externalDraft)[0].price, state(externalDraft)[0].priceSource], ['16.00', 'customer_price']);
+    await clear(b, externalDraft);
+    await runTurn(api, b, await read(api, b), '记价店试销糕1袋');
+    const [refilled] = state(await read(api, b));
+    assert.deepEqual([refilled.price, refilled.priceSource], ['16.00', 'customer_price']);
+    await runTurn(api, b, await read(api, b), '记价店试销糕单价改成18元');
+    const [quoted] = state(await read(api, b));
+    assert.deepEqual([quoted.price, quoted.priceSource], ['18', 'spoken']);
+  } finally {
+    await Promise.all([api.stop(), app.end()]);
+  }
+});
+
 test('catalog entry guards preserve pending prices through text, unit edits, images and catalog reimport', { timeout: 60_000 }, async t => {
   const db = await isolatedDatabase(t);
   const seed = original.map(row => {
@@ -474,7 +674,7 @@ test('catalog draft writes distinguish raw quotes, guarded model output and cata
   ]);
   assert.deepEqual(result.changes.map(row => row.input.product), ['虾圆仔', '春蔬饺', '香酥卷', '临时品', '临时肠']);
   const copy = structuredClone(draft);
-  assert.deepEqual(await applyCatalogToDraft(client, 'account', draft, before, []), { lines: [], changes: [] });
+  assert.deepEqual(await applyCatalogToDraft(client, 'account', draft, before, [], '小店报单'), { lines: [], changes: [] });
   assert.deepEqual(draft, copy);
 });
 
@@ -633,6 +833,166 @@ test('image recognition crosses soft spec slots but keeps hard units and short-n
   const choices = suggestCatalogChoices(draft, catalog);
   assert.ok(choices.some(choice => choice.candidates.some(candidate => candidate.product === '锁鲜松叶蟹味棒')));
   assert.ok(choices.some(choice => choice.candidates.some(candidate => candidate.product === '糯米烧麦')));
+});
+
+const memoryCatalogRows = [
+  ['A', '1', '冻品', '', '安井', '开花肠', '2.5kg', '单规格', '袋', '60', '在售', '已核实', ''],
+  ['B', '1', '冻品', '', '海欣', '开花肠', '1kg', '单规格', '袋', '51', '在售', '已核实', ''],
+  ['C', '1', '冻品', '', '正大', '鸡米花', '450g', '单规格', '袋', '24', '在售', '已核实', ''],
+  ['C', '2', '冻品', '', '正大', '鸡米花', '1kg', '单规格', '箱', '78', '在售', '已核实', ''],
+  ['D', '1', '冻品', '', '安井', '锁鲜撒尿牛肉丸', '1kg', '单规格', '箱', '88', '在售', '已核实', ''],
+];
+
+test('catalog image instructions preserve the shared prefix and ignore notification banners', () => {
+  assert.equal(imagePromptVersion, 's7d-image-v4');
+  assert.match(imagePrompt, /逗号或顿号.*共享品牌或系列前缀.*延续到同句后续货品/);
+  assert.match(imagePrompt, /锁鲜撒尿牛丸，鱼子包，龙虾味球各一件.*不要补写原图未出现的品牌、克重或单价/);
+  assert.match(imagePrompt, /忽略屏幕顶部的系统状态栏、微信或应用通知横幅.*不要把顶部通知当作客户店名/);
+  assert.match(imagePrompt, /不要计算金额或确认出单/);
+});
+
+test('catalog uses memory only when the reported unit is grounded or omitted', async () => {
+  const catalog = variants(memoryCatalogRows);
+  const client = { async query(sql) {
+    if (!sql.includes('dispatch.customer_prices')) return { rows: [] };
+    return { rows: [{ ...customerPriceKey(catalog[0]), customerId: 'party', catalogVariantId: catalog[0].variantId,
+      priceCents: '5200', updatedAt: new Date('2026-01-01') }] };
+  } };
+  for (const [unit, source, expectedUnit, expectedPrice] of [
+    ['袋', '甲店开花肠2袋', '袋', '52.00'],
+    ['', '甲店开花肠2', '袋', '52.00'],
+    ['', '甲店开花肠2箱', '', null],
+    ['袋', '甲店开花肠2个', '袋', null],
+    ['箱', '甲店开花肠2箱', '箱', null],
+  ]) {
+    const draft = draftWith(item('开花肠', { unit }));
+    draft.customers[0].partyId = 'party';
+    const result = await applyCatalogToDraft(client, 'account', draft, draftWith(), catalog, source);
+    const [row] = state(draft);
+    assert.deepEqual([row.unit, row.price], [expectedUnit, expectedPrice]);
+    assert.equal(Boolean(result.decisions?.some(decision => decision.ruleId === 'catalog.customer_memory_disambiguated')),
+      expectedPrice !== null);
+    assert.equal(suggestCatalogChoices(draft, catalog).length, expectedPrice === null ? 1 : 0);
+  }
+
+  // Round-2 P0-5: 模型漏提单位返回空串，但原话明确报了「2 袋」时，熟客箱装价绝不能覆盖单位并自动填价。
+  const boxOnly = variants([['M1', '1', '冻品', '', '正大', '鸡米花', '1kg', '单规格', '箱', '78', '在售', '已核实', '']]);
+  const boxClient = { async query(sql) {
+    if (!sql.includes('dispatch.customer_prices')) return { rows: [] };
+    return { rows: [{ ...customerPriceKey(boxOnly[0]), customerId: 'party', catalogVariantId: boxOnly[0].variantId,
+      priceCents: '5000', updatedAt: new Date('2026-01-01') }] };
+  } };
+  const droppedUnitDraft = draftWith(item('鸡米花', { unit: '', quantity: '2' }));
+  droppedUnitDraft.customers[0].partyId = 'party';
+  await applyCatalogToDraft(boxClient, 'account', droppedUnitDraft, draftWith(), boxOnly, '金润鸡米花 2 袋');
+  const [droppedRow] = state(droppedUnitDraft);
+  assert.deepEqual([droppedRow.unit, droppedRow.price], ['', null], '原话已明确报袋，不得按熟客箱价改为 2 箱 × ¥50');
+  const trulyOmittedDraft = draftWith(item('鸡米花', { unit: '', quantity: '2' }));
+  trulyOmittedDraft.customers[0].partyId = 'party';
+  await applyCatalogToDraft(boxClient, 'account', trulyOmittedDraft, draftWith(), boxOnly, '金润鸡米花 2');
+  const [omittedRow] = state(trulyOmittedDraft);
+  assert.deepEqual([omittedRow.unit, omittedRow.price], ['箱', '50.00'], '原话确实省略单位时仍可按熟客价消歧');
+});
+
+test('catalog applies delivered pricing to image lines with no unit and traces unique similar matches', async () => {
+  const catalog = variants(memoryCatalogRows);
+  const before = draftWith();
+  const draft = mergeOrder(before, orderOutput([
+    add('甲店', '正大鸡米花', { unit: '', quantity: '5' }),
+    add('甲店', '锁鲜撒尿牛丸', { unit: '件', quantity: '1' }),
+  ]), new Set(['甲店']), undefined, true).draft;
+  draft.customers[0].partyId = 'party';
+  const sold = item('鸡米花', { brand: '正大', specification: '450g', unit: '袋', price: '21' });
+  const client = { async query(sql) {
+    if (!sql.includes('dispatch.sheets')) return { rows: [] };
+    return { rows: [{
+      tripId: 'old-trip', sheetId: 'old-sheet', customerId: 'party', issuedAt: '2026-01-01T00:00:00Z',
+      deliveryCompleted: true, reviewed: true, statuses: {}, edits: {}, customer: { items: [sold] },
+    }] };
+  } };
+  const result = await applyCatalogToDraft(client, 'account', draft, before, catalog);
+  assert.deepEqual(state(draft).map(row => [row.product, row.unit, row.price, row.priceSource]), [
+    ['鸡米花', '袋', '21.00', 'customer_history'],
+    ['锁鲜撒尿牛肉丸', '箱', '88.00', 'catalog'],
+  ]);
+  assert.deepEqual(result.decisions.map(({ ruleId, target }) => [ruleId, target]), [
+    ['catalog.customer_memory_disambiguated', '甲店 鸡米花'],
+    ['catalog.unique_similar_matched', '甲店 锁鲜撒尿牛肉丸'],
+  ]);
+  assert.deepEqual(suggestCatalogChoices(draft, catalog), []);
+});
+
+test('catalog withholds image guesses even when the account has no variants or saved prices', async () => {
+  const before = draftWith(item('鱼饼', { price: '38', priceSource: 'manual', quantity: '1' }));
+  const draft = structuredClone(before);
+  draft.customers[0].items.push(item('虾滑', { price: '49', quantity: '1' }));
+  const client = { async query() { return { rows: [] }; } };
+  const result = await applyCatalogToDraft(client, 'account', draft, before, []);
+  const [previous, incoming] = state(draft);
+  assert.deepEqual([previous.price, previous.priceSource], ['38', 'manual']);
+  assert.deepEqual([incoming.price, incoming.priceSource, incoming.priceHint],
+    [null, null, '图片疑似标价 ¥49（未自动填入，请核对）']);
+  assert.ok(result.decisions.some(decision => decision.ruleId === 'catalog.image_price_withheld'));
+  assert.equal(previewTrip(draft, true).totalCents, 3800);
+});
+
+test('image draft resolves known customer variants and records pricing decisions in isolated PostgreSQL', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const customer = '熟客店';
+  const api = await start(db, {
+    imageModel: async () => orderOutput([
+      add(customer, '开花肠', { unit: '袋' }),
+      add(customer, '正大鸡米花', { unit: '', quantity: '5' }),
+      add(customer, '锁鲜撒尿牛丸', { unit: '件', quantity: '1' }),
+    ]),
+    intentModel: async () => ({ draft: true, query: false, preview: false, answering: false }),
+  }, Number(process.env.DISPATCH_API_PORT || 0));
+  try {
+    const token = await login(api, 'a');
+    const { accountId } = await new CatalogStore(db.owner).importCsv('dev:a', csv(memoryCatalogRows));
+    const catalog = await readAccount(db.owner, accountId, client => loadCatalog(client, accountId));
+    const [sausage] = catalog;
+    await confirmSale(api, token, customer, [
+      item('鸡米花', { brand: '正大', specification: '450g', unit: '袋', price: '21' }),
+    ], { completed: true });
+    const { rows: [party] } = await db.owner.query(
+      'SELECT id FROM dispatch.parties WHERE account_id = $1 AND name = $2', [accountId, customer]);
+    assert.ok(party);
+    const key = customerPriceKey(sausage);
+    await db.owner.query(`
+      INSERT INTO dispatch.customer_prices (account_id, id, customer_id, catalog_variant_id,
+        normalized_product, normalized_brand, normalized_spec, normalized_unit, price_cents)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    `, [accountId, randomUUID(), party.id, sausage.variantId, key.normalizedProduct, key.normalizedBrand,
+      key.normalizedSpec, key.normalizedUnit, 5200]);
+
+    const before = await read(api, token);
+    const turnId = await runTurn(api, token, before, '', [await uploadImage(api, token, before)]);
+    const draft = await read(api, token);
+    assert.equal(draft.customers.find(entry => entry.customer === customer)?.partyId, party.id);
+    assert.deepEqual(state(draft).map(row =>
+      [row.product, row.brand, row.specification, row.unit, row.quantity, row.price, row.priceSource, row.catalogStatus, row.priceHint]), [
+      ['开花肠', '安井', '2.5kg', '袋', '2', '52.00', 'customer_price', 'active', '按熟客常买款匹配'],
+      ['鸡米花', '正大', '450g', '袋', '5', '21.00', 'customer_history', 'active', '按熟客常买款匹配'],
+      ['锁鲜撒尿牛肉丸', '安井', '1kg', '箱', '1', '88.00', 'catalog', 'active',
+        '原报「件」已按「箱」匹配 · 已按「锁鲜撒尿牛肉丸」自动匹配'],
+    ]);
+    assert.deepEqual(suggestCatalogChoices(draft, catalog), []);
+    const memory = await api.request('/v1/agent/memory?draftId=' + draft.id, { token });
+    assert.equal(memory.status, 200);
+    assert.deepEqual(memory.data.catalogChoices, []);
+    const { rows: events } = await db.owner.query(
+      "SELECT payload FROM dispatch.agent_events WHERE account_id = $1 AND turn_id = $2 AND kind = 'tool'", [accountId, turnId]);
+    const result = events.find(row => row.payload.name === 'import_image')?.payload.result;
+    assert.deepEqual(result?.decisions.filter(decision => decision.layer === 'catalog')
+      .map(({ ruleId, decision, target }) => [ruleId, decision, target]), [
+      ['catalog.customer_memory_disambiguated', 'modify', '熟客店 开花肠'],
+      ['catalog.customer_memory_disambiguated', 'modify', '熟客店 鸡米花'],
+      ['catalog.unique_similar_matched', 'modify', '熟客店 锁鲜撒尿牛肉丸'],
+    ]);
+  } finally {
+    await api.stop();
+  }
 });
 
 test('agent saves the rest of an order while asking about a duplicate and accepts near-match choices', { timeout: 60_000 }, async t => {
@@ -794,9 +1154,6 @@ test('image prices are reference hints when catalog pricing cannot fill the line
   for (const row of draft.customers[0].items.filter(row => row.price === null)) assert.match(row.priceHint, /图片疑似标价 ¥49/);
   assert.match(draft.customers[0].items[3].priceHint, /库内仅记/);
   assert.equal(previewTrip(draftWith(draft.customers[0].items[0]), true).totalCents, 0);
-  const legacy = draftWith(recognized);
-  await applyCatalogToDraft(client, 'account', legacy, before, []);
-  assert.equal(state(legacy)[0].price, '49');
 });
 
 test('Harness catalog scorer authorizes each line independently of fixture expectations and amount lists', () => {
@@ -965,3 +1322,242 @@ test('catalog re-prices a unit edit from a delivered customer price', { timeout:
     await api.stop();
   }
 });
+
+test('7.1 P0 revalidates vendor unit changes and restores auto-priced lines through repriceLineIds', { timeout: 120_000 },
+  async t => {
+    const db = await isolatedDatabase(t);
+    const api = await start(db, {
+      intentModel: async () => ({ draft: true, query: false, preview: false, answering: false }),
+      agentModel: async messages => {
+        const { text } = JSON.parse(messages.at(-1).content);
+        if (text.includes('改成') && text.includes('每件')) {
+          return toolReply('edit_draft', { operations: [{ action: 'update', target: 1, unit: '箱', price: '120' }] });
+        }
+        if (text.includes('每箱') && text.includes('120')) {
+          return toolReply('edit_draft', { operations: [add('记价店', '虾丸', { unit: '件', quantity: '2', price: '120' })] });
+        }
+        const unit = text.includes('袋') ? '袋' : text.includes('件') ? '件' : '箱';
+        const quantity = text.includes('2') ? '2' : '1';
+        return toolReply('edit_draft', { operations: [add('记价店', '虾丸', { unit, quantity })] });
+      },
+    }, Number(process.env.DISPATCH_API_PORT || 0));
+    const app = new Pool({ connectionString: db.appUrl });
+    try {
+      const a = await login(api, 'a');
+      const { rows: accounts } = await db.owner.query('SELECT id, identity_subject FROM dispatch.accounts');
+      const accountA = accounts.find(row => row.identity_subject === 'a').id;
+      const catalog = new CatalogStore(db.owner);
+      await catalog.importCsv(accountA, csv(original));
+      await confirmSale(api, a, '记价店', [canonical('125')]);
+      const clear = async current => {
+        const response = await post(api, a, `/v1/drafts/${current.id}/clear`,
+          { requestId: randomUUID(), revision: current.revision });
+        assert.equal(response.status, 200, JSON.stringify(response.data));
+        return response.data.draft;
+      };
+
+      await runTurn(api, a, await read(api, a), '记价店虾丸1箱');
+      let draft = await read(api, a);
+      let [customer] = draft.customers;
+      let [line] = customer.items;
+      assert.ok(customer.partyId, '记价店应关联熟客档案');
+      assert.deepEqual([line.unit, line.price, line.priceSource], ['箱', '130.00', 'catalog']);
+      const variantId = line.catalogVariantId;
+      assert.ok(variantId);
+      const remembered = await post(api, a, '/v1/agent/customer-price', {
+        requestId: randomUUID(), draftId: draft.id, revision: draft.revision,
+        draftCustomerId: customer.id, lineId: line.id, unitPriceCents: 9900, rememberRegular: true,
+      });
+      assert.equal(remembered.status, 200, JSON.stringify(remembered.data));
+      assert.deepEqual([remembered.data.item.price, remembered.data.item.priceSource], ['99.00', 'customer_price']);
+
+      draft = await read(api, a);
+      for (const repriceLineIds of ['line-1', [123], Array.from({ length: 65 }, (_, index) => `line-${index}`)]) {
+        const rejected = await api.request(`/v1/drafts/${draft.id}`, { method: 'PUT', token: a, body: {
+          requestId: randomUUID(), revision: draft.revision, customers: draft.customers, repriceLineIds,
+        } });
+        assert.equal(rejected.status, 400, JSON.stringify(rejected.data));
+        assert.equal(rejected.data.error, 'invalid_draft');
+      }
+      for (const repriceVariants of ['line-1', { '': randomUUID() },
+        { 'line-1': 'not-a-uuid' }, Object.fromEntries(Array.from({ length: 65 }, (_, index) => [`line-${index}`, randomUUID()]))]) {
+        const rejected = await api.request(`/v1/drafts/${draft.id}`, { method: 'PUT', token: a, body: {
+          requestId: randomUUID(), revision: draft.revision, customers: draft.customers,
+          repriceLineIds: ['line-1'], repriceVariants,
+        } });
+        assert.equal(rejected.status, 400, JSON.stringify(rejected.data));
+        assert.equal(rejected.data.error, 'invalid_draft');
+      }
+
+      // 同义单位「件」的原话报价「每箱 120 元」必须压过 ¥99/箱 熟客价。
+      draft = await clear(await read(api, a));
+      await runTurn(api, a, draft, '记价店虾丸 2 件，每箱 120 元');
+      draft = await read(api, a);
+      [customer] = draft.customers;
+      [line] = customer.items;
+      assert.deepEqual([line.unit, line.price, line.priceSource, line.catalogVariantId],
+        ['箱', '120', 'spoken', variantId], '原话报价优先于熟客价');
+
+      // 删除自动配价行后，按 repriceLineIds 恢复时必须由服务端重新挂规格和熟客价。
+      draft = await clear(await read(api, a));
+      await runTurn(api, a, draft, '记价店虾丸1箱');
+      draft = await read(api, a);
+      [customer] = draft.customers;
+      [line] = customer.items;
+      assert.deepEqual([line.price, line.priceSource], ['99.00', 'customer_price']);
+      const lineId = line.id;
+      const customerId = customer.id;
+      const partyId = customer.partyId;
+      const deleted = await saveCustomers(api, a, draft, [{ id: randomUUID(), customer: '',
+        items: [item('', { unit: '', quantity: '' })] }]);
+      const restoredResponse = await api.request(`/v1/drafts/${deleted.id}`, { method: 'PUT', token: a, body: {
+        requestId: randomUUID(), revision: deleted.revision, repriceLineIds: [lineId],
+        customers: [{ id: customerId, customer: '记价店', partyId: partyId,
+          items: [{ id: lineId, product: '虾丸', brand: '', specification: '', unit: '箱', quantity: '1', price: null }] }],
+      } });
+      assert.equal(restoredResponse.status, 200, JSON.stringify(restoredResponse.data));
+      const restoredDraft = restoredResponse.data.draft;
+      const restoredLine = restoredDraft.customers.find(entry => entry.id === customerId).items[0];
+      assert.deepEqual([restoredLine.catalogVariantId, restoredLine.price, restoredLine.priceSource],
+        [variantId, '99.00', 'customer_price'], '撤销恢复由服务端重查配价来源');
+
+      const changedCustomers = restoredDraft.customers.map(entry => entry.id === customerId
+        ? { ...entry, items: entry.items.map(item => item.id === lineId ? { ...item, unit: '袋' } : item) } : entry);
+      const changedResponse = await api.request(`/v1/drafts/${restoredDraft.id}`, { method: 'PUT', token: a, body: {
+        requestId: randomUUID(), revision: restoredDraft.revision, customers: changedCustomers,
+      } });
+      assert.equal(changedResponse.status, 200, JSON.stringify(changedResponse.data));
+      const changedLine = changedResponse.data.draft.customers.find(entry => entry.id === customerId).items[0];
+      assert.deepEqual([changedLine.unit, changedLine.price, changedLine.priceSource], ['袋', null, null],
+        '改单位后不得残留旧的 ¥99 熟客价');
+
+      // 已归一到「箱」的明细，下一轮按原报单位「件」改价时仍算原话报价。
+      draft = await clear(await read(api, a));
+      await runTurn(api, a, draft, '记价店虾丸 2 件');
+      draft = await read(api, a);
+      [customer] = draft.customers;
+      [line] = customer.items;
+      assert.deepEqual([line.unit, line.price, line.priceSource, line.catalogVariantId],
+        ['箱', '99.00', 'customer_price', variantId], '首轮件→箱归一后带出熟客价');
+      assert.match(line.priceHint, /原报「件」已按「箱」匹配/);
+      await runTurn(api, a, await read(api, a), '虾丸单价改成每件 120 元');
+      draft = await read(api, a);
+      [line] = state(draft);
+      assert.deepEqual([line.unit, line.price, line.priceSource], ['箱', '120', 'spoken'],
+        '后续按原报单位「每件」改价必须识别为原话报价');
+
+      const updated = original.map(row => {
+        const copy = [...row];
+        if (copy[0] === 'P1') {
+          copy[8] = '袋';
+          copy[9] = '13.00';
+        }
+        return copy;
+      });
+      await catalog.importCsv(accountA, csv(updated));
+      const bagDraft = await clear(await read(api, a));
+      await runTurn(api, a, bagDraft, '记价店虾丸1袋');
+      const bagLine = state(await read(api, a))[0];
+      assert.deepEqual([bagLine.unit, bagLine.price, bagLine.priceSource, bagLine.catalogVariantId],
+        ['袋', '13.00', 'catalog', variantId], '同规格改按袋卖后回退库内价，绝不沿用 ¥99/箱');
+
+      // 旧草稿保留箱价与旧规格编号时，后台改袋后记熟客价必须按草稿行「箱」保存，不能写成 ¥99/袋。
+      const staleBase = await read(api, a);
+      const staleLineId = randomUUID();
+      const staleCustomers = [{ id: customerId, customer: '记价店', partyId, items: [{
+        id: staleLineId, product: '虾丸', brand: '北禾', specification: '1kg', unit: '箱', quantity: '1',
+        price: null, catalogVariantId: variantId, catalogStatus: 'active',
+      }] }];
+      await db.owner.query(`UPDATE dispatch.workspaces SET draft_revision = $3, draft_customers = $4
+        WHERE account_id = $1 AND draft_id = $2`,
+      [accountA, staleBase.id, staleBase.revision + 1, JSON.stringify(staleCustomers)]);
+      const staleDraft = await read(api, a);
+      const staleRemembered = await post(api, a, '/v1/agent/customer-price', {
+        requestId: randomUUID(), draftId: staleDraft.id, revision: staleDraft.revision,
+        draftCustomerId: customerId, lineId: staleLineId, unitPriceCents: 9900, rememberRegular: true,
+      });
+      assert.equal(staleRemembered.status, 200, JSON.stringify(staleRemembered.data));
+      const { rows: stalePrices } = await db.owner.query(`SELECT normalized_unit, catalog_variant_id, price_cents
+        FROM dispatch.customer_prices WHERE account_id = $1 AND customer_id = $2 AND catalog_variant_id IS NULL`,
+      [accountA, partyId]);
+      assert.deepEqual(stalePrices.map(row => [row.normalized_unit, row.catalog_variant_id, Number(row.price_cents)]),
+        [['箱', null, 9900]], '后台改单位后旧箱价只能存成未绑定规格的箱价');
+      const staleClear = await clear(await read(api, a));
+      await runTurn(api, a, staleClear, '记价店虾丸1袋');
+      const [staleBagLine] = state(await read(api, a));
+      assert.deepEqual([staleBagLine.unit, staleBagLine.price, staleBagLine.priceSource],
+        ['袋', '13.00', 'catalog'], '下趟报 1 袋不得套用旧箱价 ¥99');
+    } finally {
+      await Promise.all([api.stop(), app.end()]);
+    }
+  });
+
+test('7.1 P0 restores a hand-picked variant through repriceVariants after delete', { timeout: 120_000 },
+  async t => {
+    const db = await isolatedDatabase(t);
+    const api = await start(db, {
+      intentModel: async () => ({ draft: true, query: false, preview: false, answering: false }),
+      agentModel: async messages => {
+        const { text } = JSON.parse(messages.at(-1).content);
+        return toolReply('edit_draft', { operations: [add('选款店', text.includes('春蔬') ? '春蔬饺' : '虾丸',
+          { quantity: '1' })] });
+      },
+    }, Number(process.env.DISPATCH_API_PORT || 0));
+    const app = new Pool({ connectionString: db.appUrl });
+    try {
+      const a = await login(api, 'a');
+      const { rows: accounts } = await db.owner.query('SELECT id, identity_subject FROM dispatch.accounts');
+      const accountA = accounts.find(row => row.identity_subject === 'a').id;
+      const catalogStore = new CatalogStore(db.owner);
+      await catalogStore.importCsv(accountA, csv(original));
+      await runTurn(api, a, await read(api, a), '选款店春蔬饺1箱');
+      let draft = await read(api, a);
+      let [customer] = draft.customers;
+      let [line] = customer.items;
+      assert.deepEqual([line.catalogStatus, line.price, line.catalogVariantId], ['ambiguous', null, null],
+        '同名同单位两款货品先留给配送员手选');
+      const catalog = await readAccount(db.owner, accountA, client => loadCatalog(client, accountA));
+      const chosen = catalog.find(variant => variant.productCode === 'P5' && variant.variantCode === '2');
+      const otherVariant = catalog.find(variant => variant.productCode === 'P1');
+      assert.ok(chosen && otherVariant);
+
+      const choice = await post(api, a, '/v1/agent/catalog-choice', {
+        requestId: randomUUID(), draftId: draft.id, revision: draft.revision,
+        draftCustomerId: customer.id, lineId: line.id, choice: 'variant', variantId: chosen.variantId,
+      });
+      assert.equal(choice.status, 200, JSON.stringify(choice.data));
+      assert.deepEqual([choice.data.item.unit, choice.data.item.price, choice.data.item.priceSource,
+        choice.data.item.catalogVariantId], ['箱', '60.00', 'catalog', chosen.variantId]);
+
+      draft = await read(api, a);
+      const customerId = draft.customers[0].id;
+      const lineId = draft.customers[0].items[0].id;
+      const partyId = draft.customers[0].partyId ?? null;
+      const deleted = await saveCustomers(api, a, draft, [{ id: randomUUID(), customer: '',
+        items: [item('', { unit: '', quantity: '' })] }]);
+      const restoreBody = variantId => ({
+        requestId: randomUUID(), revision: deleted.revision, repriceLineIds: [lineId],
+        ...(variantId ? { repriceVariants: { [lineId]: variantId } } : {}),
+        customers: [{ id: customerId, customer: '选款店', partyId, items: [{ id: lineId, product: '春蔬饺',
+          brand: '北禾', specification: '500g', unit: '箱', quantity: '1', price: null }] }],
+      });
+      const wrong = await api.request(`/v1/drafts/${deleted.id}`, { method: 'PUT', token: a,
+        body: restoreBody(otherVariant.variantId) });
+      assert.equal(wrong.status, 200, JSON.stringify(wrong.data));
+      const wrongLine = wrong.data.draft.customers.find(entry => entry.id === customerId).items[0];
+      assert.deepEqual([wrongLine.catalogVariantId, wrongLine.price, wrongLine.catalogStatus], [null, null, 'ambiguous'],
+        '不属于当前候选的规格编号绝不能乱绑');
+
+      const deletedAgain = await saveCustomers(api, a, wrong.data.draft, [{ id: randomUUID(), customer: '',
+        items: [item('', { unit: '', quantity: '' })] }]);
+      const restored = await api.request(`/v1/drafts/${deletedAgain.id}`, { method: 'PUT', token: a, body: {
+        ...restoreBody(chosen.variantId), revision: deletedAgain.revision,
+      } });
+      assert.equal(restored.status, 200, JSON.stringify(restored.data));
+      const restoredLine = restored.data.draft.customers.find(entry => entry.id === customerId).items[0];
+      assert.deepEqual([restoredLine.catalogVariantId, restoredLine.price, restoredLine.priceSource],
+        [chosen.variantId, '60.00', 'catalog'], '撤销恢复必须由服务端核验并重新带出所选规格与单价');
+    } finally {
+      await Promise.all([api.stop(), app.end()]);
+    }
+  });

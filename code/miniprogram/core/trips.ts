@@ -3,7 +3,19 @@ import { emptyItem, isDraft, isObject, ItemInput, OrderLine, preview, readState 
 import { Account, accountFor, checkOpening, deliveredBalance, emptyLedger, Ledger, localDay, OpeningPreview,
   parseAmount, Party, planReceipt, readLedger, Receipt, ReceiptPreview, settlementTotals, Sheet, sheetBalance, tripBalance } from './settlement';
 
-export interface CustomerDraft { id: string; customer: string; items: ItemInput[]; partyId?: string | null }
+export interface PendingImageConflict {
+  id: string;
+  lineId: string;
+  product: string;
+  brand: string;
+  specification: string;
+  unit: string;
+  quantity: string;
+  existingQuantity: string;
+  existingUnit: string;
+}
+export interface CustomerDraft { id: string; customer: string; items: ItemInput[]; partyId?: string | null;
+  sourceMaterialIds?: string[]; pendingConflicts?: PendingImageConflict[] }
 export interface TripDraft { id: string; revision: number; customers: CustomerDraft[] }
 export interface CustomerOrder extends CustomerDraft { items: OrderLine[]; totalCents: number }
 export interface TripVersion {
@@ -100,6 +112,10 @@ function sumOrders(customers: CustomerOrder[]): number {
 }
 
 export function previewTrip(draft: TripDraft, flexible = false): Pick<TripVersion, 'customers' | 'totalCents'> {
+  const pendingConflicts = draft.customers.reduce((sum, customer) => sum + (customer.pendingConflicts?.length ?? 0), 0);
+  if (pendingConflicts > 0) {
+    throw new Error(`还有 ${pendingConflicts} 处图片数量冲突未确认，请先处理后再预览出单`);
+  }
   const customers = draft.customers.map((customer, index) => {
     try {
       return customerOrder(customer, flexible);
@@ -167,10 +183,42 @@ function unique(ids: string[]): boolean {
   return ids.length === new Set(ids).size;
 }
 
+export function mergeSourceMaterialIds(...groups: (string[] | undefined)[]): string[] | undefined {
+  const merged = [...new Set(groups.flatMap(group => group ?? []))].slice(0, 20);
+  return merged.length ? merged : undefined;
+}
+
+export function mergePendingConflicts(...groups: (PendingImageConflict[] | undefined)[]): PendingImageConflict[] | undefined {
+  const seen = new Set<string>();
+  const merged: PendingImageConflict[] = [];
+  for (const conflict of groups.flatMap(group => group ?? [])) {
+    if (seen.has(conflict.id)) continue;
+    seen.add(conflict.id);
+    merged.push(conflict);
+    if (merged.length >= 64) break;
+  }
+  return merged.length ? merged : undefined;
+}
+
+function validSourceMaterialIds(value: unknown): boolean {
+  return value === undefined || (Array.isArray(value) && value.length <= 20
+    && value.every(id => typeof id === 'string' && !!id));
+}
+
+function validPendingConflicts(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value) || value.length > 64) return false;
+  const keys = ['id', 'lineId', 'product', 'brand', 'specification', 'unit', 'quantity', 'existingQuantity', 'existingUnit'] as const;
+  return value.every(entry => isObject(entry) && keys.every(key => typeof entry[key] === 'string') && !!entry.id && !!entry.lineId)
+    && unique(value.map(entry => (entry as PendingImageConflict).id));
+}
+
 function isCustomers(value: unknown): value is CustomerDraft[] {
   if (!Array.isArray(value) || !value.length) return false;
   const valid = value.every(customer => isObject(customer) && isDraft({ ...customer, revision: 0 })
-    && (customer.partyId === undefined || customer.partyId === null || (typeof customer.partyId === 'string' && !!customer.partyId)));
+    && (customer.partyId === undefined || customer.partyId === null || (typeof customer.partyId === 'string' && !!customer.partyId))
+    && validSourceMaterialIds(customer.sourceMaterialIds)
+    && validPendingConflicts(customer.pendingConflicts));
   return valid && unique(value.map(customer => customer.id)) && unique(value.flatMap(customer => customer.items.map((item: ItemInput) => item.id)));
 }
 

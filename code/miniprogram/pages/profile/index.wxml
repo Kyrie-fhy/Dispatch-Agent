@@ -52,10 +52,11 @@
     </view>
 
     <view class="metrics-grid">
-      <view class="metric-card">
+      <view class="metric-card metric-card-link" bindtap="openCustomers">
         <view class="metric-label">熟客档案</view>
         <view class="metric-value num">{{partyCount}} 家</view>
         <view class="metric-note">{{loaded ? '已建档熟客' : '正在同步…'}}</view>
+        <view class="metric-link">管理叫法与熟客价 ›</view>
       </view>
       <view class="metric-card">
         <view class="metric-label">货品库</view>

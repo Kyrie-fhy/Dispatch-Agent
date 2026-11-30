@@ -54,13 +54,24 @@
               <view class="editor-label">实收数量（{{item.unit}}）</view>
               <view class="stepper">
                 <button class="stepper-btn" data-delta="-1" bindtap="stepReceivedQuantity" disabled="{{busy || fieldEdit.receivedQuantity === '0'}}">−</button>
-                <input class="stepper-input num" type="number" maxlength="16" value="{{fieldEdit.receivedQuantity}}" data-field="receivedQuantity" bindinput="editDeliveryField" disabled="{{busy}}" />
+                <input class="stepper-input num" type="number" maxlength="16" value="{{fieldEdit.receivedQuantity}}" cursor-spacing="28" data-field="receivedQuantity" bindinput="editDeliveryField" disabled="{{busy}}" />
                 <button class="stepper-btn" data-delta="1" bindtap="stepReceivedQuantity" disabled="{{busy}}">+</button>
               </view>
             </view>
             <view class="editor-row">
               <view class="editor-label">单价（元）</view>
-              <input class="price-input num" type="digit" maxlength="18" value="{{fieldEdit.price}}" data-field="price" bindinput="editDeliveryField" confirm-type="done" bindconfirm="saveFieldEdit" disabled="{{busy}}" placeholder="待补价" />
+              <view class="price-input-box">
+                <input class="price-input num" type="digit" maxlength="18" value="{{fieldEdit.price}}" cursor-spacing="120"
+                  focus="{{deliveryPriceFocus}}" data-field="price" bindinput="editDeliveryField" bindblur="onDeliveryPriceBlur"
+                  confirm-type="done" bindconfirm="saveFieldEdit" disabled="{{busy}}" placeholder="待补价" />
+                <view wx:if="{{fieldEdit.price && !busy}}" class="input-clear-btn" aria-label="清空单价" catchtap="clearDeliveryPrice">
+                  <text class="input-clear-icon">×</text>
+                </view>
+              </view>
+            </view>
+            <view wx:if="{{sheet.partyId && fieldEdit.price}}" class="editor-remember" bindtap="toggleDeliveryRememberPrice">
+              <view class="editor-check {{fieldEdit.rememberRegular ? 'checked' : ''}}">{{fieldEdit.rememberRegular ? '✓' : ''}}</view>
+              <text class="editor-remember-text">同时记住为「{{sheet.customer}}」的熟客价</text>
             </view>
             <view class="editor-actions">
               <button class="btn-secondary editor-btn" bindtap="cancelSheetAction" disabled="{{busy}}">取消</button>

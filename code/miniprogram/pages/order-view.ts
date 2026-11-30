@@ -1,6 +1,7 @@
 import { deliverySummary } from '../core/delivery-execution';
-import { ItemInput, money, OrderLine } from '../core/orders';
+import { ItemInput, money, OrderLine, validTextPrice, yuanToCents } from '../core/orders';
 import { localDay } from '../core/settlement';
+import { spokenNumbers } from '../core/spoken-numbers';
 import { CustomerOrder, DeliveryStatus, latest, TripState, TripVersion } from '../core/trips';
 
 const fields = [
@@ -34,8 +35,9 @@ export function amountLabel(cents: number, pendingPrices: number, label: string)
 }
 
 export function priceSourceLabel(source: ItemInput['priceSource']): string {
-  if (source === 'customer_history') return '熟客价';
-  if (source === 'catalog') return '库内价';
+  if (source === 'customer_history' || source === 'customer_price') return '熟客价';
+  if (source === 'catalog') return '原价';
+  if (source === 'manual') return '手改价';
   return '';
 }
 
@@ -153,4 +155,135 @@ export function partyOptions(state: TripState) {
     const recent = recentByParty.get(party.id)?.summary ?? '';
     return { ...party, number: index + 1, label: `${party.name} · 客户 ${index + 1}${recent}` };
   });
+}
+
+// 语音只把「听到的金额」整理成可回填的单价文本；是否提交始终由配送员点「保存价格」决定。
+function spokenPriceText(value: number | null): string | null {
+  if (value === null || !Number.isFinite(value) || value <= 0) return null;
+  const cents = Math.round(value * 100);
+  if (!Number.isSafeInteger(cents) || cents <= 0) return null;
+  const price = money(cents).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+  return validTextPrice(price) && yuanToCents(price) === cents ? price : null;
+}
+
+const spokenMeasures = '[箱袋盒包板卷件桶瓶个支提盘条只组份斤]|公斤|千克';
+const spokenClauseBreak = /[，,。;；!！?？\r\n、]+/;
+
+function spokenPriceClue(text: string, token: { start: number; end: number }): boolean {
+  const quoted = text.slice(token.start, token.end);
+  if (/[元块¥￥]/.test(quoted)) return true;
+  const local = text.slice(0, token.start).split(spokenClauseBreak).pop() ?? '';
+  return new RegExp(`(?:每|单价|价格|[\\/／¥￥])\\s*(?:${spokenMeasures})?\\s*$`).test(local);
+}
+
+function spokenQuantityToken(text: string, token: { start: number; end: number }): boolean {
+  if (spokenPriceClue(text, token)) return false;
+  return new RegExp(`^\\s*(?:${spokenMeasures})`).test(text.slice(token.end));
+}
+
+// 「两箱，每箱 120 元」取价不能把前面的数量 2 当成单价；明确标价的数字优先。
+export function parseSingleSpokenPrice(text: string): string | null {
+  const normalized = text.normalize('NFKC');
+  const tokens = spokenNumbers(normalized).filter(token => spokenPriceText(token.value));
+  const chosen = tokens.find(token => spokenPriceClue(normalized, token))
+    ?? tokens.find(token => !spokenQuantityToken(normalized, token));
+  return chosen ? spokenPriceText(chosen.value) : null;
+}
+
+function normalizedSpokenText(value: string): string {
+  return value.normalize('NFKC').toLowerCase().replace(/\s+/g, '');
+}
+
+// 品名里的连续汉字片段，长度至少 2，用来兜住「叫法比货品名多几个字」的连报。
+function hanFragments(value: string): string[] {
+  const fragments = new Set<string>();
+  for (const run of value.match(/[\u4e00-\u9fa5]+/g) ?? []) {
+    for (let start = 0; start < run.length - 1; start++) {
+      for (let end = start + 2; end <= run.length; end++) fragments.add(run.slice(start, end));
+    }
+  }
+  return [...fragments];
+}
+
+type SpokenRowMatch = { rowIndex: number; index: number; length: number };
+
+// 下一分句只有在直接以数字或价格引导词开头时才允许续读，先出现两个无关汉字（如「鸡块」）就截断。
+function clauseStartsPrice(value: string): boolean {
+  const clause = value.trim();
+  if (!clause) return false;
+  if (/^[¥￥]/.test(clause)) return true;
+  const first = spokenNumbers(clause)[0];
+  if (first && first.start === 0 && spokenPriceText(first.value)) return true;
+  let unrelated = 0;
+  for (const char of clause) {
+    if (!/\p{Script=Han}/u.test(char)) break;
+    if ('每单价价格是算定改为'.includes(char)) return true;
+    unrelated += 1;
+    if (unrelated >= 2) return false;
+  }
+  return false;
+}
+
+// 连报单价：按品名在文本中的出现顺序切区间，只读取每个品名之后的分句，绝不跨行张冠李戴。
+export function parseBatchSpokenPrices(text: string,
+  rows: readonly { lineId: string; productName: string }[]): { lineId: string; price: string }[] {
+  if (!rows.length) return [];
+  const normalized = normalizedSpokenText(text);
+  const names = rows.map(row => normalizedSpokenText(row.productName));
+  const found: SpokenRowMatch[] = [];
+  for (const [rowIndex, name] of names.entries()) {
+    if (!name) continue;
+    const exact = normalized.indexOf(name);
+    if (exact >= 0) {
+      found.push({ rowIndex, index: exact, length: name.length });
+      continue;
+    }
+    let best: SpokenRowMatch | null = null;
+    for (const fragment of hanFragments(name)) {
+      // 片段必须只属于这一行，避免把 A 货品的报价填进 B 货品。
+      if (names.some((other, otherIndex) => otherIndex !== rowIndex && other.includes(fragment))) continue;
+      const at = normalized.indexOf(fragment);
+      if (at < 0) continue;
+      if (!best || at < best.index || (at === best.index && fragment.length > best.length)) {
+        best = { rowIndex, index: at, length: fragment.length };
+      }
+    }
+    if (best) found.push(best);
+  }
+
+  if (!found.length) {
+    if (rows.length !== 1) return [];
+    const price = parseSingleSpokenPrice(text);
+    return price ? [{ lineId: rows[0].lineId, price }] : [];
+  }
+
+  // 品名互相覆盖（如「虾丸」与「虾丸粒」）时，宁可留空也不猜错行。
+  const kept = found.filter((candidate, index) => !found.some((other, otherIndex) => {
+    if (otherIndex === index) return false;
+    const overlaps = other.index < candidate.index + candidate.length &&
+      candidate.index < other.index + other.length;
+    if (!overlaps) return false;
+    if (candidate.index === other.index && candidate.length === other.length) return true;
+    return other.length > candidate.length;
+  }));
+  kept.sort((left, right) => left.index - right.index || right.length - left.length);
+  const prices = new Map<number, string>();
+  for (const current of kept) {
+    // 被歧义剔除的重名匹配也必须截断前面的取价区间，免得水饺一路吞到后面虾丸的报价。
+    let end = normalized.length;
+    for (const other of found) {
+      if (other.index >= current.index + current.length && other.index < end) end = other.index;
+    }
+    const segment = normalized.slice(current.index + current.length, Math.max(current.index + current.length, end));
+    // 只认紧接品名的第一分句；没有价格时最多再读一个以数字/价格引导词开头的分句。
+    const clauses = segment.split(spokenClauseBreak);
+    let pricedSegment = clauses[0] ?? '';
+    if (!parseSingleSpokenPrice(pricedSegment)) {
+      const next = clauses.slice(1).find(clause => clause.trim());
+      pricedSegment = next && clauseStartsPrice(next) ? next : '';
+    }
+    const price = pricedSegment ? parseSingleSpokenPrice(pricedSegment) : null;
+    if (price) prices.set(current.rowIndex, price);
+  }
+  return [...prices.entries()].map(([rowIndex, price]) => ({ lineId: rows[rowIndex].lineId, price }));
 }

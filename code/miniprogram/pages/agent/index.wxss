@@ -1839,6 +1839,17 @@ page {
 .quick-price-next[disabled] { background: var(--canvas-sub); color: var(--ink-disabled); transform: none; }
 
 .swipe-row { position: relative; overflow: hidden; border-radius: var(--radius-sm); }
+.drawer-swipe-row {
+  margin-bottom: 16rpx;
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  box-shadow: var(--shadow-card);
+  background: var(--surface);
+}
+.drawer-swipe-row > .drawer-row {
+  margin-bottom: 0;
+  box-shadow: none;
+}
 .swipe-delete {
   position: absolute;
   top: 0;
@@ -1856,6 +1867,7 @@ page {
   pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease-out);
 }
+.drawer-swipe-delete { border-radius: 0 var(--radius-lg) var(--radius-lg) 0; }
 .swipe-delete.is-visible { opacity: 1; pointer-events: auto; }
 .swipe-delete:active { background: #A51818; }
 .swipe-content {
@@ -1874,6 +1886,10 @@ page {
   background: var(--ink);
   border-radius: var(--radius-md);
   animation: dp-fade-up var(--dur-fast) var(--ease-out);
+}
+.undo-delete-bar.is-compact {
+  margin-bottom: 8rpx;
+  padding: 10rpx 16rpx;
 }
 .undo-delete-text { flex: 1; min-width: 0; color: #FFFFFF; font-size: 30rpx; line-height: 1.4; }
 .undo-delete-btn {

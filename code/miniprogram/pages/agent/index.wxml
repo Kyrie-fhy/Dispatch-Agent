@@ -628,34 +628,41 @@
           <block wx:else>
             <text class="sheet-tip">看着下面货品名，点底部语音条可一次报多行单价</text>
             <view wx:for="{{priceDrawerRows}}" wx:for-item="row" wx:key="lineId" id="pf-{{row.lineId}}"
-              class="drawer-row {{priceFlash[row.lineId] ? 'price-flash' : ''}}">
-              <view class="drawer-row-head">
-                <text class="drawer-row-title">{{row.showCustomer ? row.customerName + ' · ' : ''}}{{row.productName}}</text>
-                <text class="drawer-qty num">{{row.quantity}} {{row.inputUnit}}</text>
-              </view>
-              <view wx:if="{{row.discontinued}}" class="drawer-tags"><text class="warn-tag">已下架</text></view>
-              <text wx:if="{{row.metaLabel}}" class="drawer-meta">{{row.metaLabel}}</text>
-              <view class="drawer-price-row">
-                <view class="drawer-price-trigger num {{activePriceLineId === row.lineId ? 'is-active' : ''}} {{row.price ? 'has-value' : ''}}"
-                  data-line="{{row.lineId}}" bindtap="selectPriceDrawerRow">
-                  <text class="drawer-price-trigger-text">{{row.price ? '¥' + row.price : '点击填单价'}}</text>
+              class="swipe-row drawer-swipe-row">
+              <view class="swipe-delete drawer-swipe-delete {{swipedLineId === row.lineId ? 'is-visible' : ''}}"
+                data-customer="{{row.draftCustomerId}}" data-line="{{row.lineId}}" catchtap="deleteDraftLine">删除</view>
+              <view class="swipe-content drawer-row {{priceFlash[row.lineId] ? 'price-flash' : ''}}"
+                style="transform: translateX({{swipedLineId === row.lineId ? '-140rpx' : '0'}});"
+                data-line="{{row.lineId}}" bindtouchstart="onLineTouchStart" bindtouchmove="onLineTouchMove"
+                bindtouchend="onLineTouchEnd" bindtouchcancel="onLineTouchEnd" bindtap="collapseSwipe">
+                <view class="drawer-row-head">
+                  <text class="drawer-row-title">{{row.showCustomer ? row.customerName + ' · ' : ''}}{{row.productName}}</text>
+                  <text class="drawer-qty num">{{row.quantity}} {{row.inputUnit}}</text>
                 </view>
-                <button class="drawer-mic-btn {{drawerVoiceTarget === 'row' && drawerVoiceLineId === row.lineId && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? 'is-recording' : ''}}"
-                  aria-label="语音报这一行单价" data-line="{{row.lineId}}" disabled="{{busy || polling || drawerVoicePhase === '正在识别'}}"
-                  bindtap="toggleRowVoicePrice">
-                  <image class="drawer-mic-icon" src="{{drawerVoiceTarget === 'row' && drawerVoiceLineId === row.lineId && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? '/pages/agent/icons/stop.svg' : '/pages/agent/icons/mic.svg'}}" />
-                </button>
-              </view>
-              <view wx:if="{{row.refButtons.length}}" class="drawer-refs">
-                <button wx:for="{{row.refButtons}}" wx:for-item="btn" wx:key="label" class="option-btn drawer-ref-btn"
-                  data-line="{{row.lineId}}" data-value="{{btn.value}}" bindtap="applyRefPrice">{{btn.label}}</button>
-              </view>
-              <button class="card-btn-ghost drawer-spec-toggle" data-line="{{row.lineId}}" bindtap="toggleDrawerSpec">{{row.showSpec ? '收起单位/规格' : '改单位/规格'}}</button>
-              <view wx:if="{{row.showSpec}}" class="drawer-spec">
-                <input class="drawer-field-input" value="{{row.inputUnit}}" placeholder="单位（如 箱）"
-                  cursor-spacing="28" data-line="{{row.lineId}}" data-field="unit" bindinput="editPriceDrawerField" />
-                <input class="drawer-field-input" value="{{row.inputSpecification}}" placeholder="规格（如 1kg）"
-                  cursor-spacing="28" data-line="{{row.lineId}}" data-field="specification" bindinput="editPriceDrawerField" />
+                <view wx:if="{{row.discontinued}}" class="drawer-tags"><text class="warn-tag">已下架</text></view>
+                <text wx:if="{{row.metaLabel}}" class="drawer-meta">{{row.metaLabel}}</text>
+                <view class="drawer-price-row">
+                  <view class="drawer-price-trigger num {{activePriceLineId === row.lineId ? 'is-active' : ''}} {{row.price ? 'has-value' : ''}}"
+                    data-line="{{row.lineId}}" bindtap="selectPriceDrawerRow">
+                    <text class="drawer-price-trigger-text">{{row.price ? '¥' + row.price : '点击填单价'}}</text>
+                  </view>
+                  <button class="drawer-mic-btn {{drawerVoiceTarget === 'row' && drawerVoiceLineId === row.lineId && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? 'is-recording' : ''}}"
+                    aria-label="语音报这一行单价" data-line="{{row.lineId}}" disabled="{{busy || polling || drawerVoicePhase === '正在识别'}}"
+                    bindtap="toggleRowVoicePrice">
+                    <image class="drawer-mic-icon" src="{{drawerVoiceTarget === 'row' && drawerVoiceLineId === row.lineId && (drawerVoicePhase === '录音中' || drawerVoicePhase === '准备录音') ? '/pages/agent/icons/stop.svg' : '/pages/agent/icons/mic.svg'}}" />
+                  </button>
+                </view>
+                <view wx:if="{{row.refButtons.length}}" class="drawer-refs">
+                  <button wx:for="{{row.refButtons}}" wx:for-item="btn" wx:key="label" class="option-btn drawer-ref-btn"
+                    data-line="{{row.lineId}}" data-value="{{btn.value}}" bindtap="applyRefPrice">{{btn.label}}</button>
+                </view>
+                <button class="card-btn-ghost drawer-spec-toggle" data-line="{{row.lineId}}" bindtap="toggleDrawerSpec">{{row.showSpec ? '收起单位/规格' : '改单位/规格'}}</button>
+                <view wx:if="{{row.showSpec}}" class="drawer-spec">
+                  <input class="drawer-field-input" value="{{row.inputUnit}}" placeholder="单位（如 箱）"
+                    cursor-spacing="28" data-line="{{row.lineId}}" data-field="unit" bindinput="editPriceDrawerField" />
+                  <input class="drawer-field-input" value="{{row.inputSpecification}}" placeholder="规格（如 1kg）"
+                    cursor-spacing="28" data-line="{{row.lineId}}" data-field="specification" bindinput="editPriceDrawerField" />
+                </view>
               </view>
             </view>
           </block>
@@ -697,7 +704,7 @@
 
         <text wx:if="{{priceDrawerError}}" class="drawer-error">{{priceDrawerError}}</text>
 
-        <view wx:if="{{undoDeleteBar}}" class="undo-delete-bar">
+        <view wx:if="{{undoDeleteBar}}" class="undo-delete-bar {{orderSheetStep === 'list' && orderSheetTab === 'pending' && activePriceRow && priceDrawerRows.length ? 'is-compact' : ''}}">
           <text class="undo-delete-text">{{undoDeleteBar.text}}</text>
           <button class="undo-delete-btn" disabled="{{busy || polling}}" bindtap="undoDeleteLine">撤销</button>
         </view>

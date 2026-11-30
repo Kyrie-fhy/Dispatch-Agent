@@ -1653,19 +1653,20 @@ Page({
   },
 
   mergePriceDrawerRow(fresh: PriceDrawerRow, previous: PriceDrawerRow): PriceDrawerRow {
-    // 只回放用户在抽屉里真正改过的字段，其余一律采用最新草稿值，避免旧快照覆盖刚保存的行。
+    // 只回放用户在抽屉里真正改过的字段与展开态，其余一律采用最新草稿值，避免旧快照覆盖刚保存的行。
     const priceEdited = previous.price.trim() !== '';
     const unitEdited = previous.inputUnit.trim() !== previous.originalUnit.trim();
     const specEdited = previous.inputSpecification.trim() !== previous.originalSpecification.trim();
-    if (!priceEdited && !unitEdited && !specEdited) return { ...fresh, rememberRegular: previous.rememberRegular };
+    const preserved = { rememberRegular: previous.rememberRegular, showSpec: previous.showSpec };
+    if (!priceEdited && !unitEdited && !specEdited) return { ...fresh, ...preserved };
     return { ...fresh,
       price: priceEdited ? previous.price : fresh.price,
       inputUnit: unitEdited ? previous.inputUnit : fresh.inputUnit,
       inputSpecification: specEdited ? previous.inputSpecification : fresh.inputSpecification,
-      rememberRegular: previous.rememberRegular };
+      ...preserved };
   },
 
-  syncPriceDrawerRows(): void {
+  syncPriceDrawerRows(options?: { fallbackActiveIndex?: number }): void {
     if (!this.data.orderSheetOpen) return;
     const previous = new Map(this.data.priceDrawerRows.map(row => [row.lineId, row]));
     const rows = this.buildPriceRows().map(row => {
@@ -1683,11 +1684,43 @@ Page({
     }
     const customerCount = new Set(rows.map(row => row.draftCustomerId)).size;
     const priceDrawerRows = rows.map(row => ({ ...row, showCustomer: customerCount > 1 }));
-    const activeIndex = priceDrawerRows.findIndex(row => row.lineId === this.data.activePriceLineId);
-    const activePatch = activeIndex >= 0
-      ? { activePriceRow: priceDrawerRows[activeIndex], activePriceIndex: activeIndex,
-        activePriceInput: this.data.quickPriceFocus ? priceDrawerRows[activeIndex].price : this.data.activePriceInput }
-      : this.quickPriceResetPatch();
+    let activeIndex = priceDrawerRows.findIndex(row => row.lineId === this.data.activePriceLineId);
+    let activePatch: Record<string, unknown>;
+    if (activeIndex >= 0) {
+      activePatch = {
+        activePriceRow: priceDrawerRows[activeIndex],
+        activePriceIndex: activeIndex,
+        activePriceInput: priceDrawerRows[activeIndex].price,
+      };
+    } else if (this.data.orderSheetTab === 'pending' && typeof options?.fallbackActiveIndex === 'number'
+      && options.fallbackActiveIndex >= 0) {
+      const start = Math.min(options.fallbackActiveIndex, priceDrawerRows.length);
+      let nextIndex = -1;
+      for (let cursor = start; cursor < priceDrawerRows.length; cursor += 1) {
+        if (!priceDrawerRows[cursor].price.trim()) { nextIndex = cursor; break; }
+      }
+      if (nextIndex < 0) {
+        for (let cursor = 0; cursor < start; cursor += 1) {
+          if (!priceDrawerRows[cursor].price.trim()) { nextIndex = cursor; break; }
+        }
+      }
+      if (nextIndex >= 0) {
+        activeIndex = nextIndex;
+        const next = priceDrawerRows[nextIndex];
+        activePatch = {
+          activePriceLineId: next.lineId,
+          activePriceRow: next,
+          activePriceIndex: nextIndex,
+          activePriceInput: next.price,
+          quickPriceFocus: true,
+          priceDrawerFocusId: `pf-${next.lineId}`,
+        };
+      } else {
+        activePatch = this.quickPriceResetPatch();
+      }
+    } else {
+      activePatch = this.quickPriceResetPatch();
+    }
     const priceDrawerDirty = Boolean(this.priceDrawerCustomers(priceDrawerRows));
     this.setData({ priceDrawerRows, priceDrawerDirty, priceDrawerError: '',
       priceDrawerFilledCount: this.countFilledDrawerRows(priceDrawerRows),
@@ -1701,6 +1734,10 @@ Page({
 
   // 「只看待填价」改成列表纯展示、底部单一连续速填条，避免 62 个原生输入框与滚动层打架。
   selectPriceDrawerRow(event: WechatMiniprogram.TouchEvent): void {
+    if (this.data.swipedLineId) {
+      this.collapseSwipe();
+      return;
+    }
     const lineId = String(event.currentTarget.dataset.line ?? '');
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
     if (index < 0) return;
@@ -2154,6 +2191,10 @@ Page({
     const lineIndex = customer.items.findIndex(item => item.id === lineId);
     const line = customer.items[lineIndex];
     if (!line) return;
+    const wasActive = this.data.activePriceLineId === lineId;
+    const prevActiveIndex = this.data.activePriceIndex;
+    const syncOptions = this.data.orderSheetTab === 'pending' && wasActive
+      ? { fallbackActiveIndex: prevActiveIndex } : undefined;
     this.resetUndoDelete();
     this.deletedLine = { draftCustomerId: customer.id, customer: customer.customer,
       partyId: customer.partyId ?? null, lineIndex, line: { ...line },
@@ -2182,8 +2223,9 @@ Page({
       this.render();
       try {
         await this.reload();
-        this.syncPriceDrawerRows();
+        this.syncPriceDrawerRows(syncOptions);
       } catch (error) {
+        if (saved?.draft) this.syncPriceDrawerRows(syncOptions);
         // 刷新失败不得回滚已删除结果；保留撤销条，由外层统一提示重试。
         throw error;
       }
@@ -2196,7 +2238,7 @@ Page({
       this.undoDeleteTimer = null;
       this.deletedLine = null;
       if (this.data.undoDeleteBar) this.setData({ undoDeleteBar: null });
-    }, 3000);
+    }, 4500);
   },
 
   undoDeleteLine(): Promise<void> | undefined {
@@ -2280,7 +2322,12 @@ Page({
       'activePriceRow.rememberRegular': rememberRegular });
   },
 
-  applyRefPrice(event: WechatMiniprogram.TouchEvent) {    const lineId = String(event.currentTarget.dataset.line ?? '');
+  applyRefPrice(event: WechatMiniprogram.TouchEvent) {
+    if (this.data.swipedLineId) {
+      this.collapseSwipe();
+      return;
+    }
+    const lineId = String(event.currentTarget.dataset.line ?? '');
     const value = String(event.currentTarget.dataset.value ?? '');
     if (!value) return;
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
@@ -2304,6 +2351,10 @@ Page({
   },
 
   toggleDrawerSpec(event: WechatMiniprogram.TouchEvent) {
+    if (this.data.swipedLineId) {
+      this.collapseSwipe();
+      return;
+    }
     const lineId = String(event.currentTarget.dataset.line ?? '');
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
     if (index < 0) return;
@@ -2346,7 +2397,12 @@ Page({
     const lineId = String(event.currentTarget.dataset.line ?? '');
     if (!lineId || !this.draft || this.data.busy || this.data.polling) return;
     if (this.data.drawerVoicePhase) {
+      this.collapseSwipe();
       this.stopDrawerVoice();
+      return;
+    }
+    if (this.data.swipedLineId) {
+      this.collapseSwipe();
       return;
     }
     void this.recordDrawerVoice('row', lineId);

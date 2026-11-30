@@ -189,6 +189,11 @@ Page({
     this.setData({ search, filteredCustomers: this.applyFilter(this.data.customers, search) });
   },
 
+  clearSearch(): void {
+    if (this.data.busy) return;
+    this.setData({ search: '', filteredCustomers: this.applyFilter(this.data.customers, '') });
+  },
+
   openCreate(): void {
     if (this.data.busy) return;
     this.setData({ createOpen: true, createName: '', createAliases: '', createError: '' });
@@ -201,6 +206,11 @@ Page({
 
   inputCreateName(event: WechatMiniprogram.Input) {
     this.setData({ createName: event.detail.value, createError: '' });
+  },
+
+  clearCreateName(): void {
+    if (this.data.busy) return;
+    this.setData({ createName: '', createError: '' });
   },
 
   inputCreateAliases(event: WechatMiniprogram.Input) {
@@ -312,6 +322,11 @@ Page({
 
   inputNewAlias(event: WechatMiniprogram.Input) {
     this.setData({ newAlias: event.detail.value, aliasError: '' });
+  },
+
+  clearNewAlias(): void {
+    if (this.data.busy) return;
+    this.setData({ newAlias: '', aliasError: '' });
   },
 
   addAlias(): Promise<void> | undefined {
@@ -431,6 +446,12 @@ Page({
     return this.searchCatalog(priceSearch);
   },
 
+  clearPriceSearch(): Promise<void> | undefined {
+    if (this.data.busy) return;
+    this.setData({ priceSearch: '', priceError: '' });
+    return this.searchCatalog('');
+  },
+
   async searchCatalog(term: string): Promise<void> {
     const token = agentSession.token;
     if (!token) return;
@@ -477,6 +498,13 @@ Page({
 
   inputPriceUnit(event: WechatMiniprogram.Input) {
     this.setData({ priceUnit: event.detail.value, priceError: '' });
+  },
+
+  clearPriceField(event: WechatMiniprogram.TouchEvent): void {
+    if (this.data.busy) return;
+    const field = String(event.currentTarget.dataset.field ?? '');
+    if (field !== 'priceProduct' && field !== 'priceBrand' && field !== 'priceSpecification' && field !== 'priceUnit') return;
+    this.setData({ [field]: '', priceError: '' });
   },
 
   inputPriceValue(event: WechatMiniprogram.Input) {

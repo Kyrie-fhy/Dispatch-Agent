@@ -2,14 +2,14 @@ const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
 const { Pool } = require('pg');
-const { catalogCsvColumns, customerPriceKey, parseCatalogCsv } = require('../../code/server-dist/miniprogram/core/catalog');
+const { catalogCsvColumns, customerPriceKey, parseCatalogCsv, quotedLinePrices } = require('../../code/server-dist/miniprogram/core/catalog');
 const { applyCatalogToDraft, CatalogStore, loadCatalog, suggestCatalogChoices } = require('../../code/server-dist/server/catalog');
 const { readAccount } = require('../../code/server-dist/server/account-workspace');
 const { prepareEdits } = require('../../code/server-dist/server/agent/edit');
 const { setAccount, transaction } = require('../../code/server-dist/server/database');
 const { MemoryStore, readCustomerPrices, readHistoricalSales } = require('../../code/server-dist/server/memory');
 const { mergeOrder, sameOrSimilarProduct } = require('../../code/server-dist/server/text-orders');
-const { imagePrompt, imagePromptVersion } = require('../../code/server-dist/server/text-model');
+const { configuredImageModel, imagePrompt, imagePromptVersion } = require('../../code/server-dist/server/text-model');
 const { previewTrip } = require('../../code/server-dist/miniprogram/core/trips');
 const {
   gradeCase, runCase, isolatedDatabase, start, login, read, agentInput, waitForAgent, uploadImage, toolReply, saveCustomers,
@@ -844,11 +844,74 @@ const memoryCatalogRows = [
 ];
 
 test('catalog image instructions preserve the shared prefix and ignore notification banners', () => {
-  assert.equal(imagePromptVersion, 's7d-image-v4');
+  assert.equal(imagePromptVersion, 's7d-image-v5');
+  assert.match(imagePrompt, /手写单、发货单或纸条.*店名、简称或分店编号.*丽湾海景.*3店.*customer/);
+  assert.match(imagePrompt, /完整保留，不要截断或丢弃分店号/);
+  assert.match(imagePrompt, /以纸面明确店名为准.*单聊截图.*单聊标题/);
+  assert.match(imagePrompt, /封闭框选或圈选标记.*红框、红圈.*只提取框选或圈选范围内的货品行.*框选范围之外的货品全部忽略/);
+  assert.match(imagePrompt, /明显划掉、涂改或打叉，忽略该行/);
+  assert.match(imagePrompt, /框选标记只用来限定货品范围，不排除框外顶部或角落标注的客户店名.*写入每条被框选货品的 customer 字段/);
+  assert.match(imagePrompt, /多个并列清单从左到右逐列由上到下读取.*别遗漏顶部拥挤和末尾单独的货品行/);
+  assert.match(imagePrompt, /数量和规格都不能当作单价/);
+  assert.match(imagePrompt, /只允许 add/);
   assert.match(imagePrompt, /逗号或顿号.*共享品牌或系列前缀.*延续到同句后续货品/);
   assert.match(imagePrompt, /锁鲜撒尿牛丸，鱼子包，龙虾味球各一件.*不要补写原图未出现的品牌、克重或单价/);
   assert.match(imagePrompt, /忽略屏幕顶部的系统状态栏、微信或应用通知横幅.*不要把顶部通知当作客户店名/);
   assert.match(imagePrompt, /不要计算金额或确认出单/);
+});
+
+test('configuredImageModel defaults to deepseek-flash and supports DISPATCH_IMAGE_MODEL override', async t => {
+  assert.equal(configuredImageModel({ DISPATCH_IMAGE_MODEL: 'custom-vision' }), undefined);
+  const originalFetch = global.fetch;
+  t.after(() => { global.fetch = originalFetch; });
+
+  const requestedModels = [];
+  global.fetch = async (_url, options) => {
+    const body = JSON.parse(options.body);
+    requestedModels.push(body.model);
+    return new Response(JSON.stringify({
+      id: `req-${requestedModels.length}`,
+      usage: { prompt_tokens: 120, completion_tokens: 24 },
+      choices: [{ finish_reason: 'stop', message: { content: JSON.stringify({ operations: [], question: '' }) } }],
+    }));
+  };
+
+  const defaultTraces = [];
+  const defaultModel = configuredImageModel({ DISPATCH_TEXT_MODEL_KEY: 'fixture-key' }, undefined, { backoffMs: () => 1 });
+  await defaultModel({ content: Buffer.from('img-default'), mime: 'image/png' }, {
+    signal: new AbortController().signal,
+    trace: trace => defaultTraces.push(trace),
+  });
+  assert.equal(requestedModels[0], 'deepseek-flash');
+  assert.equal(defaultTraces.length, 1);
+  assert.equal(defaultTraces[0].model, 'deepseek-flash');
+  assert.equal(defaultTraces[0].promptVersion, 's7d-image-v5');
+  assert.equal(defaultTraces[0].outcome, 'received_json');
+
+  const blankTraces = [];
+  const blankModel = configuredImageModel({ DISPATCH_TEXT_MODEL_KEY: 'fixture-key', DISPATCH_IMAGE_MODEL: '   ' }, undefined, { backoffMs: () => 1 });
+  await blankModel({ content: Buffer.from('img-blank'), mime: 'image/png' }, {
+    signal: new AbortController().signal,
+    trace: trace => blankTraces.push(trace),
+  });
+  assert.equal(requestedModels[1], 'deepseek-flash');
+  assert.equal(blankTraces.length, 1);
+  assert.equal(blankTraces[0].model, 'deepseek-flash');
+
+  const customTraces = [];
+  const customModel = configuredImageModel({
+    DISPATCH_TEXT_MODEL_KEY: 'fixture-key',
+    DISPATCH_IMAGE_MODEL: '  deepseek-vision-v5  ',
+  }, undefined, { backoffMs: () => 1 });
+  await customModel({ content: Buffer.from('img-custom'), mime: 'image/png' }, {
+    signal: new AbortController().signal,
+    trace: trace => customTraces.push(trace),
+  });
+  assert.equal(requestedModels[2], 'deepseek-vision-v5');
+  assert.equal(customTraces.length, 1);
+  assert.equal(customTraces[0].model, 'deepseek-vision-v5');
+  assert.equal(customTraces[0].promptVersion, 's7d-image-v5');
+  assert.equal(customTraces[0].outcome, 'received_json');
 });
 
 test('catalog uses memory only when the reported unit is grounded or omitted', async () => {
@@ -1559,5 +1622,107 @@ test('7.1 P0 restores a hand-picked variant through repriceVariants after delete
         [chosen.variantId, '60.00', 'catalog'], '撤销恢复必须由服务端核验并重新带出所选规格与单价');
     } finally {
       await Promise.all([api.stop(), app.end()]);
+    }
+  });
+
+// ---- 7.3 终审 Round-2 P0 定点修补回归 ----
+
+test('7.3-fix R2-P0-2 does not misread count unit 块 as currency yuan while keeping explicit per-unit quotes',
+  { timeout: 120_000 }, async t => {
+    // 1. 纯函数边界：计数单位为「块」时，「5块」不是报价；显式单价/每块/3块一块/元与非块单位「80块」照常识别
+    const kuaiLine = { products: ['年糕'], customers: ['老王'], unit: '块' };
+    const boxLine = { products: ['水饺'], customers: ['老王'], unit: '箱' };
+    assert.deepEqual(quotedLinePrices('老王要年糕5块', kuaiLine), [], '单位为「块」时「5块」不得被判为 ¥5');
+    assert.deepEqual(quotedLinePrices('老王要年糕5块，每块3块', kuaiLine), [300], '每块3块应识别为 ¥3');
+    assert.deepEqual(quotedLinePrices('老王要年糕5块，单价3块', kuaiLine), [300], '单价3块应识别为 ¥3');
+    assert.deepEqual(quotedLinePrices('老王要年糕5块，3块一块', kuaiLine), [300], '3块一块应识别为 ¥3');
+    assert.deepEqual(quotedLinePrices('老王要年糕5块，每块3元', kuaiLine), [300], '每块3元应识别为 ¥3');
+    assert.deepEqual(quotedLinePrices('老王要年糕5块每块3块', kuaiLine), [300], '无逗号连写每块3块应仅识别 ¥3');
+    assert.deepEqual(quotedLinePrices('老王要水饺2箱，80块', boxLine), [8000], '非块单位「80块」仍识别为 ¥80');
+
+    // 2. 无货品库账号全链路集成校验
+    const db = await isolatedDatabase(t);
+    let nextOps = [];
+    const api = await start(db, {
+      intentModel: async () => ({ draft: true, query: false, preview: false, answering: false }),
+      agentModel: async () => toolReply('edit_draft', { operations: nextOps }),
+    }, Number(process.env.DISPATCH_API_PORT || 0));
+    try {
+      const token = await login(api, 'a');
+
+      // 2a. 「老王要年糕5块」，模型臆造 price: "5" 必须被清空为 null
+      nextOps = [add('老王', '年糕', { quantity: '5', unit: '块', price: '5' })];
+      const turn1 = await runTurn(api, token, await read(api, token), '老王要年糕5块');
+      const [cake1] = state(await read(api, token));
+      assert.deepEqual([cake1.product, cake1.quantity, cake1.unit, cake1.price, cake1.priceSource],
+        ['年糕', '5', '块', null, null], 'R2-P0-2: 计数单位「块」的数量 5 不得放行作单价');
+      const events1 = (await db.owner.query(
+        "SELECT payload FROM dispatch.agent_events WHERE turn_id = $1 AND kind = 'tool' ORDER BY seq", [turn1],
+      )).rows.map(row => row.payload);
+      assert.ok(events1.some(p => p.result?.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared')));
+
+      // 2b. 「老王要豆腐5块，每块3块」保留 ¥3
+      nextOps = [add('老王', '豆腐', { quantity: '5', unit: '块', price: '3' })];
+      await runTurn(api, token, await read(api, token), '老王要豆腐5块，每块3块');
+      const tofu = state(await read(api, token)).find(row => row.product === '豆腐');
+      assert.deepEqual([tofu.price, tofu.priceSource], ['3', 'spoken'], '每块3块应保留原话单价 ¥3');
+
+      // 2c. 「老王要千页5块，单价3块」保留 ¥3
+      nextOps = [add('老王', '千页', { quantity: '5', unit: '块', price: '3' })];
+      await runTurn(api, token, await read(api, token), '老王要千页5块，单价3块');
+      const qianye = state(await read(api, token)).find(row => row.product === '千页');
+      assert.deepEqual([qianye.price, qianye.priceSource], ['3', 'spoken'], '单价3块应保留原话单价 ¥3');
+
+      // 2d. 「老王要水饺2箱，80块」非块单位照常保留 ¥80
+      nextOps = [add('老王', '水饺', { quantity: '2', unit: '箱', price: '80' })];
+      await runTurn(api, token, await read(api, token), '老王要水饺2箱，80块');
+      const dumpling = state(await read(api, token)).find(row => row.product === '水饺');
+      assert.deepEqual([dumpling.price, dumpling.priceSource], ['80', 'spoken'], '水饺2箱80块应保留原话单价 ¥80');
+    } finally {
+      await api.stop();
+    }
+  });
+
+test('7.3-fix R2-P0-3 re-validates price on no-catalog agent unit change even when literal price is unchanged',
+  { timeout: 120_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    let nextOps = [];
+    const api = await start(db, {
+      intentModel: async () => ({ draft: true, query: false, preview: false, answering: false }),
+      agentModel: async () => toolReply('edit_draft', { operations: nextOps }),
+    }, Number(process.env.DISPATCH_API_PORT || 0));
+    try {
+      const token = await login(api, 'a');
+      let draft = await read(api, token);
+      const customerId = randomUUID();
+      const lineId = randomUUID();
+      draft = await saveCustomers(api, token, draft, [{
+        id: customerId, customer: '老王', partyId: null,
+        items: [{ id: lineId, product: '鱼卷', brand: '', specification: '', unit: '袋', quantity: '2', price: '20' }],
+      }]);
+      assert.equal(state(draft)[0].price, '20');
+
+      // 1. 袋改箱且原话「单价待定」，模型把旧袋价 20 照抄回传 -> 必须清空并记 catalog.ungrounded_text_price_cleared
+      nextOps = [{ action: 'update', target: 1, quantity: '20', unit: '箱', price: '20' }];
+      const turnId = await runTurn(api, token, draft, '老王鱼卷改成20箱，单价待定');
+      draft = await read(api, token);
+      const updated = state(draft)[0];
+      assert.deepEqual([updated.quantity, updated.unit, updated.price, updated.priceSource],
+        ['20', '箱', null, null], 'R2-P0-3: 无货品库账号换单位后字面相同的旧袋价 ¥20 必须清空');
+      const toolEvents = (await db.owner.query(
+        "SELECT payload FROM dispatch.agent_events WHERE turn_id = $1 AND kind = 'tool' ORDER BY seq", [turnId],
+      )).rows.map(row => row.payload);
+      assert.ok(toolEvents.some(p => p.result?.decisions?.some(
+        d => d.ruleId === 'catalog.ungrounded_text_price_cleared')),
+      '应记录 catalog.ungrounded_text_price_cleared 裁决码');
+
+      // 2. 若原话明确报出新单位单价，仍照常保留
+      nextOps = [{ action: 'update', target: 1, quantity: '3', unit: '袋', price: '20' }];
+      await runTurn(api, token, draft, '老王鱼卷改成3袋，每袋20元');
+      const repriced = state(await read(api, token))[0];
+      assert.deepEqual([repriced.quantity, repriced.unit, repriced.price, repriced.priceSource],
+        ['3', '袋', '20', 'spoken'], '换单位且原话明确报价时应保留原话单价');
+    } finally {
+      await api.stop();
     }
   });

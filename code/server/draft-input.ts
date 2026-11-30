@@ -46,6 +46,7 @@ export function reconcileManualItem(item: ItemInput, previous?: ItemInput, sameC
   // Catalog metadata on a manual save comes from the server's previous copy of the row.
   const next = itemFields(item);
   const sameIdentity = previous && !itemIdentityChanged(item, previous);
+  const unitChanged = Boolean(previous && item.unit !== previous.unit);
   if (sameIdentity) {
     for (const key of catalogFields) {
       if (previous[key] !== undefined) Object.assign(next, { [key]: previous[key] });
@@ -54,8 +55,10 @@ export function reconcileManualItem(item: ItemInput, previous?: ItemInput, sameC
   const price = nullablePrice(item.price);
   if (price !== nullablePrice(previous?.price ?? null)) {
     next.priceSource = price === null ? null : 'manual';
-  } else if ((previous?.priceSource === 'customer_history' || previous?.priceSource === 'customer_price') && (!sameIdentity || !sameCustomer)
+  } else if (unitChanged
+    || (previous?.priceSource === 'customer_history' || previous?.priceSource === 'customer_price') && (!sameIdentity || !sameCustomer)
     || previous?.priceSource === 'catalog' && !sameIdentity) {
+    // 计价单位变更且未同步填新单价时，无论原价是手改、原话还是自动价一律清空重查，防止「袋改箱仍按袋价算」。
     next.price = null;
     next.priceSource = null;
   } else if (!sameIdentity && previous?.priceSource !== undefined) {
@@ -114,6 +117,30 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
       }
       sourceMaterialIds = [...new Set(customer.sourceMaterialIds)];
     }
+    let sourceTextExcerpt: string | undefined;
+    if (customer.sourceTextExcerpt !== undefined) {
+      if (typeof customer.sourceTextExcerpt !== 'string' || !cleanText(customer.sourceTextExcerpt, 160)
+        || /[\x00-\x1F\x7F]/.test(customer.sourceTextExcerpt)) {
+        throw new HttpError(400, 'invalid_draft', '草稿的来源原文摘要不正确');
+      }
+      const trimmed = customer.sourceTextExcerpt.trim();
+      if (trimmed) sourceTextExcerpt = trimmed;
+    }
+    let pendingConflicts: typeof customer.pendingConflicts;
+    if (customer.pendingConflicts !== undefined) {
+      for (const conflict of customer.pendingConflicts) {
+        const textValues = [conflict.id, conflict.lineId, conflict.product, conflict.brand,
+          conflict.specification, conflict.unit, conflict.quantity, conflict.existingQuantity, conflict.existingUnit];
+        if (!validSheetKey(conflict.id) || !validSheetKey(conflict.lineId)
+          || !conflict.product.trim()
+          || (conflict.quantity.trim() && !/^[1-9]\d*$/.test(conflict.quantity.trim()))
+          || (conflict.existingQuantity.trim() && !/^[1-9]\d*$/.test(conflict.existingQuantity.trim()))
+          || textValues.some(entry => !cleanText(entry, 200) || /[\x00-\x1F\x7F]/.test(entry))) {
+          throw new HttpError(400, 'invalid_draft', '草稿的待确认图片冲突格式不正确');
+        }
+      }
+      if (customer.pendingConflicts.length) pendingConflicts = customer.pendingConflicts;
+    }
     const fields = [customer.id, customer.customer];
     const items = customer.items.map(draftItemFields);
     for (const item of items) fields.push(...Object.values(itemFields(item)));
@@ -122,7 +149,8 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     }
     return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }),
       ...(sourceMaterialIds?.length ? { sourceMaterialIds } : {}),
-      ...(customer.pendingConflicts?.length ? { pendingConflicts: customer.pendingConflicts } : {}) };
+      ...(sourceTextExcerpt ? { sourceTextExcerpt } : {}),
+      ...(pendingConflicts?.length ? { pendingConflicts } : {}) };
   });
   return { draft: { id, revision: draft.revision, customers }, requestId: body.requestId,
     ...(repriceLineIds?.length ? { repriceLineIds } : {}),

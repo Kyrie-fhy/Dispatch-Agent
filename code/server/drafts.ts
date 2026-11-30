@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { nullablePrice } from '../miniprogram/core/orders';
-import { CustomerDraft, emptyTrip, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
+import { clipSourceTextExcerpt, CustomerDraft, emptyTrip, mergePendingConflicts, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
 import { loadCatalog } from './catalog';
 import { setAccount, transaction } from './database';
@@ -22,7 +22,10 @@ export function reconcilePendingConflicts(customer: CustomerDraft, prior?: Custo
   const kept = existing.filter(conflict => {
     const line = currentItems.get(conflict.lineId);
     const oldLine = priorItems.get(conflict.lineId);
-    return Boolean(line && oldLine && line.quantity === oldLine.quantity && line.unit === oldLine.unit);
+    return Boolean(line && oldLine
+      && line.quantity === oldLine.quantity
+      && line.unit === oldLine.unit
+      && line.specification === oldLine.specification);
   });
   return kept.length ? kept : undefined;
 }
@@ -180,10 +183,17 @@ export class DraftStore {
         'SELECT id FROM dispatch.materials WHERE account_id = $1 AND draft_id = $2 AND id = ANY($3::uuid[])',
         [accountId, draft.id, restoredMaterialIds])).rows.map(({ id }) => id) : []);
       const customers = draft.customers.map(customer => {
-        const { sourceMaterialIds: requested, pendingConflicts: _ignoredConflicts, ...fields } = customer;
+        const { sourceMaterialIds: requested, sourceTextExcerpt: requestedExcerpt, pendingConflicts: requestedConflicts, ...fields } = customer;
         // 已有客户继承服务端记录，撤销重建的客户只能恢复本草稿的材料。
         const sourceMaterialIds = mergeSourceMaterialIds(sourceMaterialIdsById.has(customer.id)
           ? sourceMaterialIdsById.get(customer.id) : requested?.filter(id => allowedMaterials.has(id)));
+        const priorCustomer = priorCustomersById.get(customer.id);
+        // 已有客户继承服务端原文摘要（防客户端篡改）；撤销重建的未命名客户允许恢复已校验摘要。
+        const sourceTextExcerpt = priorCustomer
+          ? priorCustomer.sourceTextExcerpt
+          : !fields.customer.trim() && requestedExcerpt
+            ? clipSourceTextExcerpt(requestedExcerpt, 120) || undefined
+            : undefined;
         const items = fields.items.map(item => {
           const prior = oldLines.get(item.id);
           const nextItem = reconcileManualItem(item, prior?.item, prior?.partyId === customer.partyId && prior?.customerId === customer.id);
@@ -192,8 +202,21 @@ export class DraftStore {
           }
           return nextItem;
         });
-        const pendingConflicts = reconcilePendingConflicts({ ...fields, items }, priorCustomersById.get(customer.id));
+        const keptConflicts = reconcilePendingConflicts({ ...fields, items }, priorCustomer);
+        // 已有行冲突严格由服务端继承；撤销删除恢复的新行在客户拥有已核验截图材料且数量/单位一致时允许还原原冲突。
+        const itemsById = new Map(items.map(item => [item.id, item]));
+        const restoredConflicts = sourceMaterialIds?.length && requestedConflicts?.length
+          ? requestedConflicts.filter(conflict => {
+              if (oldLines.has(conflict.lineId)) return false;
+              const restoredLine = itemsById.get(conflict.lineId);
+              return Boolean(restoredLine
+                && conflict.existingQuantity === restoredLine.quantity
+                && conflict.existingUnit === restoredLine.unit);
+            })
+          : undefined;
+        const pendingConflicts = mergePendingConflicts(keptConflicts, restoredConflicts);
         return { ...fields, ...(sourceMaterialIds ? { sourceMaterialIds } : {}),
+          ...(sourceTextExcerpt ? { sourceTextExcerpt } : {}),
           ...(pendingConflicts ? { pendingConflicts } : {}), items };
       });
       // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库、熟客价与成交价，

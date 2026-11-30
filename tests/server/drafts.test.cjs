@@ -1545,7 +1545,7 @@ test('S7c merges image, text and speech and isolates late results by revision an
   assert.equal(complete.revision, draft.revision + 1);
   assert.equal(complete.customers[0].items.length, 1);
   assert.deepEqual(complete.customers[0].items[0], { id: originalItemId, product: '水饺', brand: '安井',
-    specification: '500g', unit: '箱', quantity: '2', price: '82', sourceMaterialId: image });
+    specification: '500g', unit: '箱', quantity: '2', price: '82', priceSource: 'spoken', sourceMaterialId: image });
   const firstPreview = await preview(api, a, complete, 'mixed-preview');
   assert.equal(firstPreview.data.preview.totalCents, 16400);
   assert.equal((await api.request(`/v1/trips/${complete.id}`, { token: a })).status, 404);
@@ -3719,4 +3719,712 @@ test('7.0-1 P0 regression: emoji at 120-char boundary in decision target never s
     [account.id, submitted.data.turnId]);
   const unresolved = toolEvent.payload.result.decisions.find(d => d.ruleId === 'customer.unresolved_mention');
   assert.equal(unresolved.target, emojiShop);
+});
+
+test('7.3-2 upgrades agentPrompt, ask_user tool description, and agent max_tokens to 4800', async () => {
+  assert.equal(agentPromptVersion, 'a1-agent-v5');
+  assert.match(agentPrompt, /没有提到客户店名/);
+  assert.match(agentPrompt, /不要只调用 ask_user 拒录/);
+  assert.match(agentPrompt, /justImportedFromImages/);
+  const askTool = agentTools.find(tool => tool.function.name === 'ask_user');
+  assert.ok(askTool);
+  assert.match(askTool.function.description, /空 customer 调 edit_draft/);
+  assert.doesNotMatch(askTool.function.description, /仅追问缺客户/);
+
+  const originalFetch = global.fetch;
+  const requests = [];
+  global.fetch = async (_url, init) => {
+    requests.push(JSON.parse(init.body));
+    return new Response(JSON.stringify({
+      id: 'resp-732', model: 'deepseek-flash',
+      choices: [{ finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+    }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  try {
+    const model = configuredAgentModel({ DISPATCH_TEXT_MODEL_KEY: 'test-key' });
+    await model([{ role: 'user', content: 'hi' }], new AbortController().signal, () => {}, ['edit_draft', 'ask_user']);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].max_tokens, 4800);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test('7.3-2 records 4 images + 1 unnamed plain text losslessly into 5 customers with receipt and sourceTextExcerpt', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const pngBase = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lRJ0AAAAASUVORK5CYII=', 'base64');
+  const uploadDistinctImage = async (api, token, draft, marker) => {
+    const bytes = Buffer.concat([pngBase, Buffer.from(`#${marker}`)]);
+    const created = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(created.status, 201, JSON.stringify(created.data));
+    const materialId = created.data.material.id;
+    const uploaded = await api.request(`/v1/materials/${materialId}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(uploaded.status, 200, JSON.stringify(uploaded.data));
+    return materialId;
+  };
+
+  const imagePayloads = [
+    { operations: [
+      { action: 'add', customer: '丽湾海景', product: '虾滑', brand: '', specification: '', unit: '箱', quantity: '2', price: '' },
+      { action: 'add', customer: '丽湾海景', product: '鱼豆腐', brand: '', specification: '', unit: '袋', quantity: '3', price: '' },
+    ] },
+    { operations: [
+      { action: 'add', customer: '惠亿家', product: '蟹棒', brand: '', specification: '', unit: '袋', quantity: '4', price: '' },
+    ] },
+    { operations: [
+      { action: 'add', customer: '', product: '撒尿牛丸', brand: '', specification: '', unit: '袋', quantity: '2', price: '' },
+      { action: 'add', customer: '', product: '墨鱼丸', brand: '', specification: '', unit: '袋', quantity: '1', price: '' },
+    ] },
+    { operations: [
+      { action: 'add', customer: '兴隆', product: '豆皮', brand: '', specification: '', unit: '箱', quantity: '1', price: '' },
+    ] },
+  ];
+  const imageModel = async image => {
+    const marker = Number(/#(\d+)$/.exec(image.content.toString('latin1'))?.[1] ?? 0);
+    return imagePayloads[marker];
+  };
+
+  const unnamedText = '酸菜5件、鱼卷2袋、开花肠3袋、千叶豆腐2箱、培根1袋';
+  const modelInputs = [];
+  const agentModel = async messages => {
+    modelInputs.push(JSON.parse(messages[1].content));
+    return makeToolReply(['edit_draft', { operations: [
+      { action: 'add', customer: '', product: '酸菜', unit: '件', quantity: '5' },
+      { action: 'add', customer: '', product: '鱼卷', unit: '袋', quantity: '2' },
+      { action: 'add', customer: '', product: '开花肠', unit: '袋', quantity: '3' },
+      { action: 'add', customer: '', product: '千叶豆腐', unit: '箱', quantity: '2' },
+      { action: 'add', customer: '', product: '培根', unit: '袋', quantity: '1' },
+    ] }]);
+  };
+  // 模拟意图模型对无店名纯货品清单误判全假，图文同发兜底仍应进入草稿整理。
+  const intentModel = async () => ({ draft: false, query: false, preview: false, answering: false });
+
+  const api = await start(db, undefined, undefined, imageModel, undefined, agentModel, intentModel);
+  const token = await login(api, 'a');
+  const initial = await read(api, token);
+  const materialIds = [];
+  for (let i = 0; i < 4; i++) materialIds.push(await uploadDistinctImage(api, token, initial, i));
+
+  const submitted = await agentPost(api, token, 'turns', { ...agentInput(initial, unnamedText), materialIds });
+  assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+  const turn = await waitForAgent(api, token, submitted.data.turnId);
+  assert.equal(turn.status, 'completed', JSON.stringify(turn));
+
+  // organize() 应收到本回合 4 张图的导入摘要
+  assert.equal(modelInputs.length, 1);
+  assert.deepEqual(modelInputs[0].justImportedFromImages, [
+    { imageIndex: 1, customer: '丽湾海景', added: 2, unnamed: false },
+    { imageIndex: 2, customer: '惠亿家', added: 1, unnamed: false },
+    { imageIndex: 3, customer: '', added: 2, unnamed: true },
+    { imageIndex: 4, customer: '兴隆', added: 1, unnamed: false },
+  ]);
+
+  const after = await read(api, token);
+  assert.equal(after.customers.length, 5, JSON.stringify(after.customers));
+  const named = after.customers.filter(c => c.customer.trim());
+  assert.deepEqual(named.map(c => c.customer), ['丽湾海景', '惠亿家', '兴隆']);
+  const unnamedImage = after.customers[2];
+  assert.equal(unnamedImage.customer, '');
+  assert.deepEqual(unnamedImage.sourceMaterialIds, [materialIds[2]]);
+  assert.equal(unnamedImage.sourceTextExcerpt, undefined);
+  assert.deepEqual(unnamedImage.items.map(item => item.product), ['撒尿牛丸', '墨鱼丸']);
+
+  const unnamedTextCustomer = after.customers[4];
+  assert.equal(unnamedTextCustomer.customer, '');
+  assert.equal(unnamedTextCustomer.sourceMaterialIds, undefined);
+  assert.equal(unnamedTextCustomer.sourceTextExcerpt, unnamedText);
+  assert.deepEqual(unnamedTextCustomer.items.map(item => item.product), ['酸菜', '鱼卷', '开花肠', '千叶豆腐', '培根']);
+
+  // 清点回执应包含 5 家归属明细
+  const endEvent = turn.events.find(event => event.kind === 'end');
+  const summaryStep = turn.events.find(event => event.kind === 'step' && event.payload.id === 'summary' && event.payload.state === 'done');
+  for (const text of [endEvent.payload.text, summaryStep.payload.result]) {
+    assert.match(text, /本轮共整理 5 家（图 4 张 \+ 文字）/);
+    assert.match(text, /丽湾海景（图1 · 2样）/);
+    assert.match(text, /惠亿家（图2 · 1样）/);
+    assert.match(text, /未命名客户（图3 · 2样 · 待补店名）/);
+    assert.match(text, /兴隆（图4 · 1样）/);
+    assert.match(text, /未命名客户（文字 · 5样 · 待补店名）/);
+  }
+
+  // 未补齐店名前禁止预览出单
+  const blocked = await preview(api, token, after, randomUUID());
+  assert.equal(blocked.status, 400);
+
+  // 客户端尝试篡改已有客户 sourceTextExcerpt 应被服务端忽略；控制字符返回 400
+  const badControl = await api.request(`/v1/drafts/${after.id}`, { method: 'PUT', token, body: {
+    requestId: randomUUID(), revision: after.revision,
+    customers: after.customers.map(c => c.id === unnamedTextCustomer.id ? { ...c, sourceTextExcerpt: '坏\n摘要' } : c),
+  } });
+  assert.equal(badControl.status, 400);
+  const forged = await putCustomers(api, token, after, randomUUID(),
+    after.customers.map(c => c.id === unnamedTextCustomer.id ? { ...c, sourceTextExcerpt: '伪造摘要' } : c));
+  assert.equal(forged.customers[4].sourceTextExcerpt, unnamedText, '服务端应继承原 sourceTextExcerpt 防止篡改');
+
+  // 补齐两家未命名店名后即可正常预览并确认出单
+  const completed = await putCustomers(api, token, forged, randomUUID(), forged.customers.map((c, index) =>
+    index === 2 ? { ...c, customer: '手写老店', partyId: null }
+      : index === 4 ? { ...c, customer: '文本新店', partyId: null }
+      : { ...c, partyId: null }));
+  const reviewed = await preview(api, token, completed, randomUUID());
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.data));
+  assert.equal(reviewed.data.preview.customers.length, 5);
+  const formal = await confirm(api, token, reviewed.data.preview.previewId, randomUUID());
+  assert.equal(formal.status, 200, JSON.stringify(formal.data));
+});
+
+test('7.3-2 reports text pending honestly when images succeed but text asks back, supports 30-item text orders and image-text linking', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const pngBase = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lRJ0AAAAASUVORK5CYII=', 'base64');
+  const uploadDistinctImage = async (api, token, draft, marker) => {
+    const bytes = Buffer.concat([pngBase, Buffer.from(`#${marker}`)]);
+    const created = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(created.status, 201);
+    const materialId = created.data.material.id;
+    const uploaded = await api.request(`/v1/materials/${materialId}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(uploaded.status, 200);
+    return materialId;
+  };
+
+  let nextImagePayload = { operations: [
+    { action: 'add', customer: '兴隆', product: '虾滑', brand: '', specification: '', unit: '箱', quantity: '2', price: '' },
+  ] };
+  let nextAgentReply = () => makeToolReply(['ask_user', { questions: [{ customer: '', text: '请补充数量', options: [] }] }]);
+  const api = await start(db, undefined, undefined, async () => nextImagePayload, undefined,
+    async () => nextAgentReply(),
+    async () => ({ draft: true, query: false, preview: false, answering: false }));
+  const token = await login(api, 'a');
+
+  // 1. 图文同发时图片落库但文字被拒/追问：回执须诚实提示「文字部分待确认」，绝不笼统只说「草稿已更新。」
+  let draft = await read(api, token);
+  const m1 = await uploadDistinctImage(api, token, draft, 10);
+  const t1 = await agentPost(api, token, 'turns', { ...agentInput(draft, '酸菜要一些'), materialIds: [m1] });
+  assert.equal(t1.status, 202);
+  const done1 = await waitForAgent(api, token, t1.data.turnId);
+  assert.equal(done1.status, 'completed');
+  const end1 = done1.events.find(event => event.kind === 'end').payload.text;
+  assert.match(end1, /本轮共整理 1 家（图 1 张，文字部分待确认）：兴隆（图1 · 1样）/);
+  assert.notEqual(end1, '草稿已更新。');
+
+  // 2. 单段纯文本录入 30 样无店名大单不再触发 invalid_agent_tool，全部归入同一个未命名客户并安全截断含 emoji 的 sourceTextExcerpt
+  draft = await read(api, token);
+  const bigOps = Array.from({ length: 30 }, (_, index) => ({
+    action: 'add', customer: '', product: `冷库货品${index + 1}`, unit: '袋', quantity: '1',
+  }));
+  const bigText = `${'甲'.repeat(119)}😀 ` + bigOps.map(op => `${op.product} 1袋`).join('、');
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: bigOps }]);
+  const t2 = await agentPost(api, token, 'turns', agentInput(draft, bigText));
+  assert.equal(t2.status, 202);
+  const done2 = await waitForAgent(api, token, t2.data.turnId);
+  assert.equal(done2.status, 'completed', JSON.stringify(done2));
+  const afterBig = await read(api, token);
+  const bigUnnamed = afterBig.customers.filter(c => !c.customer.trim());
+  assert.equal(bigUnnamed.length, 1, '30 样无店名货品必须归入同一个未命名客户');
+  assert.equal(bigUnnamed[0].items.length, 30);
+  assert.ok(bigUnnamed[0].sourceTextExcerpt.length <= 120);
+  assert.ok(bigUnnamed[0].sourceTextExcerpt.endsWith('…'));
+  assert.equal(Buffer.from(bigUnnamed[0].sourceTextExcerpt).toString(), bigUnnamed[0].sourceTextExcerpt, 'UTF-16 截断不得拆断代理项');
+
+  // 3. 保护既有行为：图文同发且文字明确指明「图 1 是丽湾海景」时可正常关联命名并更新回执
+  await api.request(`/v1/drafts/${afterBig.id}/clear`, { method: 'POST', token,
+    body: { revision: afterBig.revision, requestId: randomUUID() } });
+  draft = await read(api, token);
+  const m2 = await uploadDistinctImage(api, token, draft, 20);
+  nextImagePayload = { operations: [
+    { action: 'add', customer: '', product: '虾滑', brand: '', specification: '', unit: '箱', quantity: '2', price: '' },
+    { action: 'add', customer: '', product: '蟹棒', brand: '', specification: '', unit: '袋', quantity: '3', price: '' },
+  ] };
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'fill', target: 1, customer: '丽湾海景' },
+  ] }]);
+  const t3 = await agentPost(api, token, 'turns', { ...agentInput(draft, '图 1 是丽湾海景'), materialIds: [m2] });
+  assert.equal(t3.status, 202);
+  const done3 = await waitForAgent(api, token, t3.data.turnId);
+  assert.equal(done3.status, 'completed', JSON.stringify(done3));
+  const afterNamed = await read(api, token);
+  assert.equal(afterNamed.customers.length, 1);
+  assert.equal(afterNamed.customers[0].customer, '丽湾海景');
+  assert.equal(afterNamed.customers[0].items.length, 2);
+  const end3 = done3.events.find(event => event.kind === 'end').payload.text;
+  assert.match(end3, /本轮共整理 1 家（图 1 张 \+ 文字）：丽湾海景（图1 · 2样）/);
+});
+
+test('7.3-4 clears manual and spoken prices on unit change, requeries catalog or customer prices, and clears pendingConflicts on spec change', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  let nextAgentReply = () => makeToolReply(['edit_draft', { operations: [] }]);
+  let nextImagePayload = { operations: [] };
+  const api = await start(db, undefined, undefined, async () => nextImagePayload, undefined,
+    async () => nextAgentReply(),
+    async () => ({ draft: true, query: false, preview: false, answering: false }));
+  const token = await login(api, 'a');
+
+  // 导入货品库：虾丸（箱 ¥130.00）、鱼卷（仅袋 ¥15.00，无箱价）
+  const catalog = new CatalogStore(db.admin);
+  const csv = [
+    catalogCsvColumns,
+    ['P1', '1', '冻品', '北禾虾丸500g', '北禾', '虾丸', '500g', '单规格', '箱', '130.00', '在售', '已核实', ''],
+    ['P2', '1', '冻品', '海味鱼卷', '海味', '鱼卷', '500g', '单规格', '袋', '15.00', '在售', '已核实', ''],
+  ].map(fields => fields.join(',')).join('\n');
+  await catalog.importCsv('dev:a', csv);
+
+  // 新建熟客并为「虾丸 箱」建显式熟客价 ¥122.00
+  const createdParty = await api.request('/v1/customers', { method: 'POST', token,
+    body: { requestId: randomUUID(), name: '老王餐饮' } });
+  assert.equal(createdParty.status, 201, JSON.stringify(createdParty.data));
+  const partyId = createdParty.data.customer.id;
+  const setRegular = await api.request(`/v1/customers/${partyId}/prices`, { method: 'POST', token, body: {
+    requestId: randomUUID(), product: '虾丸', brand: '北禾', specification: '500g', unit: '箱', unitPriceCents: 12200,
+  } });
+  assert.equal(setRegular.status, 200, JSON.stringify(setRegular.data));
+
+  // 1. manual 手改价行：鱼卷 5 袋 ¥20.00，仅改数量到 8 袋时保留手改价 ¥20.00；
+  //    再把单位改为「箱」（库内无箱价）且不改单价字段：旧价 ¥20.00 必须清空为 null 待补价。
+  let draft = await read(api, token);
+  const manualLineId = randomUUID();
+  const manualCatalogLineId = randomUUID();
+  const customerId = randomUUID();
+  draft = await putCustomers(api, token, draft, randomUUID(), [{
+    id: customerId, customer: '老王餐饮', partyId,
+    items: [
+      { id: manualLineId, product: '鱼卷', brand: '海味', specification: '500g', unit: '袋', quantity: '5', price: '20.00' },
+      { id: manualCatalogLineId, product: '虾丸', brand: '北禾', specification: '500g', unit: '袋', quantity: '5', price: '20.00' },
+    ],
+  }]);
+  assert.equal(draft.customers[0].items[0].priceSource, 'manual');
+  assert.equal(draft.customers[0].items[1].priceSource, 'manual');
+
+  // 1a. 仅改数量 5 袋 -> 8 袋：手改价 ¥20.00 保持不变
+  draft = await putCustomers(api, token, draft, randomUUID(), draft.customers.map(c => ({
+    ...c,
+    items: c.items.map(item => item.id === manualLineId ? { ...item, quantity: '8' } : item),
+  })));
+  assert.equal(draft.customers[0].items[0].quantity, '8');
+  assert.equal(draft.customers[0].items[0].price, '20.00');
+  assert.equal(draft.customers[0].items[0].priceSource, 'manual');
+
+  // 1b. 鱼卷改单位 袋 -> 箱（库内无箱价）：旧手改价 ¥20.00 必须清空为 null
+  //     虾丸改单位 袋 -> 箱（有显式熟客价 ¥122.00 与库内箱价 ¥130.00）：旧手改价 ¥20.00 清空并自动重查带出熟客箱价 ¥122.00
+  draft = await putCustomers(api, token, draft, randomUUID(), draft.customers.map(c => ({
+    ...c,
+    items: c.items.map(item => ({ ...item, unit: '箱' })),
+  })));
+  const fishAfter = draft.customers[0].items.find(item => item.id === manualLineId);
+  const shrimpAfter = draft.customers[0].items.find(item => item.id === manualCatalogLineId);
+  assert.equal(fishAfter.unit, '箱');
+  assert.equal(fishAfter.price, null, 'H1: 手改价行改单位且库内无对应单位价时必须清空旧价');
+  assert.equal(fishAfter.priceSource, null);
+  assert.equal(shrimpAfter.unit, '箱');
+  assert.equal(shrimpAfter.price, '122.00', 'H1: 手改价行改单位后必须清旧价并重查熟客价/库内价');
+  assert.equal(shrimpAfter.priceSource, 'customer_price');
+
+  // 2. spoken 原话报价行：通过对话录入原话报价「袋 ¥20」，再将 unit 改为「箱」保存
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '新客甲', product: '鱼卷', brand: '海味', specification: '500g', unit: '袋', quantity: '3', price: '20' },
+    { action: 'add', customer: '新客甲', product: '虾丸', brand: '北禾', specification: '500g', unit: '袋', quantity: '2', price: '20' },
+  ] }]);
+  const spokenTurn = await agentPost(api, token, 'turns',
+    agentInput(draft, '新客甲要鱼卷3袋每袋20元，虾丸2袋每袋20元'));
+  assert.equal(spokenTurn.status, 202, JSON.stringify(spokenTurn.data));
+  const spokenDone = await waitForAgent(api, token, spokenTurn.data.turnId);
+  assert.equal(spokenDone.status, 'completed', JSON.stringify(spokenDone));
+  draft = await read(api, token);
+  const newShop = draft.customers.find(c => c.customer === '新客甲');
+  assert.ok(newShop);
+  assert.equal(newShop.items[0].priceSource, 'spoken');
+  assert.equal(newShop.items[1].priceSource, 'spoken');
+
+  // 仅修改 unit 袋 -> 箱，保留原 price 字段上传：服务端必须清掉原话袋价，鱼卷置 null、虾丸带出库内箱价 130.00
+  draft = await putCustomers(api, token, draft, randomUUID(), draft.customers.map(c =>
+    c.id === newShop.id ? { ...c, items: c.items.map(item => ({ ...item, unit: '箱' })) } : c));
+  const newShopAfter = draft.customers.find(c => c.id === newShop.id);
+  const spokenFish = newShopAfter.items.find(item => item.product === '鱼卷');
+  const spokenShrimp = newShopAfter.items.find(item => item.product === '虾丸');
+  assert.equal(spokenFish.price, null, 'H1: 原话报价行改单位无对应库内价必须清空旧价');
+  assert.equal(spokenFish.priceSource, null);
+  assert.equal(spokenShrimp.price, '130.00', 'H1: 原话报价行改单位命中货品库箱价时自动更新为库内箱价');
+  assert.equal(spokenShrimp.priceSource, 'catalog');
+
+  // 3. H5: 同款续截产生 pendingConflicts 后，仅修改该行 specification，过期图片冲突须自动清除
+  const pngBase = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lRJ0AAAAASUVORK5CYII=', 'base64');
+  const uploadImg = async marker => {
+    const bytes = Buffer.concat([pngBase, Buffer.from(`#h5-${marker}`)]);
+    const created = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(created.status, 201);
+    const id = created.data.material.id;
+    const up = await api.request(`/v1/materials/${id}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(up.status, 200);
+    return id;
+  };
+  const m1 = await uploadImg(1);
+  nextImagePayload = { operations: [
+    { action: 'add', customer: '冲突门店', product: '骨肉相连', brand: '', specification: '1kg', unit: '袋', quantity: '2', price: '' },
+  ] };
+  const img1 = await agentPost(api, token, 'turns', { ...agentInput(draft, ''), materialIds: [m1] });
+  assert.equal(img1.status, 202);
+  await waitForAgent(api, token, img1.data.turnId);
+  draft = await read(api, token);
+
+  const m2 = await uploadImg(2);
+  nextImagePayload = { operations: [
+    { action: 'add', customer: '冲突门店', product: '骨肉相连', brand: '', specification: '1kg', unit: '袋', quantity: '5', price: '' },
+  ] };
+  const img2 = await agentPost(api, token, 'turns', { ...agentInput(draft, ''), materialIds: [m2] });
+  assert.equal(img2.status, 202);
+  await waitForAgent(api, token, img2.data.turnId);
+  draft = await read(api, token);
+  const conflictShop = draft.customers.find(c => c.customer === '冲突门店');
+  assert.equal(conflictShop.pendingConflicts?.length, 1, '续截同款不同数量应生成 pendingConflicts');
+  const conflictLineId = conflictShop.pendingConflicts[0].lineId;
+
+  // 仅修改 specification（1kg -> 2kg），保持 quantity 与 unit 不变：过期图片冲突须自动清理
+  draft = await putCustomers(api, token, draft, randomUUID(), draft.customers.map(c =>
+    c.id === conflictShop.id ? {
+      ...c,
+      items: c.items.map(item => item.id === conflictLineId ? { ...item, specification: '2kg' } : item),
+    } : c));
+  const conflictShopAfter = draft.customers.find(c => c.id === conflictShop.id);
+  assert.equal(conflictShopAfter.items.find(item => item.id === conflictLineId).specification, '2kg');
+  assert.equal(conflictShopAfter.pendingConflicts, undefined, 'H5: 修改规格后过期 pendingConflicts 必须自动清除');
+});
+
+test('7.3-fix P0-2 restores pending image conflicts on undo delete, keeps preview blocked, and rejects tampering on existing lines', async t => {
+  const db = await isolatedDatabase(t);
+  let nextImagePayload = { operations: [] };
+  const imageModel = async (_image, hooks) => {
+    hooks?.trace({ tool: 'extract_image', model: 'fixture-73-fix', outcome: 'stop', promptVersion: 's7d-image-v5', elapsedMs: 1 });
+    return nextImagePayload;
+  };
+  const api = await start(db, undefined, undefined, imageModel, undefined,
+    async () => ({ role: 'assistant', content: 'ok' }),
+    async () => ({ draft: false, query: false, preview: false, answering: false }));
+  const token = await login(api, 'a');
+  let draft = await read(api, token);
+
+  const pngBase = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lRJ0AAAAASUVORK5CYII=', 'base64');
+  const uploadImg = async marker => {
+    const bytes = Buffer.concat([pngBase, Buffer.from(`#p02-${marker}`)]);
+    const created = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(created.status, 201);
+    const id = created.data.material.id;
+    const up = await api.request(`/v1/materials/${id}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(up.status, 200);
+    return id;
+  };
+
+  // 同店续截：先识别鱼卷 2 袋，再识别同款 5 袋形成待确认冲突
+  const m1 = await uploadImg(1);
+  nextImagePayload = { operations: [
+    { action: 'add', customer: '老王餐饮', product: '鱼卷', brand: '', specification: '', unit: '袋', quantity: '2', price: '' },
+  ] };
+  const t1 = await agentPost(api, token, 'turns', { ...agentInput(draft, ''), materialIds: [m1] });
+  assert.equal(t1.status, 202);
+  await waitForAgent(api, token, t1.data.turnId);
+  draft = await read(api, token);
+
+  const m2 = await uploadImg(2);
+  nextImagePayload = { operations: [
+    { action: 'add', customer: '老王餐饮', product: '鱼卷', brand: '', specification: '', unit: '袋', quantity: '5', price: '' },
+  ] };
+  const t2 = await agentPost(api, token, 'turns', { ...agentInput(draft, ''), materialIds: [m2] });
+  assert.equal(t2.status, 202);
+  await waitForAgent(api, token, t2.data.turnId);
+  draft = await read(api, token);
+
+  const shop = draft.customers.find(c => c.customer === '老王餐饮');
+  assert.equal(shop.pendingConflicts?.length, 1);
+  const originalConflict = shop.pendingConflicts[0];
+  const originalLine = shop.items[0];
+  const originalMaterials = shop.sourceMaterialIds;
+
+  // 1. 删除该行（门店随唯一行被删走，替换为占位客户）
+  const emptyCust = { id: randomUUID(), customer: '', partyId: null, items: [
+    { id: randomUUID(), product: '', brand: '', specification: '', unit: '箱', quantity: '', price: null },
+  ] };
+  draft = await putCustomers(api, token, draft, randomUUID(), [emptyCust]);
+  assert.equal(draft.customers.some(c => c.id === shop.id), false);
+
+  // 2. 撤销删除：带回被删行、sourceMaterialIds 与原 pendingConflicts
+  draft = await putCustomers(api, token, draft, randomUUID(), [{
+    id: shop.id,
+    customer: shop.customer,
+    partyId: shop.partyId ?? null,
+    sourceMaterialIds: originalMaterials,
+    pendingConflicts: [originalConflict],
+    items: [originalLine],
+  }]);
+  const restored = draft.customers.find(c => c.id === shop.id);
+  assert.equal(restored.pendingConflicts?.length, 1, 'P0-2: 撤销删除必须还原待确认图片冲突');
+  assert.equal(restored.pendingConflicts[0].quantity, '5');
+
+  // 预览必须继续拦截该图片冲突，绝不能按 2 袋直接放行出单
+  const blockedPreview = await api.request('/v1/trips/preview', {
+    method: 'POST', token,
+    body: { draftId: draft.id, revision: draft.revision, requestId: randomUUID() },
+  });
+  assert.equal(blockedPreview.status, 400, JSON.stringify(blockedPreview.data));
+  assert.equal(blockedPreview.data.error, 'invalid_draft');
+  assert.match(blockedPreview.data.message, /图片数量冲突/);
+
+  // 3. 安全守卫：对已存在行，客户端伪造或篡改 pendingConflicts 不得生效
+  const forged = { ...originalConflict, id: randomUUID(), quantity: '99' };
+  draft = await putCustomers(api, token, draft, randomUUID(), [{
+    ...restored,
+    pendingConflicts: [forged],
+  }]);
+  const afterTamper = draft.customers.find(c => c.id === shop.id);
+  assert.equal(afterTamper.pendingConflicts?.length, 1);
+  assert.equal(afterTamper.pendingConflicts[0].id, originalConflict.id, '已有行冲突严格继承服务端，忽略客户端篡改');
+  assert.equal(afterTamper.pendingConflicts[0].quantity, '5');
+});
+
+test('7.3-fix P0-3 blocks hallucinated price on no-catalog text orders while preserving spoken quotes and bare price replies', async t => {
+  const db = await isolatedDatabase(t);
+  let nextAgentReply = () => ({ role: 'assistant', content: 'ok' });
+  const agentModel = async () => nextAgentReply();
+  const classify = async () => ({ draft: true, query: false, preview: false, answering: false });
+  const api = await start(db, undefined, undefined, undefined, undefined, agentModel, classify);
+  const token = await login(api, 'a');
+  let draft = await read(api, token);
+
+  // 1. 未导入货品库且无熟客价账号发「鱼卷5袋」，模型臆造 price: "5"（偷用数量 5）必须被清空为 null
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '', product: '鱼卷', brand: '', specification: '', unit: '袋', quantity: '5', price: '5' },
+  ] }]);
+  const t1 = await agentPost(api, token, 'turns', agentInput(draft, '鱼卷5袋'));
+  assert.equal(t1.status, 202, JSON.stringify(t1.data));
+  const done1 = await waitForAgent(api, token, t1.data.turnId);
+  assert.equal(done1.status, 'completed', JSON.stringify(done1));
+  draft = await read(api, token);
+  const fish = draft.customers[0].items.find(item => item.product === '鱼卷');
+  assert.ok(fish);
+  assert.equal(fish.quantity, '5');
+  assert.equal(fish.price, null, 'P0-3: 无货品库账号发无报价订单时，臆造价 5 必须被清空为 null');
+  assert.equal(fish.priceSource, null);
+
+  // 校验控制层记录了 catalog.ungrounded_text_price_cleared 裁决码
+  const toolEvents = (await db.admin.query(
+    "SELECT payload FROM dispatch.agent_events WHERE turn_id = $1 AND kind = 'tool' ORDER BY seq", [t1.data.turnId],
+  )).rows.map(row => row.payload);
+  assert.ok(toolEvents.some(payload => payload.result?.decisions?.some(
+    d => d.ruleId === 'catalog.ungrounded_text_price_cleared')), '应记录 catalog.ungrounded_text_price_cleared 裁决码');
+
+  // 2. 纯数字回复「八十二」给唯一待补价行填价仍照常放行
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'fill', target: 1, price: '82' },
+  ] }]);
+  const t2 = await agentPost(api, token, 'turns', agentInput(draft, '八十二'));
+  assert.equal(t2.status, 202);
+  const done2 = await waitForAgent(api, token, t2.data.turnId);
+  assert.equal(done2.status, 'completed');
+  draft = await read(api, token);
+  assert.equal(draft.customers[0].items[0].price, '82', '单行纯数字补价「八十二」应照常通过');
+  assert.equal(draft.customers[0].items[0].priceSource, 'spoken');
+
+  // 3. 明确原话报价「老王要虾丸2袋每袋28元」照常落价
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '老王', product: '虾丸', brand: '', specification: '', unit: '袋', quantity: '2', price: '28' },
+  ] }]);
+  const t3 = await agentPost(api, token, 'turns', agentInput(draft, '老王要虾丸2袋每袋28元'));
+  assert.equal(t3.status, 202);
+  const done3 = await waitForAgent(api, token, t3.data.turnId);
+  assert.equal(done3.status, 'completed');
+  draft = await read(api, token);
+  const shrimp = draft.customers.find(c => c.customer === '老王')?.items.find(i => i.product === '虾丸');
+  assert.equal(shrimp?.price, '28');
+  assert.equal(shrimp?.priceSource, 'spoken');
+});
+
+test('7.3-fix P1 strips ungrounded image customer name from mixed-send text and keeps explicit mentions', async t => {
+  const db = await isolatedDatabase(t);
+  let nextImagePayload = { operations: [] };
+  let nextAgentReply = () => ({ role: 'assistant', content: 'ok' });
+  const imageModel = async (_image, hooks) => {
+    hooks?.trace({ tool: 'extract_image', model: 'fixture-p1', outcome: 'stop', promptVersion: 's7d-image-v5', elapsedMs: 1 });
+    return nextImagePayload;
+  };
+  const agentModel = async () => nextAgentReply();
+  const classify = async () => ({ draft: true, query: false, preview: false, answering: false });
+  const api = await start(db, undefined, undefined, imageModel, undefined, agentModel, classify);
+  const token = await login(api, 'a');
+  let draft = await read(api, token);
+
+  const pngBase = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lRJ0AAAAASUVORK5CYII=', 'base64');
+  const uploadImg = async marker => {
+    const bytes = Buffer.concat([pngBase, Buffer.from(`#p1-${marker}`)]);
+    const created = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(created.status, 201);
+    const id = created.data.material.id;
+    const up = await api.request(`/v1/materials/${id}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(up.status, 200);
+    return id;
+  };
+
+  // 1. 图中为「老王」，附文仅写「酸菜3件」，模型错填 add.customer = "老王" -> 服务端必须剥离为独立未命名客户
+  const m1 = await uploadImg(1);
+  nextImagePayload = { operations: [
+    { action: 'add', customer: '老王', product: '水饺', brand: '', specification: '', unit: '箱', quantity: '2', price: '' },
+  ] };
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '老王', product: '酸菜', brand: '', specification: '', unit: '件', quantity: '3', price: '' },
+  ] }]);
+  const t1 = await agentPost(api, token, 'turns', { ...agentInput(draft, '酸菜3件'), materialIds: [m1] });
+  assert.equal(t1.status, 202);
+  const done1 = await waitForAgent(api, token, t1.data.turnId);
+  assert.equal(done1.status, 'completed', JSON.stringify(done1));
+  draft = await read(api, token);
+
+  const wang = draft.customers.find(c => c.customer === '老王');
+  const unnamed = draft.customers.find(c => !c.customer.trim());
+  assert.equal(wang?.items.length, 1, 'P1: 酸菜不得串入同轮图片客户「老王」名下');
+  assert.equal(wang?.items[0].product, '水饺');
+  assert.equal(unnamed?.items.length, 1, 'P1: 无依据附文应拆入独立未命名客户');
+  assert.equal(unnamed?.items[0].product, '酸菜');
+  assert.equal(unnamed?.sourceTextExcerpt, '酸菜3件');
+
+  const toolEvents = (await db.admin.query(
+    "SELECT payload FROM dispatch.agent_events WHERE turn_id = $1 AND kind = 'tool' ORDER BY seq", [t1.data.turnId],
+  )).rows.map(row => row.payload);
+  assert.ok(toolEvents.some(payload => payload.result?.decisions?.some(
+    d => d.ruleId === 'edit.ungrounded_image_customer')), '应记录 edit.ungrounded_image_customer 裁决码');
+
+  // 2. 附文明确写「图1再加脆骨肠2袋」时，应保留归入同轮图片客户
+  const m2 = await uploadImg(2);
+  nextImagePayload = { operations: [
+    { action: 'add', customer: '海悦居', product: '汤圆', brand: '', specification: '', unit: '箱', quantity: '1', price: '' },
+  ] };
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '海悦居', product: '脆骨肠', brand: '', specification: '', unit: '袋', quantity: '2', price: '' },
+  ] }]);
+  const t2 = await agentPost(api, token, 'turns', { ...agentInput(draft, '图1再加脆骨肠2袋'), materialIds: [m2] });
+  assert.equal(t2.status, 202);
+  const done2 = await waitForAgent(api, token, t2.data.turnId);
+  assert.equal(done2.status, 'completed');
+  draft = await read(api, token);
+  const haiyue = draft.customers.find(c => c.customer === '海悦居');
+  assert.deepEqual(haiyue?.items.map(i => i.product), ['汤圆', '脆骨肠'], '附文显式指代图1时应保留归入同轮图片客户');
+});
+
+// ---- 7.3 终审 Round-2 P0-4 / P1 定点修补回归 ----
+
+test('7.3-fix R2-P0-4 validates spoken prices on POST /v1/text-orders even when catalog is empty', async t => {
+  const db = await isolatedDatabase(t);
+  let nextTextOutput = { operations: [] };
+  const textModel = async () => nextTextOutput;
+  const api = await start(db, undefined, textModel);
+  const token = await login(api, 'a');
+  let draft = await read(api, token);
+
+  // 1. 无货品库账号调兜底文字录单接口传「老王要鱼卷5袋」，模型臆造 price: "5" 必须被清空为 null
+  nextTextOutput = {
+    operations: [
+      { action: 'add', customer: '老王', product: '鱼卷', brand: '', specification: '', unit: '袋', quantity: '5', price: '5' },
+    ],
+  };
+  const r1 = await api.request('/v1/text-orders', {
+    method: 'POST', token,
+    body: { draftId: draft.id, revision: draft.revision, requestId: randomUUID(), text: '老王要鱼卷5袋' },
+  });
+  assert.equal(r1.status, 200, JSON.stringify(r1.data));
+  draft = r1.data.draft;
+  const fish = draft.customers.find(c => c.customer === '老王')?.items.find(i => i.product === '鱼卷');
+  assert.ok(fish);
+  assert.equal(fish.quantity, '5');
+  assert.equal(fish.price, null, 'R2-P0-4: 兜底文字录单无货品库时必须清空未报价的臆造单价');
+  assert.equal(fish.priceSource, null);
+
+  // 2. 明确报价「老王要虾丸2袋，每袋28元」照常保留单价 ¥28
+  nextTextOutput = {
+    operations: [
+      { action: 'add', customer: '老王', product: '虾丸', brand: '', specification: '', unit: '袋', quantity: '2', price: '28' },
+    ],
+  };
+  const r2 = await api.request('/v1/text-orders', {
+    method: 'POST', token,
+    body: { draftId: draft.id, revision: draft.revision, requestId: randomUUID(), text: '老王要虾丸2袋，每袋28元' },
+  });
+  assert.equal(r2.status, 200, JSON.stringify(r2.data));
+  const shrimp = r2.data.draft.customers.find(c => c.customer === '老王')?.items.find(i => i.product === '虾丸');
+  assert.equal(shrimp?.price, '28');
+  assert.equal(shrimp?.priceSource, 'spoken');
+});
+
+test('7.3-fix R2-P1 validates customer ownership against explicit image index in multi-image mixed sends', async t => {
+  const db = await isolatedDatabase(t);
+  const imagePayloads = new Map();
+  let nextAgentReply = () => ({ role: 'assistant', content: 'ok' });
+  const imageModel = async (image, hooks) => {
+    hooks?.trace({ tool: 'extract_image', model: 'fixture-r2-p1', outcome: 'stop', promptVersion: 's7d-image-v5', elapsedMs: 1 });
+    const marker = Number(/#r2-p1-(\d+)$/.exec(image.content.toString('latin1'))?.[1] ?? 0);
+    return imagePayloads.get(marker) ?? { operations: [] };
+  };
+  const agentModel = async () => nextAgentReply();
+  const classify = async () => ({ draft: true, query: false, preview: false, answering: false });
+  const api = await start(db, undefined, undefined, imageModel, undefined, agentModel, classify);
+  const token = await login(api, 'a');
+  let draft = await read(api, token);
+
+  const pngBase = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lRJ0AAAAASUVORK5CYII=', 'base64');
+  const uploadImg = async marker => {
+    const bytes = Buffer.concat([pngBase, Buffer.from(`#r2-p1-${marker}`)]);
+    const created = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(created.status, 201);
+    const id = created.data.material.id;
+    const up = await api.request(`/v1/materials/${id}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(up.status, 200);
+    return id;
+  };
+
+  // 1. 图1老王 + 图2小夏，附文「图1加酸菜3件」，模型错填 add.customer = "小夏" -> 必须剥离归入独立未命名客户并记录裁决码
+  const m1 = await uploadImg(1);
+  const m2 = await uploadImg(2);
+  imagePayloads.set(1, { operations: [{ action: 'add', customer: '老王', product: '水饺', brand: '', specification: '', unit: '箱', quantity: '2', price: '' }] });
+  imagePayloads.set(2, { operations: [{ action: 'add', customer: '小夏', product: '虾丸', brand: '', specification: '', unit: '袋', quantity: '1', price: '' }] });
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '小夏', product: '酸菜', brand: '', specification: '', unit: '件', quantity: '3', price: '' },
+  ] }]);
+  const t1 = await agentPost(api, token, 'turns', { ...agentInput(draft, '图1加酸菜3件'), materialIds: [m1, m2] });
+  assert.equal(t1.status, 202);
+  const done1 = await waitForAgent(api, token, t1.data.turnId);
+  assert.equal(done1.status, 'completed', JSON.stringify(done1));
+  draft = await read(api, token);
+
+  const xia1 = draft.customers.find(c => c.customer === '小夏');
+  const unnamed1 = draft.customers.find(c => !c.customer.trim());
+  assert.deepEqual(xia1?.items.map(i => i.product), ['虾丸'], 'R2-P1: 图1附文错填图2客户「小夏」时不得串入小夏名下');
+  assert.deepEqual(unnamed1?.items.map(i => i.product), ['酸菜'], 'R2-P1: 错填图号客户应剥离归入独立未命名客户');
+  const toolEvents1 = (await db.admin.query(
+    "SELECT payload FROM dispatch.agent_events WHERE turn_id = $1 AND kind = 'tool' ORDER BY seq", [t1.data.turnId],
+  )).rows.map(row => row.payload);
+  assert.ok(toolEvents1.some(p => p.result?.decisions?.some(
+    d => d.ruleId === 'edit.ungrounded_image_customer')), '应记录 edit.ungrounded_image_customer 裁决码');
+
+  // 2. 图1老王 + 图2小夏，附文「图1加脆骨肠2袋」，模型正确填「老王」-> 归入老王
+  const m3 = await uploadImg(3);
+  const m4 = await uploadImg(4);
+  imagePayloads.set(3, { operations: [{ action: 'add', customer: '老王', product: '鱼卷', brand: '', specification: '', unit: '袋', quantity: '2', price: '' }] });
+  imagePayloads.set(4, { operations: [{ action: 'add', customer: '小夏', product: '馄饨', brand: '', specification: '', unit: '箱', quantity: '1', price: '' }] });
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '老王', product: '脆骨肠', brand: '', specification: '', unit: '袋', quantity: '2', price: '' },
+  ] }]);
+  const t2 = await agentPost(api, token, 'turns', { ...agentInput(draft, '图1加脆骨肠2袋'), materialIds: [m3, m4] });
+  assert.equal(t2.status, 202);
+  const done2 = await waitForAgent(api, token, t2.data.turnId);
+  assert.equal(done2.status, 'completed', JSON.stringify(done2));
+  draft = await read(api, token);
+  const wang2 = draft.customers.find(c => c.customer === '老王');
+  assert.ok(wang2?.items.some(i => i.product === '脆骨肠'), 'R2-P1: 图1附文指向图1客户「老王」时应正常归入老王');
+
+  // 3. 单图泛指「上面那家加汤圆2袋」仍照常放行
+  const m5 = await uploadImg(5);
+  imagePayloads.set(5, { operations: [{ action: 'add', customer: '海悦居', product: '春卷', brand: '', specification: '', unit: '箱', quantity: '1', price: '' }] });
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '海悦居', product: '汤圆', brand: '', specification: '', unit: '袋', quantity: '2', price: '' },
+  ] }]);
+  const t3 = await agentPost(api, token, 'turns', { ...agentInput(draft, '上面那家加汤圆2袋'), materialIds: [m5] });
+  assert.equal(t3.status, 202);
+  const done3 = await waitForAgent(api, token, t3.data.turnId);
+  assert.equal(done3.status, 'completed', JSON.stringify(done3));
+  draft = await read(api, token);
+  const haiyue = draft.customers.find(c => c.customer === '海悦居');
+  assert.deepEqual(haiyue?.items.map(i => i.product), ['春卷', '汤圆'], 'R2-P1: 本轮仅1张图且附文含泛指时应照常放行');
 });

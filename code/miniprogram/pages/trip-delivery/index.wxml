@@ -64,8 +64,9 @@
                 <input class="price-input num" type="digit" maxlength="18" value="{{fieldEdit.price}}" cursor-spacing="120"
                   focus="{{deliveryPriceFocus}}" data-field="price" bindinput="editDeliveryField" bindblur="onDeliveryPriceBlur"
                   confirm-type="done" bindconfirm="saveFieldEdit" disabled="{{busy}}" placeholder="待补价" />
-                <view wx:if="{{fieldEdit.price && !busy}}" class="input-clear-btn" aria-label="清空单价" catchtap="clearDeliveryPrice">
-                  <text class="input-clear-icon">×</text>
+                <view wx:if="{{fieldEdit.price && !busy}}" class="input-clear-pill" aria-label="清空单价" catchtap="clearDeliveryPrice">
+                  <text class="input-clear-pill-x">×</text>
+                  <text>清空</text>
                 </view>
               </view>
             </view>

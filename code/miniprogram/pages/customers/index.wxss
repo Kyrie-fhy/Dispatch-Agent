@@ -304,6 +304,7 @@
   gap: 14rpx;
   margin-top: 16rpx;
 }
+.inline-input-wrap { flex: 1 1 0; width: 0; min-width: 0; }
 .inline-input { flex: 1; min-width: 0; }
 .inline-btn {
   flex: none;
@@ -485,41 +486,8 @@
   font-size: 30rpx;
   color: var(--ink);
 }
-/* ---- 7.1-polish-2B 价格输入框内嵌一键清除 ---- */
-.price-input-box {
-  position: relative;
-  width: 100%;
-  box-sizing: border-box;
-}
-.price-input-field { padding-right: 76rpx; }
-.input-clear-btn {
-  position: absolute;
-  top: 50%;
-  right: 12rpx;
-  z-index: 2;
-  transform: translateY(-50%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 64rpx;
-  height: 64rpx;
-  border-radius: 50%;
-  transition: background-color var(--dur-fast) var(--ease-out);
-}
-.input-clear-btn:active { background: var(--canvas-sub); }
-.input-clear-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 36rpx;
-  height: 36rpx;
-  background: var(--canvas-sub);
-  border-radius: 50%;
-  color: var(--ink-3);
-  font-size: 28rpx;
-  font-weight: 600;
-  line-height: 1;
-}
+/* ---- 7.3-5 价格输入框内嵌清空胶囊（清除控件样式统一继承 app.wxss） ---- */
+.price-input-box > .price-input-field { padding-right: 156rpx; }
 .field-textarea {
   box-sizing: border-box;
   width: 100%;

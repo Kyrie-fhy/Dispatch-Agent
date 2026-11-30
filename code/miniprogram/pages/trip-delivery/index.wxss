@@ -351,6 +351,7 @@
   margin-top: 16rpx;
 }
 .editor-label {
+  flex: none;
   font-size: 28rpx;
   color: var(--ink-2);
 }
@@ -419,41 +420,11 @@
   color: var(--ink);
 }
 .price-input-box {
-  position: relative;
-  display: flex;
-  align-items: center;
-  width: 280rpx;
-  box-sizing: border-box;
+  flex: 1;
+  width: auto;
+  min-width: 0;
 }
-.price-input-box > .price-input { width: 100%; padding-right: 76rpx; }
-.input-clear-btn {
-  position: absolute;
-  top: 50%;
-  right: 6rpx;
-  z-index: 2;
-  transform: translateY(-50%);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 64rpx;
-  height: 64rpx;
-  border-radius: 50%;
-  transition: background-color var(--dur-fast) var(--ease-out);
-}
-.input-clear-btn:active { background: var(--canvas-sub); }
-.input-clear-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 36rpx;
-  height: 36rpx;
-  background: var(--canvas-sub);
-  border-radius: 50%;
-  color: var(--ink-3);
-  font-size: 28rpx;
-  font-weight: 600;
-  line-height: 1;
-}
+.price-input-box > .price-input { width: 100%; padding-right: 156rpx; }
 .editor-remember {
   display: flex;
   align-items: center;

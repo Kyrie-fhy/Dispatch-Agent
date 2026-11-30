@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import type { CustomerLink, PlanStep, Question, StepState } from '../../miniprogram/core/agent';
 import { isObject, nullablePrice } from '../../miniprogram/core/orders';
-import { resolveCustomerMention, type CustomerDirectory } from '../../miniprogram/core/memory';
+import { normalizeMemoryText, resolveCustomerMention, type CustomerDirectory } from '../../miniprogram/core/memory';
 import { spokenNumbers } from '../../miniprogram/core/spoken-numbers';
 import { textOrderQuestions } from '../../miniprogram/core/text-order';
 import { mergePendingConflicts, mergeSourceMaterialIds, previewTrip, resolveCustomerChoices, type TripDraft } from '../../miniprogram/core/trips';
@@ -25,9 +25,103 @@ import { runDelivery } from './delivery';
 import type { DeliveryModel } from './delivery-model';
 
 type RecognizedImage = Awaited<ReturnType<TextOrders['recognizeImage']>>;
+type ImportedImageSummary = { imageIndex: number; customer: string; added: number; unnamed: boolean };
+type CustomerTouch = { customerId: string; customer: string; added: number; unnamed: boolean };
+type CustomerMerge = { fromId: string; toId: string };
+type RoundCustomerEntry = { customerId: string; customer: string; imageIndexes: number[]; fromText: boolean;
+  added: number; unnamed: boolean };
 type Run = { key: TurnKey; input: Input; revision: number; signal: AbortSignal; previous?: PreviousQuestions;
   checkSession: () => Promise<unknown>; readRevision?: number; used: number; lines: string[]; questions: Question[];
-  customerLinks: CustomerLink[] };
+  customerLinks: CustomerLink[]; justImportedFromImages: ImportedImageSummary[];
+  roundCustomers: Map<string, RoundCustomerEntry>; latestCustomerNames: Map<string, string> };
+
+function diffAddedByCustomer(before: TripDraft, after: TripDraft): CustomerTouch[] {
+  const beforeItemIds = new Set(targetRows(before).filter(({ item }) => !isPlaceholder(item)).map(({ item }) => item.id));
+  const touched: CustomerTouch[] = [];
+  for (const customer of after.customers) {
+    const added = customer.items.filter(item => !isPlaceholder(item) && !beforeItemIds.has(item.id)).length;
+    if (added <= 0) continue;
+    const name = customer.customer.trim();
+    touched.push({ customerId: customer.id, customer: name, added, unnamed: !name });
+  }
+  return touched;
+}
+
+function formatRoundSources(imageIndexes: number[], fromText: boolean): string {
+  const parts: string[] = [];
+  if (imageIndexes.length) {
+    const sorted = [...new Set(imageIndexes)].sort((a, b) => a - b);
+    parts.push(`图${sorted.join('、')}`);
+  }
+  if (fromText) parts.push('文字');
+  return parts.join('、');
+}
+
+function formatRoundReceipt(entries: readonly RoundCustomerEntry[], imageCount: number, hasText: boolean,
+  textDraft: boolean, textModified: boolean, latestNames: ReadonlyMap<string, string>): string {
+  if (!entries.length) return '';
+  const sourceHeader = !hasText || !textDraft
+    ? `图 ${imageCount} 张`
+    : textModified
+      ? `图 ${imageCount} 张 + 文字`
+      : `图 ${imageCount} 张，文字部分待确认`;
+  const items = entries.map(entry => {
+    const latest = latestNames.get(entry.customerId);
+    const name = latest !== undefined ? latest : entry.customer;
+    const unnamed = !name;
+    const parts = [formatRoundSources(entry.imageIndexes, entry.fromText), `${entry.added}样`,
+      ...(unnamed ? ['待补店名'] : [])];
+    return `${name || '未命名客户'}（${parts.join(' · ')}）`;
+  });
+  return `本轮共整理 ${entries.length} 家（${sourceHeader}）：${items.join('、')}`;
+}
+
+function recordRoundTouches(run: Run, touches: readonly CustomerTouch[],
+  source: { imageIndex?: number; fromText?: boolean }, merges?: readonly CustomerMerge[]) {
+  for (const { fromId, toId } of merges ?? []) {
+    const from = run.roundCustomers.get(fromId);
+    if (!from || fromId === toId) continue;
+    run.roundCustomers.delete(fromId);
+    const existing = run.roundCustomers.get(toId);
+    if (existing) {
+      for (const idx of from.imageIndexes) {
+        if (!existing.imageIndexes.includes(idx)) existing.imageIndexes.push(idx);
+      }
+      existing.fromText = existing.fromText || from.fromText;
+      existing.added += from.added;
+    } else {
+      run.roundCustomers.set(toId, { ...from, customerId: toId });
+    }
+  }
+  for (const touch of touches) {
+    const existing = run.roundCustomers.get(touch.customerId);
+    if (existing) {
+      if (source.imageIndex !== undefined && !existing.imageIndexes.includes(source.imageIndex)) {
+        existing.imageIndexes.push(source.imageIndex);
+      }
+      if (source.fromText) existing.fromText = true;
+      existing.added += touch.added;
+      existing.customer = touch.customer;
+      existing.unnamed = touch.unnamed;
+    } else {
+      run.roundCustomers.set(touch.customerId, {
+        customerId: touch.customerId,
+        customer: touch.customer,
+        imageIndexes: source.imageIndex !== undefined ? [source.imageIndex] : [],
+        fromText: Boolean(source.fromText),
+        added: touch.added,
+        unnamed: touch.unnamed,
+      });
+    }
+  }
+}
+
+function recordLatestNames(run: Run, draft: TripDraft) {
+  run.latestCustomerNames.clear();
+  for (const customer of draft.customers) {
+    run.latestCustomerNames.set(customer.id, customer.customer.trim());
+  }
+}
 
 const emptyIntent: Intent = { draft: false, query: false, preview: false, answering: false };
 const draftTools = ['edit_draft', 'ask_user'] as const;
@@ -222,7 +316,8 @@ export class AgentRuntime {
         const key = { id: result.turnId, account, draftId: input.draftId };
         setImmediate(() => {
           void this.run({ key, input, revision: input.revision, signal: AbortSignal.timeout(turnTimeoutMs(input.materialIds.length)),
-            checkSession, used: 0, lines: [], questions: [], customerLinks: [] })
+            checkSession, used: 0, lines: [], questions: [], customerLinks: [],
+            justImportedFromImages: [], roundCustomers: new Map(), latestCustomerNames: new Map() })
             .catch(() => console.error('录单助手无法写入回合状态'))
             .finally(() => this.running.delete(account));
         });
@@ -281,8 +376,14 @@ export class AgentRuntime {
       const confirmation = previous?.confirmation;
       const selectedConfirmation = directAnswer && confirmation && previous.payload.questions.some(
         question => matchesConfirmation(question, confirmation) && question.options.includes(directAnswer));
-      const intent = input.direct ? { ...emptyIntent, [input.direct.intent]: true }
+      let intent = input.direct ? { ...emptyIntent, [input.direct.intent]: true }
         : !input.text ? emptyIntent : await this.identify(run, context);
+      // 图文同发时，伴随文字若既不是查单也不是预览却被意图分类判为全假（如无店名纯货品清单），
+      // 兜底进入草稿整理流程，避免纯文本订单被静默跳过。
+      if (!input.direct && input.materialIds.length > 0 && input.text.trim()
+        && !intent.draft && !intent.query && !intent.preview) {
+        intent = { ...intent, draft: true };
+      }
       const answering = Boolean(directAnswer || (intent.answering && intent.draft && previous?.payload.questions.length));
       if (answering) run.previous = previous;
       steps = plan(intent, input.materialIds.length, answering, title);
@@ -309,7 +410,7 @@ export class AgentRuntime {
       }
 
       const materialCount = input.materialIds.length;
-      const outcomes: ({ id: string; recognized: RecognizedImage } | undefined)[] = new Array(materialCount);
+      const outcomes: ({ id: string; imageIndex: number; recognized: RecognizedImage } | undefined)[] = new Array(materialCount);
       const imageQuestions: Question[][] = input.materialIds.map(() => []);
       const controller = new AbortController();
       const abortImages = () => controller.abort();
@@ -335,7 +436,7 @@ export class AgentRuntime {
             const image = readImageOrder({ draftId: key.draftId, revision: run.revision, materialId: id, requestId: randomUUID() });
             const recognized = await withDeadline(this.orders.recognizeImage(key.account, image,
               { signal: controller.signal, trace: value => traces.push(value) }), controller.signal);
-            outcomes[index] = { id, recognized };
+            outcomes[index] = { id, imageIndex: index + 1, recognized };
             await step(stepId, 'done');
           } catch (error) {
             if (error instanceof HttpError && ['duplicate_order_image', 'unsupported_order_image'].includes(error.code)) {
@@ -366,7 +467,7 @@ export class AgentRuntime {
       }
       if (fatal !== undefined) throw fatal;
       for (const questions of imageQuestions) run.questions.push(...questions);
-      const images = outcomes.filter((image): image is { id: string; recognized: RecognizedImage } => image !== undefined);
+      const images = outcomes.filter((image): image is { id: string; imageIndex: number; recognized: RecognizedImage } => image !== undefined);
       let allImagesSkipped = false;
       if (input.materialIds.length) {
         await begin('merge');
@@ -374,6 +475,18 @@ export class AgentRuntime {
         for (const image of images) {
           const result = await this.tool(run, 'import_image', { materialId: image.id }, image.recognized);
           if ('added' in result && typeof result.added === 'number') {
+            if ('touched' in result && Array.isArray(result.touched) && result.touched.length) {
+              for (const touch of result.touched as CustomerTouch[]) {
+                run.justImportedFromImages.push({
+                  imageIndex: image.imageIndex,
+                  customer: touch.customer,
+                  added: touch.added,
+                  unnamed: touch.unnamed,
+                });
+              }
+              recordRoundTouches(run, result.touched as CustomerTouch[],
+                { imageIndex: image.imageIndex }, 'merges' in result ? result.merges as CustomerMerge[] : undefined);
+            }
             if (result.added > 0) {
               run.lines.push(`图片新增 ${result.added} 行`);
               if ('skippedHint' in result && typeof result.skippedHint === 'string' && result.skippedHint) {
@@ -394,6 +507,7 @@ export class AgentRuntime {
         await step('merge', run.questions.length ? 'needs_input' : 'done', run.lines.join('；') || '没有新增明细');
       }
 
+      let textModifiedDraft = false;
       if (intent.draft) {
         await begin('edit');
         const beforeEdit = run.revision;
@@ -412,6 +526,7 @@ export class AgentRuntime {
             await this.organize(run, draft);
           }
         }
+        textModifiedDraft = run.revision !== beforeEdit;
         const needsInput = run.questions.length > 0 && beforeEdit === run.revision;
         await step('edit', needsInput ? 'needs_input' : 'done',
           needsInput ? `${run.questions.length} 处需要你确认` : run.lines.length ? run.lines.join('；') : '草稿没有变化');
@@ -448,6 +563,13 @@ export class AgentRuntime {
         await step('check', run.questions.length ? 'needs_input' : 'done',
           [run.questions.length ? `${run.questions.length} 处待确认` : '', `${draft.pendingPrices} 处待补价`].filter(Boolean).join(' · '));
       }
+      const isMultiOrMixed = input.materialIds.length >= 2
+        || (input.materialIds.length >= 1 && Boolean(input.text.trim()));
+      const roundReceipt = isMultiOrMixed && run.roundCustomers.size > 0
+        ? formatRoundReceipt([...run.roundCustomers.values()], input.materialIds.length,
+          Boolean(input.text.trim()), intent.draft, textModifiedDraft, run.latestCustomerNames)
+        : '';
+      if (roundReceipt) run.lines.unshift(roundReceipt);
       if (intent.draft) {
         await begin('summary');
         await step('summary', 'done', run.lines.length ? run.lines.join('；') : '草稿没有变化');
@@ -495,7 +617,8 @@ export class AgentRuntime {
       const onlyImagesSkipped = allImagesSkipped && !input.text && input.materialIds.length > 0
         && run.revision === input.revision && !run.questions.length;
       const onlyKeptExisting = keepImageLine && run.lines.length === 1;
-      const summary = onlyImagesSkipped ? '图片内容均已在草稿中，未重复录入。'
+      const summary = roundReceipt ? `${roundReceipt}。`
+        : onlyImagesSkipped ? '图片内容均已在草稿中，未重复录入。'
         : onlyKeptExisting ? `${run.lines[0]}。`
         : run.lines.length ? '草稿已更新。' : '草稿没有变化。';
       await this.store.finish(key, 'completed', [replyText, summary].filter(Boolean).join('\n'));
@@ -520,8 +643,9 @@ export class AgentRuntime {
     });
     const lines: string[] = [];
     const links: CustomerLink[] = [];
+    const merges: CustomerMerge[] = [];
     const decisions: ControlDecision[] = [];
-    if (!changed.length) return { lines, links };
+    if (!changed.length) return { lines, links, merges };
     const resolved = directory ?? await readDirectory(client, account);
     for (const customer of changed) {
       const spoken = customer.customer.trim();
@@ -554,10 +678,14 @@ export class AgentRuntime {
         const sourceMaterialIds = mergeSourceMaterialIds(sibling.sourceMaterialIds, customer.sourceMaterialIds);
         if (sourceMaterialIds) sibling.sourceMaterialIds = sourceMaterialIds;
         else delete sibling.sourceMaterialIds;
+        if (!sibling.sourceTextExcerpt && customer.sourceTextExcerpt) {
+          sibling.sourceTextExcerpt = customer.sourceTextExcerpt;
+        }
         const pendingConflicts = mergePendingConflicts(sibling.pendingConflicts, customer.pendingConflicts);
         if (pendingConflicts) sibling.pendingConflicts = pendingConflicts;
         else delete sibling.pendingConflicts;
         draft.customers = draft.customers.filter(entry => entry !== customer);
+        merges.push({ fromId: customer.id, toId: sibling.id });
         lines.push(`${spoken} → ${mention.canonicalName}（并入同一家）`);
       } else {
         customer.customer = mention.canonicalName;
@@ -569,7 +697,7 @@ export class AgentRuntime {
       links.push({ draftCustomerId: sibling?.id ?? customer.id, spoken, customerId: mention.customerId,
         canonicalName: mention.canonicalName, matchedBy: mention.matchedBy, merged: Boolean(sibling) });
     }
-    return { lines, links, ...(decisions.length ? { decisions: clipDecisions(decisions) } : {}) };
+    return { lines, links, merges, ...(decisions.length ? { decisions: clipDecisions(decisions) } : {}) };
   }
 
   private async dismissPendingConflict(run: Run, question: Question | undefined, line: string) {
@@ -631,6 +759,7 @@ export class AgentRuntime {
     const text = input.text.normalize('NFKC');
     const numbers = spokenNumbers(text).map(({ start, end, value }) => ({ original: text.slice(start, end), value, after: text.slice(end, end + 4) }));
     const reply = await this.complete(run, agentPrompt, { text: input.text, numbers, customers, pendingPrices: draft.pendingPrices,
+      ...(run.justImportedFromImages.length ? { justImportedFromImages: run.justImportedFromImages } : {}),
       previous: run.previous ? { text: run.previous.payload.sourceText ?? run.previous.text, questions: run.previous.payload.questions } : null }, draftTools);
     for (const call of reply.tool_calls ?? []) {
       const name = call?.function?.name;
@@ -700,6 +829,8 @@ export class AgentRuntime {
       pendingPrices: typeof fields.pendingPrices === 'number' ? fields.pendingPrices : 0,
       spokenNumbers: Array.isArray(fields.numbers) ? fields.numbers : [],
       hasPreviousQuestions: isObject(fields.previous) && Array.isArray(fields.previous.questions) && fields.previous.questions.length > 0,
+      ...(Array.isArray(fields.justImportedFromImages) && fields.justImportedFromImages.length
+        ? { justImportedImageCount: fields.justImportedFromImages.length } : {}),
     } : undefined;
     try {
       if (!this.model) throw new HttpError(503, 'agent_model_unavailable', '助手暂未开启，可以手动填写。');
@@ -748,6 +879,13 @@ export class AgentRuntime {
       run.questions.push(result.question);
     } else if ('issues' in result) run.questions.push(...issueQuestions(result.issues));
     else {
+      if ('touched' in result && Array.isArray(result.touched) && result.touched.length
+        || ('merges' in result && Array.isArray(result.merges) && result.merges.length)) {
+        recordRoundTouches(run,
+          'touched' in result && Array.isArray(result.touched) ? result.touched as CustomerTouch[] : [],
+          { fromText: true },
+          'merges' in result && Array.isArray(result.merges) ? result.merges as CustomerMerge[] : undefined);
+      }
       if ('questions' in result && result.questions) run.questions.push(...result.questions);
       if ('lines' in result && result.lines) run.lines.push(...result.lines);
     }
@@ -845,6 +983,7 @@ export class AgentRuntime {
       if (name === 'edit_draft') {
         if (typeof args.source !== 'string' || !args.source) invalidTool();
         const requestId = randomUUID();
+        let savedDraft: TripDraft | undefined;
         const result = await writeAccount(this.pool, account, requestId,
           { action: 'agent-edit', turnId: key.id, revision: run.revision }, async (client, workspace) => {
             signal.throwIfAborted();
@@ -852,8 +991,49 @@ export class AgentRuntime {
             const before = workspaceDraft(workspace);
             const directory = await readDirectory(client, account);
             const catalog = await loadCatalog(client, account);
+            const imageCustomers = run.justImportedFromImages.length
+              ? new Set([
+                ...run.justImportedFromImages.map(entry => entry.customer.trim()).filter(Boolean),
+                ...run.customerLinks.flatMap(link => [link.spoken.trim(), link.canonicalName.trim()]).filter(Boolean),
+              ].map(normalizeMemoryText).filter(Boolean))
+              : undefined;
+            let imageCustomersByIndex: Map<number, Set<string>> | undefined;
+            if (run.justImportedFromImages.length) {
+              imageCustomersByIndex = new Map<number, Set<string>>();
+              for (let i = 1; i <= input.materialIds.length; i++) {
+                imageCustomersByIndex.set(i, new Set<string>());
+              }
+              const addIndexCustomer = (index: number, raw: string) => {
+                const key = normalizeMemoryText(raw);
+                if (!key) return;
+                let bucket = imageCustomersByIndex!.get(index);
+                if (!bucket) {
+                  bucket = new Set<string>();
+                  imageCustomersByIndex!.set(index, bucket);
+                }
+                bucket.add(key);
+              };
+              for (const entry of run.justImportedFromImages) {
+                addIndexCustomer(entry.imageIndex, entry.customer);
+              }
+              for (const entry of run.roundCustomers.values()) {
+                for (const index of entry.imageIndexes) {
+                  addIndexCustomer(index, entry.customer);
+                  const latest = run.latestCustomerNames.get(entry.customerId);
+                  if (latest) addIndexCustomer(index, latest);
+                }
+              }
+              for (const link of run.customerLinks) {
+                const entry = run.roundCustomers.get(link.draftCustomerId);
+                if (!entry) continue;
+                for (const index of entry.imageIndexes) {
+                  addIndexCustomer(index, link.spoken);
+                  addIndexCustomer(index, link.canonicalName);
+                }
+              }
+            }
             const prepared = prepareEdits(before, args, [...directory.customers], String(args.source), run.previous,
-              args.confirmed === true, directory, Boolean(catalog.length));
+              args.confirmed === true, directory, Boolean(catalog.length), imageCustomers, imageCustomersByIndex);
             if (!('draft' in prepared) || !prepared.draft) return prepared;
             const linked = await this.linkCustomers(client, account, prepared.draft, before, directory);
             const priced = await applyCatalogToDraft(client, account, prepared.draft, before, catalog, String(args.source));
@@ -877,15 +1057,18 @@ export class AgentRuntime {
             const { draft } = readSaveDraft(draftId, { ...prepared.draft, revision: run.revision, requestId });
             const revision = run.revision + 1;
             const lines = [...prepared.lines!, ...linked.lines, ...priced.lines];
+            const touched = diffAddedByCustomer(before, draft);
             await client.query('UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3 WHERE account_id = $1',
               [account, revision, JSON.stringify(draft.customers)]);
             await this.saveDraftChange(client, run, revision, lines, linked.links);
-            return { added: prepared.added, lines, revision, links: linked.links,
+            savedDraft = draft;
+            return { added: prepared.added, lines, revision, links: linked.links, touched, merges: linked.merges,
               ...(prepared.questions?.length ? { questions: prepared.questions, conflicts: prepared.conflicts } : {}),
               ...(priced.changes.length ? { catalog: priced.changes } : {}),
               ...(decisions.length ? { decisions } : {}) };
           });
         if ('revision' in result && result.revision !== undefined) run.revision = result.revision;
+        if (savedDraft) recordLatestNames(run, savedDraft);
         if ('links' in result && result.links) run.customerLinks.push(...result.links);
         await this.traceTool(run, name, args, summarizeEditResult(result as Record<string, unknown>));
         return result;
@@ -896,13 +1079,15 @@ export class AgentRuntime {
       const lineCount = (draft: typeof before) => targetRows(draft).filter(({ item }) => !isPlaceholder(item)).length;
       try {
         const image = readImageOrder({ draftId, revision: run.revision, materialId, requestId: randomUUID() });
-        let linked: Awaited<ReturnType<AgentRuntime['linkCustomers']>> = { lines: [], links: [] };
+        let linked: Awaited<ReturnType<AgentRuntime['linkCustomers']>> = { lines: [], links: [], merges: [] };
         let priced: Awaited<ReturnType<typeof applyCatalogToDraft>> | undefined;
+        let touched: CustomerTouch[] = [];
         const result = await withDeadline(this.orders.importImage(account, image, run.checkSession, {
           signal, trace: () => {}, recognized,
           prepare: async (client, draft, previous) => {
             linked = await this.linkCustomers(client, account, draft, previous);
             priced = await applyCatalogToDraft(client, account, draft, previous);
+            touched = diffAddedByCustomer(previous, draft);
             return draft;
           },
           saved: (client, draft, digest, meta) => {
@@ -923,6 +1108,7 @@ export class AgentRuntime {
         ]);
         if ('draft' in result) {
           run.revision = result.draft.revision;
+          recordLatestNames(run, result.draft);
           run.customerLinks.push(...linked.links);
           const added = lineCount(result.draft) - lineCount(before);
           const skippedHint = skippedDuplicateHint(result.skippedDuplicates ?? []);
@@ -930,7 +1116,7 @@ export class AgentRuntime {
             skippedDuplicates: result.skippedDuplicates?.length ?? 0, conflicts: result.conflicts?.length ?? 0,
             ...(priced?.changes.length ? { catalog: priced.changes } : {}),
             ...(decisions.length ? { decisions } : {}) });
-          return { added, ...(skippedHint ? { skippedHint } : {}),
+          return { added, touched, merges: linked.merges, ...(skippedHint ? { skippedHint } : {}),
             ...(result.conflicts?.length ? { conflicts: result.conflicts } : {}) };
         }
         const skippedHint = skippedDuplicateHint(result.skippedDuplicates ?? []);

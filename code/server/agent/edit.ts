@@ -57,6 +57,73 @@ function quantityQuestion(row: ReturnType<typeof targetRows>[number], quantity: 
 }
 
 const unionKeys = ['customerNumber', 'partyNumber', 'partyId'] as const;
+const explicitImageRefPattern = /(?:图|截图|照片|手写|第\s*[一二三四五六七八九十\d]+\s*张|上面|刚才|同上|那家|这家|顺便|补上)/;
+
+function parseImageIndex(raw: string): number | undefined {
+  const [token] = spokenNumbers(raw.trim());
+  if (!token || token.value === null || !Number.isSafeInteger(token.value) || token.value < 1) return undefined;
+  return token.value;
+}
+
+function explicitImageIndexes(source: string): number[] {
+  const normalizedSource = source.normalize('NFKC');
+  const indexes = new Set<number>();
+  const pattern = /(?:第\s*([一二三四五六七八九十\d]+)\s*张|(?:截图|图片|照片|手写单|手写|图)\s*([一二三四五六七八九十\d]+(?:(?:\s*[、,，和及]\s*[一二三四五六七八九十\d]+)(?!\s*[箱袋盒包板卷件桶瓶个支提盘条只组份斤块元]))*))/g;
+  for (const match of normalizedSource.matchAll(pattern)) {
+    const raw = match[1] ?? match[2];
+    if (!raw) continue;
+    for (const part of raw.split(/[、,，和及]/)) {
+      const idx = parseImageIndex(part);
+      if (idx !== undefined) indexes.add(idx);
+    }
+  }
+  return [...indexes];
+}
+
+function customerGroundedInSource(spoken: string, source: string, directory?: CustomerDirectory,
+  imageCustomersByIndex?: ReadonlyMap<number, ReadonlySet<string>>): boolean {
+  const text = normalizeMemoryText(source);
+  const key = normalizeMemoryText(spoken);
+  if (!key || !text) return false;
+  if (text.includes(key)) return true;
+  const spokenKeys = new Set<string>([key]);
+  if (directory) {
+    const mention = resolveCustomerMention(directory, spoken);
+    if (mention.status === 'resolved') {
+      const canonical = normalizeMemoryText(mention.canonicalName);
+      if (canonical) {
+        if (text.includes(canonical)) return true;
+        spokenKeys.add(canonical);
+      }
+      for (const entry of directory.aliases) {
+        if (entry.customerId !== mention.customerId || !entry.normalizedAlias) continue;
+        if (text.includes(entry.normalizedAlias)) return true;
+        spokenKeys.add(entry.normalizedAlias);
+      }
+    }
+  }
+  const refIndexes = explicitImageIndexes(source);
+  if (refIndexes.length) {
+    if (!imageCustomersByIndex) return true;
+    return refIndexes.some(index => {
+      const bucket = imageCustomersByIndex.get(index);
+      if (!bucket?.size) return false;
+      for (const candidate of spokenKeys) {
+        if (bucket.has(candidate)) return true;
+      }
+      return false;
+    });
+  }
+  if (!explicitImageRefPattern.test(source)) return false;
+  if (!imageCustomersByIndex || !imageCustomersByIndex.size) return true;
+  // 附文未指定具体图号但含泛指时，仅在本轮仅 1 张图或所有图片均属同一客户时放行。
+  return [...imageCustomersByIndex.values()].every(bucket => {
+    for (const candidate of spokenKeys) {
+      if (bucket.has(candidate)) return true;
+    }
+    return false;
+  });
+}
 
 function resolvesToParty(directory: CustomerDirectory, alias: string, customerId: string) {
   const mention = resolveCustomerMention(directory, alias);
@@ -80,7 +147,8 @@ function spokenDraftName(draft: TripDraft, op: Record<string, unknown>, source: 
 }
 
 function normalizeAddFill(op: Record<string, unknown>, draft: TripDraft, source: string, directory?: CustomerDirectory,
-  decisions?: ControlDecision[]) {
+  decisions?: ControlDecision[], imageCustomers?: ReadonlySet<string>,
+  imageCustomersByIndex?: ReadonlyMap<number, ReadonlySet<string>>) {
   const normalizedOp = { ...op };
   if (normalizedOp.action === 'add') {
     // add 只按客户名称归属；行号 target 与选择客户用的联合键对新增没有意义。
@@ -102,8 +170,26 @@ function normalizeAddFill(op: Record<string, unknown>, draft: TripDraft, source:
           ...(product ? { target: product } : {}),
         });
       }
+    } else if (imageCustomers?.size) {
+      const spokenKey = normalizeMemoryText(spoken);
+      const resolved = directory ? resolveCustomerMention(directory, spoken) : undefined;
+      const matchesImageCustomer = imageCustomers.has(spokenKey)
+        || (resolved?.status === 'resolved' && imageCustomers.has(normalizeMemoryText(resolved.canonicalName)));
+      if (matchesImageCustomer && !customerGroundedInSource(spoken, source, directory, imageCustomersByIndex)) {
+        delete normalizedOp.customer;
+        const product = typeof normalizedOp.product === 'string' ? normalizedOp.product.trim() : '';
+        decisions?.push({
+          ruleId: 'edit.ungrounded_image_customer',
+          decision: 'modify',
+          layer: 'edit',
+          reason: `附文未提及同轮图片客户「${spoken}」，已拆入独立未命名客户`,
+          ...(product ? { target: product } : {}),
+        });
+      }
     }
-    if (typeof normalizedOp.customer === 'string' && !normalizedOp.customer.trim()) delete normalizedOp.customer;
+    if (normalizedOp.customer === null || (typeof normalizedOp.customer === 'string' && !normalizedOp.customer.trim())) {
+      delete normalizedOp.customer;
+    }
   }
   for (const key of unionKeys) delete normalizedOp[key];
   for (const field of textFields) {
@@ -117,13 +203,14 @@ function normalizeAddFill(op: Record<string, unknown>, draft: TripDraft, source:
 }
 
 export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[], source: string, previous?: PreviousQuestions,
-  confirmed = false, directory?: CustomerDirectory, catalogEnabled = false) {
-  if (!isObject(value) || !Array.isArray(value.operations) || !value.operations.length || value.operations.length > 24) invalidTool();
+  confirmed = false, directory?: CustomerDirectory, catalogEnabled = false, imageCustomers?: ReadonlySet<string>,
+  imageCustomersByIndex?: ReadonlyMap<number, ReadonlySet<string>>) {
+  if (!isObject(value) || !Array.isArray(value.operations) || !value.operations.length || value.operations.length > 64) invalidTool();
   const decisions: ControlDecision[] = [];
   const withDecisions = <T extends object>(payload: T): T & { decisions?: ControlDecision[] } =>
     decisions.length ? { ...payload, decisions: clipDecisions(decisions) } : payload;
   const operations = value.operations.map((op: unknown) => isObject(op) && (op.action === 'add' || op.action === 'fill')
-    ? normalizeAddFill(op, draft, source, directory, decisions) : op);
+    ? normalizeAddFill(op, draft, source, directory, decisions, imageCustomers, imageCustomersByIndex) : op);
   const edits = operations.filter((op: unknown) => isObject(op) && (op.action === 'add' || op.action === 'fill'));
   const next = structuredClone(draft);
   const initial = targetRows(draft);
@@ -187,7 +274,7 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
       return issues('请说明要填写的确切数量。');
     }
     const contextSource = priorText ? `${source} ${priorText}` : source;
-    const merged = mergeOrder(next, { operations: edits }, names, contextSource, true);
+    const merged = mergeOrder(next, { operations: edits }, names, contextSource, true, undefined, undefined, source);
     conflicts = merged.conflicts;
     if (!merged.draft && !conflicts.length) return withDecisions({ issues: merged.issues });
     if (merged.draft) next.customers = merged.draft.customers;

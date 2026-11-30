@@ -997,8 +997,43 @@ export class AgentRuntime {
                 ...run.customerLinks.flatMap(link => [link.spoken.trim(), link.canonicalName.trim()]).filter(Boolean),
               ].map(normalizeMemoryText).filter(Boolean))
               : undefined;
+            let imageCustomersByIndex: Map<number, Set<string>> | undefined;
+            if (run.justImportedFromImages.length) {
+              imageCustomersByIndex = new Map<number, Set<string>>();
+              for (let i = 1; i <= input.materialIds.length; i++) {
+                imageCustomersByIndex.set(i, new Set<string>());
+              }
+              const addIndexCustomer = (index: number, raw: string) => {
+                const key = normalizeMemoryText(raw);
+                if (!key) return;
+                let bucket = imageCustomersByIndex!.get(index);
+                if (!bucket) {
+                  bucket = new Set<string>();
+                  imageCustomersByIndex!.set(index, bucket);
+                }
+                bucket.add(key);
+              };
+              for (const entry of run.justImportedFromImages) {
+                addIndexCustomer(entry.imageIndex, entry.customer);
+              }
+              for (const entry of run.roundCustomers.values()) {
+                for (const index of entry.imageIndexes) {
+                  addIndexCustomer(index, entry.customer);
+                  const latest = run.latestCustomerNames.get(entry.customerId);
+                  if (latest) addIndexCustomer(index, latest);
+                }
+              }
+              for (const link of run.customerLinks) {
+                const entry = run.roundCustomers.get(link.draftCustomerId);
+                if (!entry) continue;
+                for (const index of entry.imageIndexes) {
+                  addIndexCustomer(index, link.spoken);
+                  addIndexCustomer(index, link.canonicalName);
+                }
+              }
+            }
             const prepared = prepareEdits(before, args, [...directory.customers], String(args.source), run.previous,
-              args.confirmed === true, directory, Boolean(catalog.length), imageCustomers);
+              args.confirmed === true, directory, Boolean(catalog.length), imageCustomers, imageCustomersByIndex);
             if (!('draft' in prepared) || !prepared.draft) return prepared;
             const linked = await this.linkCustomers(client, account, prepared.draft, before, directory);
             const priced = await applyCatalogToDraft(client, account, prepared.draft, before, catalog, String(args.source));

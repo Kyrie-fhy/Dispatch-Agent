@@ -2634,17 +2634,36 @@ Page({
   setPriceDrawerFieldValue(lineId: string, field: 'quantity' | 'unit' | 'specification', value: string): void {
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
     if (index < 0) return;
+    const current = this.data.priceDrawerRows[index];
     const key = field === 'quantity' ? 'inputQuantity' : field === 'unit' ? 'inputUnit' : 'inputSpecification';
-    const priceDrawerDirty = Boolean(this.priceDrawerCustomers(
-      this.data.priceDrawerRows.map((row, cursor) => cursor === index ? { ...row, [key]: value } : row)));
+    const unitOrSpecChanged = (field === 'unit' || field === 'specification') && value.trim() !== current[key].trim();
+    const isActiveLine = this.data.activePriceLineId === lineId;
+    const resetStalePrice = unitOrSpecChanged
+      && (current.price !== '' || current.rememberRegular || (isActiveLine && this.data.activePriceInput !== ''));
+    const nextRows = this.data.priceDrawerRows.map((row, cursor) => cursor === index
+      ? { ...row, [key]: value, ...(resetStalePrice ? { price: '', rememberRegular: false } : {}) }
+      : row);
+    const priceDrawerDirty = Boolean(this.priceDrawerCustomers(nextRows));
+    const activeIndex = nextRows.findIndex(row => row.lineId === this.data.activePriceLineId);
     const patch: Record<string, unknown> = {
       [`priceDrawerRows[${index}].${key}`]: value,
       priceDrawerFocusId: '',
       priceDrawerError: '',
       priceDrawerDirty,
+      priceDrawerFilledCount: this.countFilledDrawerRows(nextRows),
+      quickPriceActionLabel: this.quickPriceActionLabelFor(nextRows, activeIndex, priceDrawerDirty),
     };
+    if (resetStalePrice) {
+      patch[`priceDrawerRows[${index}].price`] = '';
+      patch[`priceDrawerRows[${index}].rememberRegular`] = false;
+      if (isActiveLine) patch.activePriceInput = '';
+    }
     if (this.data.activePriceRow && this.data.activePriceRow.lineId === lineId) {
-      patch.activePriceRow = { ...this.data.activePriceRow, [key]: value };
+      patch.activePriceRow = {
+        ...this.data.activePriceRow,
+        [key]: value,
+        ...(resetStalePrice ? { price: '', rememberRegular: false } : {}),
+      };
     }
     this.setData(patch);
   },

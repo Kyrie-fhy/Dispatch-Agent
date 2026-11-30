@@ -1545,7 +1545,7 @@ test('S7c merges image, text and speech and isolates late results by revision an
   assert.equal(complete.revision, draft.revision + 1);
   assert.equal(complete.customers[0].items.length, 1);
   assert.deepEqual(complete.customers[0].items[0], { id: originalItemId, product: '水饺', brand: '安井',
-    specification: '500g', unit: '箱', quantity: '2', price: '82', sourceMaterialId: image });
+    specification: '500g', unit: '箱', quantity: '2', price: '82', priceSource: 'spoken', sourceMaterialId: image });
   const firstPreview = await preview(api, a, complete, 'mixed-preview');
   assert.equal(firstPreview.data.preview.totalCents, 16400);
   assert.equal((await api.request(`/v1/trips/${complete.id}`, { token: a })).status, 404);
@@ -4302,4 +4302,129 @@ test('7.3-fix P1 strips ungrounded image customer name from mixed-send text and 
   draft = await read(api, token);
   const haiyue = draft.customers.find(c => c.customer === '海悦居');
   assert.deepEqual(haiyue?.items.map(i => i.product), ['汤圆', '脆骨肠'], '附文显式指代图1时应保留归入同轮图片客户');
+});
+
+// ---- 7.3 终审 Round-2 P0-4 / P1 定点修补回归 ----
+
+test('7.3-fix R2-P0-4 validates spoken prices on POST /v1/text-orders even when catalog is empty', async t => {
+  const db = await isolatedDatabase(t);
+  let nextTextOutput = { operations: [] };
+  const textModel = async () => nextTextOutput;
+  const api = await start(db, undefined, textModel);
+  const token = await login(api, 'a');
+  let draft = await read(api, token);
+
+  // 1. 无货品库账号调兜底文字录单接口传「老王要鱼卷5袋」，模型臆造 price: "5" 必须被清空为 null
+  nextTextOutput = {
+    operations: [
+      { action: 'add', customer: '老王', product: '鱼卷', brand: '', specification: '', unit: '袋', quantity: '5', price: '5' },
+    ],
+  };
+  const r1 = await api.request('/v1/text-orders', {
+    method: 'POST', token,
+    body: { draftId: draft.id, revision: draft.revision, requestId: randomUUID(), text: '老王要鱼卷5袋' },
+  });
+  assert.equal(r1.status, 200, JSON.stringify(r1.data));
+  draft = r1.data.draft;
+  const fish = draft.customers.find(c => c.customer === '老王')?.items.find(i => i.product === '鱼卷');
+  assert.ok(fish);
+  assert.equal(fish.quantity, '5');
+  assert.equal(fish.price, null, 'R2-P0-4: 兜底文字录单无货品库时必须清空未报价的臆造单价');
+  assert.equal(fish.priceSource, null);
+
+  // 2. 明确报价「老王要虾丸2袋，每袋28元」照常保留单价 ¥28
+  nextTextOutput = {
+    operations: [
+      { action: 'add', customer: '老王', product: '虾丸', brand: '', specification: '', unit: '袋', quantity: '2', price: '28' },
+    ],
+  };
+  const r2 = await api.request('/v1/text-orders', {
+    method: 'POST', token,
+    body: { draftId: draft.id, revision: draft.revision, requestId: randomUUID(), text: '老王要虾丸2袋，每袋28元' },
+  });
+  assert.equal(r2.status, 200, JSON.stringify(r2.data));
+  const shrimp = r2.data.draft.customers.find(c => c.customer === '老王')?.items.find(i => i.product === '虾丸');
+  assert.equal(shrimp?.price, '28');
+  assert.equal(shrimp?.priceSource, 'spoken');
+});
+
+test('7.3-fix R2-P1 validates customer ownership against explicit image index in multi-image mixed sends', async t => {
+  const db = await isolatedDatabase(t);
+  const imagePayloads = new Map();
+  let nextAgentReply = () => ({ role: 'assistant', content: 'ok' });
+  const imageModel = async (image, hooks) => {
+    hooks?.trace({ tool: 'extract_image', model: 'fixture-r2-p1', outcome: 'stop', promptVersion: 's7d-image-v5', elapsedMs: 1 });
+    const marker = Number(/#r2-p1-(\d+)$/.exec(image.content.toString('latin1'))?.[1] ?? 0);
+    return imagePayloads.get(marker) ?? { operations: [] };
+  };
+  const agentModel = async () => nextAgentReply();
+  const classify = async () => ({ draft: true, query: false, preview: false, answering: false });
+  const api = await start(db, undefined, undefined, imageModel, undefined, agentModel, classify);
+  const token = await login(api, 'a');
+  let draft = await read(api, token);
+
+  const pngBase = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+lRJ0AAAAASUVORK5CYII=', 'base64');
+  const uploadImg = async marker => {
+    const bytes = Buffer.concat([pngBase, Buffer.from(`#r2-p1-${marker}`)]);
+    const created = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(created.status, 201);
+    const id = created.data.material.id;
+    const up = await api.request(`/v1/materials/${id}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(up.status, 200);
+    return id;
+  };
+
+  // 1. 图1老王 + 图2小夏，附文「图1加酸菜3件」，模型错填 add.customer = "小夏" -> 必须剥离归入独立未命名客户并记录裁决码
+  const m1 = await uploadImg(1);
+  const m2 = await uploadImg(2);
+  imagePayloads.set(1, { operations: [{ action: 'add', customer: '老王', product: '水饺', brand: '', specification: '', unit: '箱', quantity: '2', price: '' }] });
+  imagePayloads.set(2, { operations: [{ action: 'add', customer: '小夏', product: '虾丸', brand: '', specification: '', unit: '袋', quantity: '1', price: '' }] });
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '小夏', product: '酸菜', brand: '', specification: '', unit: '件', quantity: '3', price: '' },
+  ] }]);
+  const t1 = await agentPost(api, token, 'turns', { ...agentInput(draft, '图1加酸菜3件'), materialIds: [m1, m2] });
+  assert.equal(t1.status, 202);
+  const done1 = await waitForAgent(api, token, t1.data.turnId);
+  assert.equal(done1.status, 'completed', JSON.stringify(done1));
+  draft = await read(api, token);
+
+  const xia1 = draft.customers.find(c => c.customer === '小夏');
+  const unnamed1 = draft.customers.find(c => !c.customer.trim());
+  assert.deepEqual(xia1?.items.map(i => i.product), ['虾丸'], 'R2-P1: 图1附文错填图2客户「小夏」时不得串入小夏名下');
+  assert.deepEqual(unnamed1?.items.map(i => i.product), ['酸菜'], 'R2-P1: 错填图号客户应剥离归入独立未命名客户');
+  const toolEvents1 = (await db.admin.query(
+    "SELECT payload FROM dispatch.agent_events WHERE turn_id = $1 AND kind = 'tool' ORDER BY seq", [t1.data.turnId],
+  )).rows.map(row => row.payload);
+  assert.ok(toolEvents1.some(p => p.result?.decisions?.some(
+    d => d.ruleId === 'edit.ungrounded_image_customer')), '应记录 edit.ungrounded_image_customer 裁决码');
+
+  // 2. 图1老王 + 图2小夏，附文「图1加脆骨肠2袋」，模型正确填「老王」-> 归入老王
+  const m3 = await uploadImg(3);
+  const m4 = await uploadImg(4);
+  imagePayloads.set(3, { operations: [{ action: 'add', customer: '老王', product: '鱼卷', brand: '', specification: '', unit: '袋', quantity: '2', price: '' }] });
+  imagePayloads.set(4, { operations: [{ action: 'add', customer: '小夏', product: '馄饨', brand: '', specification: '', unit: '箱', quantity: '1', price: '' }] });
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '老王', product: '脆骨肠', brand: '', specification: '', unit: '袋', quantity: '2', price: '' },
+  ] }]);
+  const t2 = await agentPost(api, token, 'turns', { ...agentInput(draft, '图1加脆骨肠2袋'), materialIds: [m3, m4] });
+  assert.equal(t2.status, 202);
+  const done2 = await waitForAgent(api, token, t2.data.turnId);
+  assert.equal(done2.status, 'completed', JSON.stringify(done2));
+  draft = await read(api, token);
+  const wang2 = draft.customers.find(c => c.customer === '老王');
+  assert.ok(wang2?.items.some(i => i.product === '脆骨肠'), 'R2-P1: 图1附文指向图1客户「老王」时应正常归入老王');
+
+  // 3. 单图泛指「上面那家加汤圆2袋」仍照常放行
+  const m5 = await uploadImg(5);
+  imagePayloads.set(5, { operations: [{ action: 'add', customer: '海悦居', product: '春卷', brand: '', specification: '', unit: '箱', quantity: '1', price: '' }] });
+  nextAgentReply = () => makeToolReply(['edit_draft', { operations: [
+    { action: 'add', customer: '海悦居', product: '汤圆', brand: '', specification: '', unit: '袋', quantity: '2', price: '' },
+  ] }]);
+  const t3 = await agentPost(api, token, 'turns', { ...agentInput(draft, '上面那家加汤圆2袋'), materialIds: [m5] });
+  assert.equal(t3.status, 202);
+  const done3 = await waitForAgent(api, token, t3.data.turnId);
+  assert.equal(done3.status, 'completed', JSON.stringify(done3));
+  draft = await read(api, token);
+  const haiyue = draft.customers.find(c => c.customer === '海悦居');
+  assert.deepEqual(haiyue?.items.map(i => i.product), ['春卷', '汤圆'], 'R2-P1: 本轮仅1张图且附文含泛指时应照常放行');
 });

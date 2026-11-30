@@ -240,7 +240,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         const incoming = nullablePrice(item.price);
         if (incoming === null) return false;
         const prior = previously.get(item.id)?.item;
-        if (prior) return nullablePrice(prior.price) !== incoming;
+        if (prior) return nullablePrice(prior.price) !== incoming || prior.unit !== item.unit || prior.product !== item.product;
         return item.priceSource == null;
       });
       if (!freshTextPriced.length) return { lines, changes };

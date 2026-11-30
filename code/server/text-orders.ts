@@ -455,7 +455,7 @@ export class TextOrders {
               customer.partyId = mention.customerId;
             }
           }
-          if (catalog.length || image) await applyCatalogToDraft(client, account, draft, before, catalog, image ? undefined : input.text);
+          await applyCatalogToDraft(client, account, draft, before, catalog, image ? undefined : input.text);
         }
         await client.query('UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3 WHERE account_id = $1',
           [account, draft.revision, JSON.stringify(draft.customers)]);

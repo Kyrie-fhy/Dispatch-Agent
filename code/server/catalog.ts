@@ -1230,10 +1230,16 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       : rawMatch;
     const matchedVariants = 'variant' in match ? [match.variant] : match.candidates;
     // 同层单位归一后，原话里按原报单位或库内等价单位报的价都算这一行，绝不放行跨层或未核验单位报价。
+    const activeUnit = match.status === 'active' && match.unitSynonym ? (match.variant.unit ?? input.unit) : input.unit;
+    const samePreviousUnit = !previous?.item || catalogKey(previous.item.unit) === catalogKey(input.unit);
+    const inheritedSynonymUnits = [
+      ...unitSynonymUnits(item.priceHint),
+      ...(samePreviousUnit ? unitSynonymUnits(previous?.item.priceHint) : []),
+    ].filter(unit => sameUnitTier(unit, activeUnit));
     const quoteUnits = grounded.unitGrounded ? [...new Set([
       ...('unitSynonym' in match && match.unitSynonym ? [input.unit, match.unitSynonym.from, match.unitSynonym.to] : []),
       ...grounded.groundedUnits,
-      ...unitSynonymUnits(item.priceHint), ...unitSynonymUnits(previous?.item.priceHint),
+      ...inheritedSynonymUnits,
     ].map(unit => unit.trim()).filter(Boolean))] : [];
     return { item, input, strippedDetail, match, unitGrounded: grounded.unitGrounded, scopeUnits: grounded.scopeUnits,
       spokenProduct: grounded.spokenProduct, spokenBrandProduct: grounded.spokenBrandProduct, quote: {

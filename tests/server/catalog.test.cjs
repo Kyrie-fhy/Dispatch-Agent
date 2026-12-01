@@ -3051,3 +3051,65 @@ test('7.4-fix R5-P1-1 allows same-unit confirmation via prepareEdits -> applyCat
     assert.ok(revRes.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'), mode);
   }
 });
+
+test('7.4-fix R6-P0-2 does not inherit stale synonym quote units when editing to a cross-tier unit', async () => {
+  const twoTierCatalog = variants([
+    ['R6B', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R6B', '2', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '箱', '80', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 1. 反向拦截（散件 -> 整件）：首轮「2包」归一「2袋 × ¥6」，二轮「改成2箱，每包60元」-> 拦截包价并回落库内箱价 ¥80
+  const turn1Bag = draftWith(item('春卷', { id: 'r6-p0-2-bag', specification: '500g', unit: '包', quantity: '2' }));
+  await applyCatalogToDraft(client, 'account', turn1Bag, draftWith(), twoTierCatalog, '甲店春卷500g 2包');
+  const [after1Bag] = state(turn1Bag);
+  assert.deepEqual([after1Bag.unit, after1Bag.price, after1Bag.priceSource, after1Bag.priceHint],
+    ['袋', '6.00', 'catalog', '原报「包」已按「袋」匹配']);
+
+  const before2Box = structuredClone(turn1Bag);
+  const edited2Box = prepareEdits(
+    before2Box, { operations: [{ action: 'update', target: 1, unit: '箱', price: '60' }] },
+    [], '甲店春卷改成2箱，每包60元', undefined, false, undefined, true,
+  );
+  assert.ok(edited2Box.draft, JSON.stringify(edited2Box));
+  const res2Box = await applyCatalogToDraft(client, 'account', edited2Box.draft, before2Box, twoTierCatalog, '甲店春卷改成2箱，每包60元');
+  const [after2Box] = state(edited2Box.draft);
+  assert.deepEqual([after2Box.quantity, after2Box.unit, after2Box.price, after2Box.priceSource, after2Box.catalogStatus],
+    ['2', '箱', '80.00', 'catalog', 'active']);
+  assert.ok(res2Box.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'));
+  assert.equal(previewTrip(edited2Box.draft, true).totalCents, 16000);
+
+  // 2. 反向拦截（整件 -> 散件）：首轮「2件」归一「2箱 × ¥80」，二轮「改成2袋，每件60元」-> 拦截件价并回落库内袋价 ¥6
+  const turn1Box = draftWith(item('春卷', { id: 'r6-p0-2-box', specification: '500g', unit: '件', quantity: '2' }));
+  await applyCatalogToDraft(client, 'account', turn1Box, draftWith(), twoTierCatalog, '甲店春卷500g 2件');
+  const [after1Box] = state(turn1Box);
+  assert.deepEqual([after1Box.unit, after1Box.price, after1Box.priceSource, after1Box.priceHint],
+    ['箱', '80.00', 'catalog', '原报「件」已按「箱」匹配']);
+
+  const before2Bag = structuredClone(turn1Box);
+  const edited2Bag = prepareEdits(
+    before2Bag, { operations: [{ action: 'update', target: 1, unit: '袋', price: '60' }] },
+    [], '甲店春卷改成2袋，每件60元', undefined, false, undefined, true,
+  );
+  assert.ok(edited2Bag.draft, JSON.stringify(edited2Bag));
+  const res2Bag = await applyCatalogToDraft(client, 'account', edited2Bag.draft, before2Bag, twoTierCatalog, '甲店春卷改成2袋，每件60元');
+  const [after2Bag] = state(edited2Bag.draft);
+  assert.deepEqual([after2Bag.quantity, after2Bag.unit, after2Bag.price, after2Bag.priceSource, after2Bag.catalogStatus],
+    ['2', '袋', '6.00', 'catalog', 'active']);
+  assert.ok(res2Bag.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'));
+  assert.equal(previewTrip(edited2Bag.draft, true).totalCents, 1200);
+
+  // 3. 正向对照：同单位改价「改成3包，每包8元」「每包8元」以及跨层改箱且按箱报价「改成2箱，每箱75元」均放行 spoken
+  for (const [label, source, op, confirmed, expected] of [
+    ['same-tier-qty-price', '甲店春卷改成3包，每包8元', { action: 'update', target: 1, quantity: '3', price: '8' }, false, ['3', '袋', '8', 'spoken']],
+    ['same-tier-price-only', '甲店春卷每包8元', { action: 'update', target: 1, price: '8' }, true, ['2', '袋', '8', 'spoken']],
+    ['cross-tier-box-price', '甲店春卷改成2箱，每箱75元', { action: 'update', target: 1, unit: '箱', price: '75' }, false, ['2', '箱', '75', 'spoken']],
+  ]) {
+    const before = structuredClone(turn1Bag);
+    const edited = prepareEdits(before, { operations: [op] }, [], source, undefined, confirmed, undefined, true);
+    assert.ok(edited.draft, `${label}: ${JSON.stringify(edited)}`);
+    await applyCatalogToDraft(client, 'account', edited.draft, before, twoTierCatalog, source);
+    const [row] = state(edited.draft);
+    assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource], expected, label);
+  }
+});

@@ -794,10 +794,8 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     `^\\s*(?:元|块)?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})${unitPriceSuffix}${priceLabelConnector}[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
   );
   const afterMeasure = new RegExp(`^\\s*(?:${measures})`);
-  const adnominalAfter = new RegExp(
-    `^\\s*(?:(?:元|块)钱?)?\\s*(?:(?:[/／一1]|每)\\s*(?:${measures}))?\\s*的(?!\\s*(?:另加|再加|加上|再要|再来|再拿|还有|另外|顺便|外加|以及))`,
-  );
-  const clauseConjunction = /(?:另加|再加|加上|再要|再来|再拿|还有|另外|顺便|外加|以及)/;
+  const quoteTail = new RegExp(`^\\s*(?:元|块)?钱?\\s*(?:(?:[/／一1]|每)\\s*(?:${measures}))?\\s*的?\\s*`);
+  const clauseConjunction = /(?:另加|再加|加上|再要|再来|再拿|还有|另外|顺便|外加|以及|此外|再补|再添|外带|再带|顺带|并且|而且|然后|接着)/;
   const priceLabel = new RegExp(`(?:单价|价格|价钱)${priceLabelEnd}`);
   const totalPrefix = '(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合在一起|加在一起|合并|总价|总金额|共收|共要|共需|总共算|一共算|总共合|一共合|共)';
   const totalTail = '\\s*(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合并|共)?\\s*(?:是|为|收|算|付|卖|需要|需|要|得|计)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*$';
@@ -844,7 +842,8 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const semiPreceding = lastSemi >= 0 ? strongLocal.slice(0, lastSemi) : '';
     const clauseBefore = local.split(/[，,、]/).pop() ?? '';
     const clauseAfter = localAfter.split(/[，,、]/)[0] ?? '';
-    const effectiveClauseAfter = adnominalAfter.test(clauseAfter) ? (clauseAfter.split(clauseConjunction)[0] ?? '') : '';
+    const afterQuote = clauseAfter.replace(quoteTail, '');
+    const effectiveClauseAfter = afterQuote.split(clauseConjunction)[0] ?? '';
     const specSegment = normalizeCatalogSpec(segment).toLowerCase();
     const specAfter = normalizeCatalogSpec(localAfter).toLowerCase();
     const specClauseBefore = normalizeCatalogSpec(clauseBefore).toLowerCase();

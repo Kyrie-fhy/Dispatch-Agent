@@ -1370,3 +1370,31 @@ test('7.4-fix R7-P0-5 supports semicolon-delimited omitted-product quotes while 
     assert.deepEqual(quotedLinePrices(source, row500, [row500, row1kg]), [], source);
   }
 });
+
+test('7.4-fix R8-P0-1 strips quote tail and truncates conjunctions so leading quotes without 的 bind to following targets', () => {
+  const springRoll500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const springRoll1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const yiSpringRoll = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋' };
+  const dumpling = { products: ['水饺'], customers: ['甲店'], specifications: [''], unit: '袋' };
+
+  // 1. 省略「的」前置报价正向归属后置目标项，绝不串回上一行春卷
+  for (const [source, loser, winner] of [
+    ['甲店春卷500g 1袋，60元一袋水饺要2袋', springRoll500, dumpling],
+    ['甲店春卷500g 1袋，每袋60元水饺要2袋', springRoll500, dumpling],
+    ['甲店春卷500g 1袋，60元一袋1公斤要2袋', springRoll500, springRoll1kg],
+    ['甲店春卷500g 1袋，60元一袋乙店春卷要2袋', springRoll500, yiSpringRoll],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, loser, [loser, winner]), [], `省略「的」前置报价不得串回前项: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, winner, [loser, winner]), [6000], `省略「的」前置报价应归属后置目标: ${source}`);
+  }
+
+  // 2. 并列追加反向保底：报价后直接跟另加/外加等连词时，报价保留给前项春卷、水饺返回 []
+  for (const source of [
+    '甲店春卷500g 1袋，每袋60元另加水饺2袋',
+    '甲店春卷500g 1袋，60元一袋另加水饺2袋',
+    '甲店春卷500g 1袋，每袋60元外加水饺2袋',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRoll500, [springRoll500, dumpling]), [6000], source);
+    assert.deepEqual(quotedLinePrices(source, dumpling, [springRoll500, dumpling]), [], source);
+  }
+});

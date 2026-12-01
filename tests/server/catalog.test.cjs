@@ -2574,15 +2574,15 @@ test('7.4-fix R4-P0-4 retains ungrounded unit_mismatch across quantity-only edit
     assert.match(afterTurn2.priceHint, /原话未提到该计价单位/, mode);
     assert.ok(turn2Res.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'), mode);
 
-    // 3. 三轮明确说出合法单位「春卷 3 袋」-> 解除拦截标记
+    // 3. 三轮明确说出合法单位「春卷 3 袋」-> 经 prepareEdits → applyCatalogToDraft 完整解除拦截标记
     const turn3Edit = prepareEdits(
       turn2Edit.draft, { operations: [{ action: 'update', target: 1, quantity: '3', unit: '袋' }] }, [], '春卷 3 袋',
       undefined, false, undefined, catalogEnabled,
     );
-    const turn3Draft = turn3Edit.draft ?? structuredClone(turn2Edit.draft);
-    turn3Draft.customers[0].items[0] = { ...turn3Draft.customers[0].items[0], quantity: '4' };
-    await applyCatalogToDraft(client, 'account', turn3Draft, turn2Edit.draft, catalogArg, '春卷 4 袋');
-    const [afterTurn3] = state(turn3Draft);
+    assert.ok(turn3Edit.draft, `${mode}: 同值确认单位不应报已有相同内容: ${JSON.stringify(turn3Edit)}`);
+    await applyCatalogToDraft(client, 'account', turn3Edit.draft, turn2Edit.draft, catalogArg, '春卷 3 袋');
+    const [afterTurn3] = state(turn3Edit.draft);
+    assert.equal(afterTurn3.quantity, '3', mode);
     assert.equal(afterTurn3.catalogStatus === 'unit_mismatch', false, `${mode}: 明确报出合法单位后应解除拦截`);
     assert.equal(Boolean(afterTurn3.priceHint?.includes('原话未提到该计价单位')), false, mode);
   }
@@ -2990,5 +2990,64 @@ test('7.4-fix R5-P0-5 rejects total-price wording (总共需要/一共需要/共
     assert.deepEqual([posRow.unit, posRow.price, posRow.priceSource], ['袋', '30', 'spoken'], label);
     assert.equal(previewTrip(posDraft, true).totalCents, 6000, label);
     assert.equal(Boolean(posRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared')), false, label);
+  }
+});
+
+test('7.4-fix R5-P1-1 allows same-unit confirmation via prepareEdits -> applyCatalogToDraft and keeps ungrounded remarks blocked', async () => {
+  const springRollCatalog = variants([
+    ['R5F1', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const beefOnlyCatalog = variants([
+    ['R5F2', '1', '冻品', '大庄园牛肉1kg', '大庄园', '牛肉', '1kg', '单规格', '袋', '45', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  for (const [mode, catalogArg, catalogEnabled, expectedPrice, expectedSource] of [
+    ['in-catalog', springRollCatalog, true, '6.00', 'catalog'],
+    ['external-catalog', beefOnlyCatalog, true, null, null],
+    ['no-catalog', [], false, null, null],
+  ]) {
+    const blockedDraft = draftWith(item('春卷', {
+      id: `r5-p1-1-${mode}`,
+      unit: '袋',
+      quantity: '3',
+      price: null,
+      priceSource: null,
+      catalogStatus: 'unit_mismatch',
+      priceHint: '原话未提到该计价单位，请核对单位后再配价',
+    }));
+
+    // 1. 正向：「春卷 3 袋」（同值 quantity + unit）与「春卷单位是袋」（仅同值 unit）
+    //    -> 均不报「已有相同内容」，解除 unit_mismatch，有库时自动配出库内价 ¥6.00
+    for (const [source, op] of [
+      ['春卷 3 袋', { action: 'update', target: 1, quantity: '3', unit: '袋' }],
+      ['春卷单位是袋', { action: 'update', target: 1, unit: '袋' }],
+    ]) {
+      const before = structuredClone(blockedDraft);
+      const edited = prepareEdits(before, { operations: [op] }, [], source, undefined, false, undefined, catalogEnabled);
+      assert.ok(edited.draft, `${mode} ${source}: 不应报已有相同内容: ${JSON.stringify(edited)}`);
+      await applyCatalogToDraft(client, 'account', edited.draft, before, catalogArg, source);
+      const [row] = state(edited.draft);
+      assert.equal(row.quantity, '3', `${mode} ${source}`);
+      assert.equal(row.unit, '袋', `${mode} ${source}`);
+      assert.equal(row.catalogStatus === 'unit_mismatch', false, `${mode} ${source}: 应解除 unit_mismatch`);
+      assert.equal(Boolean(row.priceHint?.includes('原话未提到该计价单位')), false, `${mode} ${source}`);
+      assert.deepEqual([row.price, row.priceSource], [expectedPrice, expectedSource], `${mode} ${source}`);
+    }
+
+    // 2. 反向：「春卷备注加急」原话未提单位，模型强传同值 unit='袋'
+    //    -> applyCatalogToDraft 严格复核失败，继续保持 unit_mismatch 与原话未提到该计价单位提示，绝不洗白或自动配价
+    const revBefore = structuredClone(blockedDraft);
+    const revEdited = prepareEdits(
+      revBefore, { operations: [{ action: 'update', target: 1, unit: '袋' }] }, [], '春卷备注加急',
+      undefined, false, undefined, catalogEnabled,
+    );
+    assert.ok(revEdited.draft, `${mode}: ${JSON.stringify(revEdited)}`);
+    const revRes = await applyCatalogToDraft(client, 'account', revEdited.draft, revBefore, catalogArg, '春卷备注加急');
+    const [revRow] = state(revEdited.draft);
+    assert.deepEqual([revRow.quantity, revRow.unit, revRow.price, revRow.priceSource, revRow.catalogStatus],
+      ['3', '袋', null, null, 'unit_mismatch'], `${mode}: 无单位原话绝不得洗白 unit_mismatch`);
+    assert.match(revRow.priceHint, /原话未提到该计价单位/, mode);
+    assert.ok(revRes.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'), mode);
   }
 });

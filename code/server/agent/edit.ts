@@ -1,4 +1,5 @@
 import { clearCatalogIdentity, itemIdentityChanged } from '../draft-input';
+import { isUngroundedUnitMismatch } from '../catalog';
 import { randomUUID } from 'node:crypto';
 import { isObject } from '../../miniprogram/core/orders';
 import { CustomerDirectory, normalizeMemoryText, resolveCustomerMention } from '../../miniprogram/core/memory';
@@ -379,7 +380,10 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
     const fields = safeFields(op, invalidTool);
     const unitChanged = fields.unit !== undefined && fields.unit !== row.item.unit;
     const productChanged = fields.product !== undefined && fields.product !== row.item.product;
-    if (checkRepeat && fields.quantity && (!fields.unit || normalized(fields.unit) === normalized(old.item.unit))) {
+    const confirmingUngroundedUnit = isUngroundedUnitMismatch(old.item)
+      && typeof fields.unit === 'string' && fields.unit === old.item.unit;
+    const sameQtyConfirm = confirmingUngroundedUnit && (!fields.quantity || fields.quantity === old.item.quantity);
+    if (checkRepeat && !sameQtyConfirm && fields.quantity && (!fields.unit || normalized(fields.unit) === normalized(old.item.unit))) {
       const quantity = repeatedQuantity(response, normalized(old.item.unit));
       if (quantity !== undefined &&
           (Number(fields.quantity) === quantity || Number(fields.quantity) === Number(old.item.quantity) + quantity)) {
@@ -427,7 +431,10 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
       if (field === 'price' && catalogEnabled) row.item.priceSource = 'spoken';
     }
     const identityChanged = itemIdentityChanged(row.item, old.item);
-    if (identityChanged) clearCatalogIdentity(row.item);
+    if (identityChanged || confirmingUngroundedUnit) clearCatalogIdentity(row.item);
+    if (confirmingUngroundedUnit && !identityChanged) {
+      lines.push(`${label} 确认单位：${row.item.unit}`.trim());
+    }
     if (!fields.price && (unitChanged || productChanged || (identityChanged
       && (row.item.priceSource === 'catalog' || row.item.priceSource === 'customer_history')))) {
       row.item.price = null;

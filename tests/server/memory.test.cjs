@@ -1767,3 +1767,88 @@ test('7.4-fix R6-P0-1 merges multiple edit_draft calls in one turn atomically fo
   assert.ok(questionTexts.includes('还需要加其他冷链品吗？'), 'edit_draft 附带追问不应丢失');
   assert.ok(questionTexts.includes('送货时间是明天上午吗？'), 'ask_user 追问不应丢失');
 });
+
+test('7.4-fix R6-P0-7 AgentRuntime keeps unit_mismatch blocked on negated unit phrase and unlocks on positive confirmation', { timeout: 30_000 }, async t => {
+  const stores = await isolatedDatabase(t);
+  const accountId = await login(stores, 'a');
+  const catalogStore = new CatalogStore(stores.db);
+  await catalogStore.importCsv('dev:a', exportCatalogCsv([
+    {
+      productCode: 'R6G', variantCode: '1', category: '冻品', product: '春卷', brand: '',
+      packaging: '500g', flavorOrGrade: null, specification: '500g', unit: '袋',
+      priceCents: 600, status: 'active', aliases: [],
+    },
+  ]));
+
+  const agentModel = async messages => {
+    if (messages.at(-1)?.role === 'tool') {
+      return { role: 'assistant', content: '已整理本趟订单。', tool_calls: [] };
+    }
+    const payload = JSON.parse(messages.at(-1).content);
+    const userMsg = String(payload.text || '');
+    const operations = userMsg.includes('3件')
+      ? [{ action: 'add', customer: '甲店', product: '春卷', brand: '', specification: '500g', quantity: '3', unit: '袋' }]
+      : [{ action: 'update', target: 1, unit: '袋' }];
+    return {
+      role: 'assistant',
+      content: null,
+      tool_calls: [{
+        id: `tc-r6-p0-7-${randomUUID()}`,
+        type: 'function',
+        function: {
+          name: 'edit_draft',
+          arguments: JSON.stringify({ operations }),
+        },
+      }],
+    };
+  };
+  const intentModel = async () => ({ draft: true, preview: false, query: false, answering: false });
+  const runtime = new AgentRuntime(stores.pool, stores.trips, new TextOrders(stores.pool), agentModel, intentModel);
+  const submitAndWait = async text => {
+    const current = (await stores.trips.workspace(accountId)).draft;
+    const { turnId } = await runtime.submit(accountId, readTurnInput({
+      draftId: current.id, revision: current.revision, requestId: randomUUID(), text,
+    }), async () => {});
+    let turn;
+    for (let i = 0; i < 200; i++) {
+      turn = (await runtime.store.conversation(accountId)).turns.find(candidate => candidate.id === turnId);
+      if (turn && turn.status !== 'running') break;
+      await pause(25);
+    }
+    const draft = (await stores.trips.workspace(accountId)).draft;
+    return { draft, turn };
+  };
+
+  // 1. 首轮：「甲店春卷500g 3件」，模型吐 3 袋 -> 拦截 unit_mismatch，单价留空，预览 0 分
+  const turn1 = await submitAndWait('甲店春卷500g 3件');
+  const c1 = turn1.draft.customers.find(entry => entry.customer === '甲店');
+  const r1 = c1.items.find(item => item.product === '春卷');
+  assert.deepEqual([r1.quantity, r1.unit, r1.price, r1.priceSource, r1.catalogStatus],
+    ['3', '袋', null, null, 'unit_mismatch']);
+  assert.match(r1.priceHint, /原话未提到该计价单位/);
+
+  // 2. 二轮：「甲店春卷不按袋算」，模型仍传 unit='袋' -> 保持 unit_mismatch，单价留空，预览 0 分，且绝不输出「确认单位：袋」
+  const turn2 = await submitAndWait('甲店春卷不按袋算');
+  assert.equal(turn2.turn.status, 'completed');
+  assert.equal(turn2.draft.revision, turn1.draft.revision, '未核验否定单位不得写入新修订号');
+  const r2 = turn2.draft.customers.find(entry => entry.id === c1.id).items.find(item => item.id === r1.id);
+  assert.deepEqual([r2.quantity, r2.unit, r2.price, r2.priceSource, r2.catalogStatus],
+    ['3', '袋', null, null, 'unit_mismatch']);
+  assert.match(r2.priceHint, /原话未提到该计价单位/);
+  assert.equal(JSON.stringify(turn2.turn.events).includes('确认单位：袋'), false, '绝不回报确认单位：袋');
+  const preview2 = await stores.trips.preview(accountId, {
+    draftId: turn2.draft.id, revision: turn2.draft.revision, requestId: randomUUID(),
+  });
+  assert.equal(preview2.totalCents, 0);
+
+  // 3. 三轮：「甲店春卷按袋算」-> 解除拦截并自动填入库内袋价 ¥6.00，预览 1800 分
+  const turn3 = await submitAndWait('甲店春卷按袋算');
+  assert.equal(turn3.turn.status, 'completed');
+  const r3 = turn3.draft.customers.find(entry => entry.id === c1.id).items.find(item => item.id === r1.id);
+  assert.deepEqual([r3.quantity, r3.unit, r3.price, r3.priceSource, r3.catalogStatus],
+    ['3', '袋', '6.00', 'catalog', 'active']);
+  const preview3 = await stores.trips.preview(accountId, {
+    draftId: turn3.draft.id, revision: turn3.draft.revision, requestId: randomUUID(),
+  });
+  assert.equal(preview3.totalCents, 1800);
+});

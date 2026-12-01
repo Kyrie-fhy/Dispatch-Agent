@@ -3272,3 +3272,70 @@ test('7.4-fix R6-P0-6 covers expanded edit target verbs (调整到/调整至/调
     }
   }
 });
+
+test('7.4-fix R6-P0-7 rejects negated unit phrases (不按袋/不是袋/不用袋/别按袋) as unit confirmation while keeping positive confirmations', async () => {
+  const springRollCatalog = variants([
+    ['R6G', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  for (const [mode, catalogArg, catalogEnabled, expectedPrice, expectedSource] of [
+    ['with-catalog', springRollCatalog, true, '6.00', 'catalog'],
+    ['no-catalog', [], false, null, null],
+  ]) {
+    const blockedDraft = draftWith(item('春卷', {
+      id: `r6-p0-7-${mode}`,
+      brand: catalogEnabled ? '海欣' : '',
+      specification: catalogEnabled ? '500g' : '',
+      unit: '袋',
+      quantity: '3',
+      price: null,
+      priceSource: null,
+      catalogStatus: 'unit_mismatch',
+      priceHint: '原话未提到该计价单位，请核对单位后再配价',
+    }));
+
+    // 1. 反向拦截：否定单位短语不得解除 unit_mismatch 或填入库内袋价 ¥6
+    for (const source of [
+      '春卷不按袋算',
+      '春卷单位不是袋',
+      '春卷不用袋',
+      '春卷别按袋算',
+      '春卷并非按袋',
+      '春卷单位非袋',
+    ]) {
+      const before = structuredClone(blockedDraft);
+      const edited = prepareEdits(
+        before, { operations: [{ action: 'update', target: 1, unit: '袋' }] }, [], source,
+        undefined, false, undefined, catalogEnabled,
+      );
+      assert.ok(edited.draft, `${mode} ${source}: ${JSON.stringify(edited)}`);
+      const res = await applyCatalogToDraft(client, 'account', edited.draft, before, catalogArg, source);
+      const [row] = state(edited.draft);
+      assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource, row.catalogStatus],
+        ['3', '袋', null, null, 'unit_mismatch'], `${mode} 否定单位绝不能解除拦截或套入库内价: ${source}`);
+      assert.match(row.priceHint, /原话未提到该计价单位/, `${mode}: ${source}`);
+      assert.ok(res.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'), `${mode}: ${source}`);
+    }
+
+    // 2. 正向对照：「春卷按袋算」「不要辣，春卷 3 袋」「别忘了，春卷按袋算」正常解除拦截并配库内袋价
+    for (const source of [
+      '春卷按袋算',
+      '不要辣，春卷 3 袋',
+      '别忘了，春卷按袋算',
+    ]) {
+      const before = structuredClone(blockedDraft);
+      const edited = prepareEdits(
+        before, { operations: [{ action: 'update', target: 1, unit: '袋' }] }, [], source,
+        undefined, false, undefined, catalogEnabled,
+      );
+      assert.ok(edited.draft, `${mode} ${source}: ${JSON.stringify(edited)}`);
+      await applyCatalogToDraft(client, 'account', edited.draft, before, catalogArg, source);
+      const [row] = state(edited.draft);
+      assert.equal(row.unit, '袋', `${mode} ${source}`);
+      assert.equal(row.catalogStatus === 'unit_mismatch', false, `${mode} ${source}: 应解除拦截`);
+      assert.equal(Boolean(row.priceHint?.includes('原话未提到该计价单位')), false, `${mode} ${source}`);
+      assert.deepEqual([row.price, row.priceSource], [expectedPrice, expectedSource], `${mode} ${source}`);
+    }
+  }
+});

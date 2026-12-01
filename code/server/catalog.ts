@@ -52,6 +52,22 @@ export function isUngroundedUnitMismatch(
     && Boolean(item.priceHint?.includes(UNGROUNDED_UNIT_HINT));
 }
 
+function sameDraftItem(left: ItemInput, right: ItemInput): boolean {
+  return left.id === right.id
+    && left.product === right.product
+    && left.brand === right.brand
+    && left.specification === right.specification
+    && left.unit === right.unit
+    && left.quantity === right.quantity
+    && nullablePrice(left.price) === nullablePrice(right.price)
+    && (left.priceSource ?? null) === (right.priceSource ?? null)
+    && (left.catalogProductId ?? null) === (right.catalogProductId ?? null)
+    && (left.catalogVariantId ?? null) === (right.catalogVariantId ?? null)
+    && (left.catalogStatus ?? null) === (right.catalogStatus ?? null)
+    && (left.priceHint ?? null) === (right.priceHint ?? null)
+    && (left.sourceMaterialId ?? null) === (right.sourceMaterialId ?? null);
+}
+
 export async function loadCatalog(client: PoolClient, accountId: string, includeMetadata = false): Promise<CatalogVariant[]> {
   const { rows } = await client.query<CatalogVariant & { priceCents: string | number }>(`
     SELECT p.id AS "productId", p.product_code AS "productCode", p.category, p.product, p.brand,
@@ -652,6 +668,11 @@ function stripNonQuantityUnitContexts(scope: string, specText: string, unitAlter
     new RegExp(`(?:[¥￥]\\s*)?\\d+(?:\\.\\d+)?\\s*[/／]\\s*(?:${unitAlternation})(?![a-z])`, 'gi'),
     ' ',
   );
+  // 剔除明确否定单位短语（如 不按袋算、单位不是袋、不用袋、别按袋算），严禁否定表达被识为正向单位确认。
+  cleaned = cleaned.replace(
+    new RegExp(`(?:单位\\s*)?(?:不要|不用|别|不是|并非|非|不)\\s*(?:再)?\\s*(?:按|以|用|算|是)?\\s*(?:${unitAlternation})(?![a-z])`, 'gi'),
+    ' ',
+  );
   return cleaned;
 }
 
@@ -675,7 +696,7 @@ function extractScopeUnits(
   );
   const editTargetVerbs = '改成|改为|改到|改至|换成|换为|换到|换至|变更为|变更成|变更到|变更至|变为|变成|调整为|调整成|调整到|调整至|调成|调为|调到|调至';
   const editPattern = (alternation: string) => new RegExp(
-    `(?:${editTargetVerbs}|(?<!不要|别)按|单位(?:是|为|${editTargetVerbs})?)\\s*(${alternation})(?![a-z])`,
+    `(?:${editTargetVerbs}|(?<!不要|不用|不是|并非|别|不|非)按|单位(?:是|为|${editTargetVerbs})?)\\s*(${alternation})(?![a-z])`,
     'gi',
   );
   const editTargetPattern = (alternation: string) => new RegExp(
@@ -1086,13 +1107,15 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         const { unitGrounded, scopeUnits } = groundingByItem.get(item)!;
         if (!textPricedSet.has(item)) {
           if (!unitGrounded && (scopeUnits.length > 0 || Boolean(previous && isUngroundedUnitMismatch(previous)))) {
-            customer.items[index] = {
+            const blockedItem: ItemInput = {
               ...item,
               price: null,
               priceSource: null,
               catalogStatus: 'unit_mismatch' as const,
               priceHint: UNGROUNDED_UNIT_HINT,
             };
+            customer.items[index] = previous && sameDraftItem(previous, blockedItem)
+              ? structuredClone(previous) : blockedItem;
             const target = `${customer.customer} ${item.product}`.trim();
             decisions.push({
               ruleId: 'catalog.unit_mismatch_price_cleared',
@@ -1125,9 +1148,11 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         }
         const protectPrevious = unitGrounded && previous && !itemIdentityChanged(item, previous)
           && (previous.priceSource == null || previous.priceSource === 'manual' || previous.priceSource === 'spoken');
-        customer.items[index] = { ...item, price: protectPrevious ? previous.price : null,
+        const clearedItem: ItemInput = { ...item, price: protectPrevious ? previous.price : null,
           priceSource: protectPrevious ? previous.priceSource : null,
           ...(!unitGrounded && !protectPrevious ? { catalogStatus: 'unit_mismatch' as const, priceHint: UNGROUNDED_UNIT_HINT } : {}) };
+        customer.items[index] = previous && sameDraftItem(previous, clearedItem)
+          ? structuredClone(previous) : clearedItem;
         if (!protectPrevious) {
           const target = `${customer.customer} ${item.product}`.trim();
           decisions.push({
@@ -1374,7 +1399,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         ...(lineTarget ? { target: lineTarget } : {}),
       });
     }
-    customer.items[index] = next;
+    customer.items[index] = previous && sameDraftItem(previous, next) ? structuredClone(previous) : next;
     const update = catalogPriceUpdate(customer, previous ?? { ...item, price: null, priceSource: null }, next);
     const spokenName = spokenBrandProduct && spokenBrandProduct !== catalogKey(input.brand + input.product)
       ? spokenBrandProduct : spokenProduct && spokenProduct !== catalogKey(input.product) ? spokenProduct : undefined;

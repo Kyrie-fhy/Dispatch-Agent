@@ -533,7 +533,6 @@ function evaluateUnitGrounding(
     rawSource, productMentions, otherMentions, qualifiedSelfMentions, customerMentions, otherCustomerMentions,
   );
   const unitKey = catalogKey(item.unit);
-  const priorUnitValid = Boolean(previous && item.unit === previous.unit && !isUngroundedUnitMismatch(previous));
   const matchedUnits = unitKey ? extractScopeUnits(matchedScopes, specText, unitKey) : [];
   const allKnownTerms = [...new Set([...productMentions, ...otherMentions].map(catalogKey).filter(Boolean))];
   const scopeUnits = !unitKey ? []
@@ -542,6 +541,11 @@ function evaluateUnitGrounding(
         customerFallbackScopes(rawSource, customerMentions, otherCustomerMentions, allKnownTerms),
         specText, unitKey,
       ) : [];
+  const hasConflictingScopeUnit = scopeUnits.length > 0 && !scopeUnits.some(unit =>
+    unit === unitKey || (weightUnitsSet.has(unit) && weightUnitsSet.has(unitKey)) || sameUnitTier(unit, unitKey));
+  const priorUnitValid = Boolean(
+    previous && item.unit === previous.unit && !isUngroundedUnitMismatch(previous) && !hasConflictingScopeUnit,
+  );
   const literalUnitGrounded = !unitKey || priorUnitValid || scopeUnits.some(unit =>
     unit === unitKey || (weightUnitsSet.has(unit) && weightUnitsSet.has(unitKey)));
   const crossTierUnits = !unitKey || literalUnitGrounded
@@ -735,14 +739,19 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   const customerPrices = await readCustomerPrices(client, accountId, partyIds);
   if (!variants.length && !customerPrices.length) {
     if (sourceText !== undefined) {
-      const freshTextPriced = changed.filter(({ item }) => {
+      const isFreshTextPrice = (item: ItemInput) => {
         const incoming = nullablePrice(item.price);
         if (incoming === null) return false;
         const prior = previously.get(item.id)?.item;
         if (prior) return nullablePrice(prior.price) !== incoming || prior.unit !== item.unit || prior.product !== item.product;
         return item.priceSource == null;
+      };
+      const textPriced = changed.filter(({ item }) => {
+        if (isFreshTextPrice(item)) return true;
+        const prior = previously.get(item.id)?.item;
+        return Boolean(prior && nullablePrice(item.price) !== null && item.unit.trim());
       });
-      if (!freshTextPriced.length) return { lines, changes };
+      if (!textPriced.length) return { lines, changes };
       const directory = sourceText ? await readDirectory(client, accountId) : undefined;
       const allTargets = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim()).map(item => {
         const previous = previously.get(item.id);
@@ -771,7 +780,8 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
             row.item.product, spoken ?? '', prior?.product ?? '',
           ].filter(Boolean);
         });
-      for (const { customer, item, index } of freshTextPriced) {
+      for (const { customer, item, index } of textPriced) {
+        const freshTextPrice = isFreshTextPrice(item);
         const incomingPrice = nullablePrice(item.price)!;
         const previousEntry = previously.get(item.id);
         const previous = previousEntry?.item;
@@ -786,6 +796,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
           item, previous, rawNormalized, selfMentions, normalizeCatalogSpec(item.specification),
           singleNoCatalogItem, peerTermsFor(item), qualifiedSelf, customerMentions, otherCustomerMentions,
         );
+        if (!freshTextPrice && unitGrounded) continue;
         const baseQuote = quoteByItem.get(item);
         const quote = baseQuote && unitGrounded && groundedUnits.length
           ? { ...baseQuote, units: [...new Set([baseQuote.unit, ...groundedUnits].filter(Boolean))] }
@@ -797,7 +808,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
           customer.items[index] = { ...item, priceSource: 'spoken' };
           continue;
         }
-        const protectPrevious = previous && !itemIdentityChanged(item, previous)
+        const protectPrevious = unitGrounded && previous && !itemIdentityChanged(item, previous)
           && (previous.priceSource == null || previous.priceSource === 'manual' || previous.priceSource === 'spoken');
         customer.items[index] = { ...item, price: protectPrevious ? previous.price : null,
           priceSource: protectPrevious ? previous.priceSource : null,
@@ -932,10 +943,22 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
     let candidate = input;
     if (imagePrice) {
       candidate = { ...input, price: null, priceSource: null };
+    } else if (!unitGrounded) {
+      candidate = { ...input, price: null, priceSource: null };
+      if (freshPrice) {
+        const target = `${customer.customer} ${input.product || item.product}`.trim();
+        decisions.push({
+          ruleId: 'catalog.ungrounded_text_price_cleared',
+          decision: 'block',
+          layer: 'catalog',
+          reason: `${UNGROUNDED_UNIT_HINT}，已清空单价 ¥${incomingPrice}`,
+          ...(target ? { target } : {}),
+        });
+      }
     } else if (freshPrice && (quoted.includes(yuanToCents(incomingPrice)) || purePriceReply)) {
       candidate = { ...input, priceSource: 'spoken' };
     } else if (freshPrice) {
-      const protectPrevious = previous && !itemIdentityChanged(input, previous)
+      const protectPrevious = unitGrounded && previous && !itemIdentityChanged(input, previous)
         && (previous.priceSource == null || previous.priceSource === 'manual' || previous.priceSource === 'spoken');
       candidate = { ...input, price: protectPrevious ? previous.price : null,
         priceSource: protectPrevious ? previous.priceSource : null };
@@ -951,6 +974,10 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       }
     }
     const next = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales, unitGrounded ? customerPrices : []);
+    if (!unitGrounded && incomingPrice !== null && (next.catalogStatus === 'unmatched' || next.catalogStatus === 'external')) {
+      next.catalogStatus = 'unit_mismatch';
+      next.priceHint = UNGROUNDED_UNIT_HINT;
+    }
     const lineTarget = `${customer.customer} ${next.product || item.product}`.trim();
     if (match.status === 'active' && match.customerDisambiguated) {
       decisions.push({
@@ -968,12 +995,12 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         reason: match.autoMatchedNote,
         target: lineTarget,
       });
-    } else if (match.status === 'unit_mismatch' && next.price === null) {
+    } else if ((match.status === 'unit_mismatch' || next.catalogStatus === 'unit_mismatch') && next.price === null) {
       decisions.push({
         ruleId: 'catalog.unit_mismatch_price_cleared',
         decision: 'block',
         layer: 'catalog',
-        reason: match.hint || '计价单位与货品库不一致，单价留空待补',
+        reason: (match.status === 'unit_mismatch' ? match.hint : next.priceHint) || '计价单位与货品库不一致，单价留空待补',
         ...(lineTarget ? { target: lineTarget } : {}),
       });
     } else if ((match.status === 'ambiguous' || match.status === 'discontinued') && next.price === null) {

@@ -2049,3 +2049,119 @@ test('7.4-fix R3-P0-1 isolates same-product unit grounding across customers for 
     ['箱', '75', 'spoken'],
   ], '同客户逗号续句归属不受影响');
 });
+
+test('7.4-fix R3-P0-2 blocks cross-tier edit prices and stale prices when model omits unit on both catalog and no-catalog paths', async () => {
+  const springRollCatalog = variants([
+    ['R3B', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const otherProductCatalog = variants([
+    ['R3C', '1', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '袋', '10', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const baseLine = (extra = {}) => item('春卷', {
+    id: 'r3-p0-2-roll', brand: '海欣', specification: '500g', unit: '袋', quantity: '2', price: '6',
+    priceSource: 'spoken', ...extra,
+  });
+
+  // 1. 有货品库：订单本已有「甲店春卷 2 袋 × ¥6」，发送「甲店春卷改成 1 件，单价 60 元」且模型漏传 unit（仍为袋）
+  //    无论旧价来源是 catalog / spoken / manual / customer_price / null，均不得放行 ¥60 或残留旧 ¥6。
+  for (const origin of ['catalog', 'spoken', 'manual', 'customer_price', null]) {
+    const before = draftWith(baseLine({
+      price: origin === 'catalog' ? '6.00' : '6',
+      priceSource: origin,
+      catalogProductId: springRollCatalog[0].productId,
+      catalogVariantId: springRollCatalog[0].variantId,
+      catalogStatus: 'active',
+    }));
+    const source = '甲店春卷改成 1 件，单价 60 元';
+    const edited = prepareEdits(before, { operations: [{ action: 'update', target: 1, quantity: '1', price: '60' }] },
+      [], source, undefined, false, undefined, true);
+    assert.ok(edited.draft, `prepareEdits failed for origin=${origin}: ${JSON.stringify(edited)}`);
+    const result = await applyCatalogToDraft(client, 'account', edited.draft, before, springRollCatalog, source);
+    const [row] = state(edited.draft);
+    assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource, row.catalogStatus, row.catalogVariantId],
+      ['1', '袋', null, null, 'unit_mismatch', null],
+      `有库跨层改单漏传单位不得保留 ¥60 或旧 ¥6 (origin=${origin})`);
+    assert.match(row.priceHint, /原话未提到该计价单位/, `origin=${origin}`);
+    assert.ok(result.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'), `origin=${origin}`);
+    assert.ok(result.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'), `origin=${origin}`);
+  }
+
+  // 2. 有货品库：只改数量和单位不报新价（「甲店春卷改成 1 件」），模型只改 quantity 漏传 unit -> 同样清空旧价
+  for (const origin of ['spoken', 'manual', 'catalog']) {
+    const before = draftWith(baseLine({
+      priceSource: origin,
+      catalogProductId: springRollCatalog[0].productId,
+      catalogVariantId: springRollCatalog[0].variantId,
+      catalogStatus: 'active',
+    }));
+    const source = '甲店春卷改成 1 件';
+    const edited = prepareEdits(before, { operations: [{ action: 'update', target: 1, quantity: '1' }] },
+      [], source, undefined, false, undefined, true);
+    const result = await applyCatalogToDraft(client, 'account', edited.draft, before, springRollCatalog, source);
+    const [row] = state(edited.draft);
+    assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource, row.catalogStatus],
+      ['1', '袋', null, null, 'unit_mismatch'], `有库无新价跨层漏传单位须清空旧价 (origin=${origin})`);
+    assert.match(row.priceHint, /原话未提到该计价单位/);
+    assert.ok(result.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'));
+  }
+
+  // 3. 有其他货品库（或库外熟客价）但春卷属库外货品时，同场景同样清空为 unit_mismatch，不套旧价或熟客袋价
+  const regularBagClient = { async query(sql) {
+    if (!sql.includes('dispatch.customer_prices')) return { rows: [] };
+    return { rows: [{ ...customerPriceKey({ product: '春卷', brand: '海欣', specification: '500g', unit: '袋' }),
+      customerId: 'party-jia', catalogVariantId: null, priceCents: '500', updatedAt: new Date('2026-01-01') }] };
+  } };
+  const extBefore = draftWith(baseLine({ priceSource: 'spoken' }));
+  extBefore.customers[0].partyId = 'party-jia';
+  const extSource = '甲店春卷改成 1 件，单价 60 元';
+  const extEdited = prepareEdits(extBefore, { operations: [{ action: 'update', target: 1, quantity: '1', price: '60' }] },
+    [], extSource, undefined, false, undefined, true);
+  await applyCatalogToDraft(regularBagClient, 'account', extEdited.draft, extBefore, otherProductCatalog, extSource);
+  const [extRow] = state(extEdited.draft);
+  assert.deepEqual([extRow.quantity, extRow.unit, extRow.price, extRow.priceSource, extRow.catalogStatus],
+    ['1', '袋', null, null, 'unit_mismatch'], '库外货品含熟客袋价时跨层漏传单位同样必须清空');
+  assert.match(extRow.priceHint, /原话未提到该计价单位/);
+
+  // 4. 无货品库（且无熟客价）：「甲店春卷改成 1 件，单价 60 元」与「甲店春卷改成 1 件」模型漏传 unit -> 同样清空并标 unit_mismatch
+  for (const [label, source, op] of [
+    ['no-catalog-with-price', '甲店春卷改成 1 件，单价 60 元', { action: 'update', target: 1, quantity: '1', price: '60' }],
+    ['no-catalog-without-price', '甲店春卷改成 1 件', { action: 'update', target: 1, quantity: '1' }],
+  ]) {
+    for (const origin of ['spoken', 'manual', null]) {
+      const before = draftWith(baseLine({ brand: '', specification: '', priceSource: origin }));
+      const edited = prepareEdits(before, { operations: [op] }, [], source, undefined, false, undefined, false);
+      assert.ok(edited.draft, `${label}/${origin}: ${JSON.stringify(edited)}`);
+      const result = await applyCatalogToDraft(client, 'account', edited.draft, before, [], source);
+      const [row] = state(edited.draft);
+      assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource, row.catalogStatus],
+        ['1', '袋', null, null, 'unit_mismatch'], `${label} (origin=${origin})`);
+      assert.match(row.priceHint, /原话未提到该计价单位/, `${label} (origin=${origin})`);
+      assert.ok(result.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'), `${label} (origin=${origin})`);
+    }
+  }
+
+  // 5. 正向对照（有货品库 & 无货品库）：只改量改价、同层「包」改量改价、单改价、单改量均正常放行
+  for (const [mode, catalogArg, catalogEnabled] of [
+    ['with-catalog', springRollCatalog, true],
+    ['no-catalog', [], false],
+  ]) {
+    for (const [source, op, expected] of [
+      ['甲店春卷数量改成 3，单价改成 8 元', { action: 'update', target: 1, quantity: '3', price: '8' }, ['3', '袋', '8', 'spoken']],
+      ['甲店春卷改成 3 包，每包 8 元', { action: 'update', target: 1, quantity: '3', price: '8' }, ['3', '袋', '8', 'spoken']],
+      ['甲店春卷单价改成 18 元', { action: 'update', target: 1, price: '18' }, ['2', '袋', '18', 'spoken']],
+      ['甲店春卷数量改成 3', { action: 'update', target: 1, quantity: '3' }, ['3', '袋', '6', 'spoken']],
+    ]) {
+      const before = draftWith(baseLine({
+        brand: catalogEnabled ? '海欣' : '',
+        specification: catalogEnabled ? '500g' : '',
+        priceSource: 'spoken',
+      }));
+      const edited = prepareEdits(before, { operations: [op] }, [], source, undefined, false, undefined, catalogEnabled);
+      assert.ok(edited.draft, `${mode} ${source}: ${JSON.stringify(edited)}`);
+      await applyCatalogToDraft(client, 'account', edited.draft, before, catalogArg, source);
+      const [row] = state(edited.draft);
+      assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource], expected, `${mode}: ${source}`);
+    }
+  }
+});

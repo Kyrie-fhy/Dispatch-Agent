@@ -3113,3 +3113,35 @@ test('7.4-fix R6-P0-2 does not inherit stale synonym quote units when editing to
     assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource], expected, label);
   }
 });
+
+test('7.4-fix R6-P0-3 blocks leading-quote leakage onto earlier spec across comma in applyCatalogToDraft', async () => {
+  const twoSpecCatalog = variants([
+    ['R6C', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R6C', '2', '冻品', '春卷1kg', '', '春卷', '1kg', '单规格', '袋', '10', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const source = '甲店春卷500g 1袋，60元一袋的1公斤要2袋';
+
+  // 1. 反向拦截：模型把 ¥60 误填到 500g 行 -> 500g 清空非法报价并回落 ¥6.00，1kg 走库内 ¥10.00，预览 ¥26.00
+  const wrongDraft = draftWith(
+    item('春卷', { id: 'r6-p0-3-500-bad', specification: '500g', unit: '袋', quantity: '1', price: '60' }),
+    item('春卷', { id: 'r6-p0-3-1kg-bad', specification: '1kg', unit: '袋', quantity: '2', price: null }),
+  );
+  const wrongRes = await applyCatalogToDraft(client, 'account', wrongDraft, draftWith(), twoSpecCatalog, source);
+  const [w500, w1kg] = state(wrongDraft);
+  assert.deepEqual([w500.price, w500.priceSource], ['6.00', 'catalog']);
+  assert.deepEqual([w1kg.price, w1kg.priceSource], ['10.00', 'catalog']);
+  assert.ok(wrongRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'));
+  assert.equal(previewTrip(wrongDraft, true).totalCents, 2600);
+
+  // 2. 正向对照：模型把 ¥60 正确填到 1kg 行 -> 500g 走库内 ¥6.00，1kg 保留 spoken ¥60，预览 ¥126.00
+  const rightDraft = draftWith(
+    item('春卷', { id: 'r6-p0-3-500-ok', specification: '500g', unit: '袋', quantity: '1', price: null }),
+    item('春卷', { id: 'r6-p0-3-1kg-ok', specification: '1kg', unit: '袋', quantity: '2', price: '60' }),
+  );
+  await applyCatalogToDraft(client, 'account', rightDraft, draftWith(), twoSpecCatalog, source);
+  const [r500, r1kg] = state(rightDraft);
+  assert.deepEqual([r500.price, r500.priceSource], ['6.00', 'catalog']);
+  assert.deepEqual([r1kg.price, r1kg.priceSource], ['60', 'spoken']);
+  assert.equal(previewTrip(rightDraft, true).totalCents, 12600);
+});

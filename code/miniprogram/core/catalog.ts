@@ -820,8 +820,12 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
 
     const segment = local || (before.slice(0, -1).split(boundary).pop() ?? '');
     const localAfter = after.split(boundary)[0];
+    const clauseBefore = local.split(/[，,、]/).pop() ?? '';
+    const clauseAfter = localAfter.split(/[，,、]/)[0] ?? '';
     const specSegment = normalizeCatalogSpec(segment).toLowerCase();
     const specAfter = normalizeCatalogSpec(localAfter).toLowerCase();
+    const specClauseBefore = normalizeCatalogSpec(clauseBefore).toLowerCase();
+    const specClauseAfter = normalizeCatalogSpec(clauseAfter).toLowerCase();
     // Reuse the closest preceding mention, and allow a leading price when this clause names the row afterwards.
     const nearest = (terms: readonly string[], preceding: string, following: string) =>
       terms.reduce((score, raw) => {
@@ -854,15 +858,43 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
         const followingIndex = following.indexOf(term);
         return followingIndex < 0 ? score : Math.max(score, -100000 - followingIndex * 1000 + term.length);
       }, -Infinity);
-    const productScore = (row: QuotedPriceLine) => nearest(row.products, segment, localAfter);
+    const productTerms = (row: QuotedPriceLine) => {
+      const numericSpecs = (row.specifications ?? [])
+        .map(spec => normalizeCatalogSpec(spec).toLowerCase())
+        .filter(spec => /^\d/.test(spec));
+      if (!numericSpecs.length) return row.products;
+      return row.products.map(raw => {
+        let term = raw.normalize('NFKC').trim().toLowerCase();
+        if (!term) return term;
+        for (const spec of numericSpecs) {
+          const escaped = spec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const suffixGuard = /[a-z]$/i.test(spec) ? '(?![a-z])' : /\d$/.test(spec) ? '(?!\\d)' : '';
+          const stripped = normalizeCatalogSpec(term).toLowerCase()
+            .replace(new RegExp(`(?<![\\d.])${escaped}${suffixGuard}`, 'g'), '')
+            .replace(/[（(]\s*[)）]/g, '')
+            .trim();
+          if (stripped) term = stripped;
+        }
+        return term;
+      });
+    };
+    const clauseProductScore = (row: QuotedPriceLine) => nearest(productTerms(row), clauseBefore, clauseAfter);
+    const useClauseProduct = candidates.some(row => clauseProductScore(row) > -Infinity);
+    const productScore = (row: QuotedPriceLine) =>
+      useClauseProduct ? clauseProductScore(row) : nearest(productTerms(row), segment, localAfter);
     const product = productScore(line);
     if (line.requireProductMention && product === -Infinity) continue;
     // An incompatible unit cannot move a quote onto a different named product, closer customer, or closer specification.
     if (candidates.some(row => productScore(row) > product)) continue;
     const sameProduct = candidates.filter(row => productScore(row) === product);
+    const clauseCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], clauseBefore, clauseAfter);
+    const useClauseCustomer = sameProduct.some(row => clauseCustomerScore(row) > -Infinity);
+    const clauseSpecScore = (row: QuotedPriceLine) =>
+      nearestSpec(row.specifications ?? [], specClauseBefore, specClauseAfter);
+    const useClauseSpec = sameProduct.some(row => clauseSpecScore(row) > -Infinity);
     const scores = (row: QuotedPriceLine) => [
-      nearest(row.customers ?? [], before, localAfter),
-      nearestSpec(row.specifications ?? [], specSegment, specAfter),
+      useClauseCustomer ? clauseCustomerScore(row) : nearest(row.customers ?? [], before, localAfter),
+      useClauseSpec ? clauseSpecScore(row) : nearestSpec(row.specifications ?? [], specSegment, specAfter),
     ];
     const [customer, spec] = scores(line);
     if (sameProduct.some(row => {

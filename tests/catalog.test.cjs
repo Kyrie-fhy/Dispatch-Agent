@@ -1141,3 +1141,33 @@ test('7.4-fix R5-P0-5 quotedLinePrices rejects order total labels (总共需要/
     assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价报价应正常放行: ${source}`);
   }
 });
+
+test('7.4-fix R6-P0-3 quotedLinePrices prefers current comma clause for leading quotes before specs and customers', () => {
+  const row500g = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const row1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const row1500g = { products: ['春卷'], customers: ['甲店'], specifications: ['1500g'], unit: '袋' };
+  const yiRoll = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋' };
+
+  // 1. 报价写在规格前（同逗号子句内）：前句 500g 不得跨逗号抢走后句 1kg / 1500g 的前置报价
+  const lead1kg = '甲店春卷500g 1袋，60元一袋的1公斤要2袋';
+  assert.deepEqual(quotedLinePrices(lead1kg, row500g, [row500g, row1kg]), []);
+  assert.deepEqual(quotedLinePrices(lead1kg, row1kg, [row500g, row1kg]), [6000]);
+
+  const lead1500g = '甲店春卷500g 1袋，60元一袋的1500g要2袋';
+  assert.deepEqual(quotedLinePrices(lead1500g, row500g, [row500g, row1500g]), []);
+  assert.deepEqual(quotedLinePrices(lead1500g, row1500g, [row500g, row1500g]), [6000]);
+
+  // 2. 报价写在客户名前（同逗号子句内）：甲店不得跨逗号抢走乙店的前置报价
+  const leadCustomer = '甲店春卷500g 1袋，60元一袋的乙店春卷要2袋';
+  assert.deepEqual(quotedLinePrices(leadCustomer, row500g, [row500g, yiRoll]), []);
+  assert.deepEqual(quotedLinePrices(leadCustomer, yiRoll, [row500g, yiRoll]), [6000]);
+
+  // 3. 正向不回退：逗号后置报价正常归属紧邻前句规格
+  const trailingFirst = '甲店春卷500g 1袋，每袋60元，春卷1公斤 2袋';
+  assert.deepEqual(quotedLinePrices(trailingFirst, row500g, [row500g, row1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(trailingFirst, row1kg, [row500g, row1kg]), []);
+
+  const trailingSecond = '甲店春卷500g 1袋，春卷1公斤 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(trailingSecond, row500g, [row500g, row1kg]), []);
+  assert.deepEqual(quotedLinePrices(trailingSecond, row1kg, [row500g, row1kg]), [6000]);
+});

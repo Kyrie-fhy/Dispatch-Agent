@@ -201,6 +201,11 @@ export class DraftStore {
           if (!prior && item.sourceMaterialId && allowedMaterials.has(item.sourceMaterialId)) {
             nextItem.sourceMaterialId = item.sourceMaterialId;
           }
+          // 撤销删除恢复无价行时保留未核验单位拦截态，防止先删再撤销后选店套用熟客价。
+          if (!prior && nullablePrice(nextItem.price) === null && isUngroundedUnitMismatch(item)) {
+            nextItem.catalogStatus = item.catalogStatus;
+            nextItem.priceHint = item.priceHint;
+          }
           return nextItem;
         });
         const keptConflicts = reconcilePendingConflicts({ ...fields, items }, priorCustomer);
@@ -249,7 +254,8 @@ export class DraftStore {
       const requery = customers.flatMap(customer => customer.items.flatMap((item, index) => {
         const prior = oldLines.get(item.id);
         if (!prior) {
-          return repriceSet.has(item.id) && nullablePrice(item.price) === null ? [{ customer, index, autoLinked: false }] : [];
+          return repriceSet.has(item.id) && nullablePrice(item.price) === null && !isUngroundedUnitMismatch(item)
+            ? [{ customer, index, autoLinked: false }] : [];
         }
         if (itemIdentityChanged(item, prior.item) && nullablePrice(item.price) === null) {
           return [{ customer, index, autoLinked: false }];

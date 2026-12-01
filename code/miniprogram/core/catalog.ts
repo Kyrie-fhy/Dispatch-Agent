@@ -647,6 +647,14 @@ export function disambiguateCatalogMatch(item: MatchFields, match: CatalogMatch,
       const tier = unitTier(unit);
       if (tier === 'exact') return match;
       pool = pool.filter(variant => unitTier(variant.unit) === tier);
+      if (tier === 'piece') {
+        // 散件层同义单位互通要求单品在售散件规格唯一；同一商品有多条散件规格（如袋+盒）时不得借熟客消歧绕过。
+        const pieceCountByProduct = new Map<string, number>();
+        for (const variant of pool) {
+          pieceCountByProduct.set(variant.productId, (pieceCountByProduct.get(variant.productId) ?? 0) + 1);
+        }
+        pool = pool.filter(variant => pieceCountByProduct.get(variant.productId) === 1);
+      }
     }
   }
   if (!pool.length) return match;

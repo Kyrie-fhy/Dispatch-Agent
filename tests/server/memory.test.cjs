@@ -1123,4 +1123,126 @@ test('7.4-fix R1-P0-3 protects ungrounded unit_mismatch across DraftStore.save a
   assert.equal(roll2.priceSource, null);
   assert.equal(roll2.catalogStatus, 'unit_mismatch');
   assert.match(roll2.priceHint, /原话未提到该计价单位/);
+
+  // 路径 3（R2-P0-5）：左滑删除未核验 unit_mismatch 行并撤销恢复后，再关联熟客「甲店」同样严禁洗白套价
+  await stores.drafts.clear(accountId, afterChoice.id, { ...command(), revision: afterChoice.revision });
+  const path3 = await runUngroundedRoll();
+  const deleted = await stores.drafts.save(accountId, readSaveDraft(path3.draft.id, {
+    ...command(),
+    revision: path3.draft.revision,
+    customers: [{ id: 'empty-placeholder', customer: '', items: [{ id: 'empty-l', product: '', brand: '', specification: '', unit: '箱', quantity: '', price: null }] }],
+  }));
+  const restored = await stores.drafts.save(accountId, readSaveDraft(deleted.id, {
+    ...command(),
+    revision: deleted.revision,
+    customers: [{ id: path3.customer.id, customer: '', items: [{ ...path3.roll }] }],
+  }));
+  const restoredRoll = restored.customers[0].items.find(item => item.id === path3.roll.id);
+  assert.equal(restoredRoll.catalogStatus, 'unit_mismatch', '撤销删除必须保留未核验单位拦截状态');
+  assert.match(restoredRoll.priceHint, /原话未提到该计价单位/);
+  const chosenAfterUndo = await stores.memory.chooseDraftCustomer(accountId, {
+    ...command(),
+    draftId: restored.id,
+    revision: restored.revision,
+    draftCustomerId: path3.customer.id,
+    choice: 'existing',
+    customerId: jiaId,
+    remember: false,
+  });
+  assert.equal(chosenAfterUndo.priceUpdates, undefined, '撤销恢复后选店不得洗白套用熟客价');
+  const afterUndoLink = (await stores.trips.workspace(accountId)).draft;
+  const roll3 = afterUndoLink.customers[0].items.find(item => item.id === path3.roll.id);
+  assert.equal(roll3.price, null);
+  assert.equal(roll3.catalogStatus, 'unit_mismatch');
+  assert.match(roll3.priceHint, /原话未提到该计价单位/);
+});
+
+test('7.4-fix R2-P0-4 protects ungrounded ambiguous multi-variant lines across DraftStore.save and chooseDraftCustomer', { timeout: 30_000 }, async t => {
+  const stores = await isolatedDatabase(t);
+  const accountId = await login(stores, 'a');
+  const catalog = new CatalogStore(stores.db);
+  await catalog.importCsv('dev:a', exportCatalogCsv([
+    {
+      productCode: 'R2P04A', variantCode: '1', category: '冻品', product: '春卷', brand: '安井',
+      packaging: '500g', flavorOrGrade: null, specification: '500g', unit: '袋',
+      priceCents: 600, status: 'active', aliases: [],
+    },
+    {
+      productCode: 'R2P04B', variantCode: '1', category: '冻品', product: '春卷', brand: '海欣',
+      packaging: '5kg', flavorOrGrade: null, specification: '5kg', unit: '箱',
+      priceCents: 6000, status: 'active', aliases: [],
+    },
+  ]));
+  const bagVariant = (await catalog.search(accountId, '春卷')).variants.find(v => v.unit === '袋');
+  const { sheets: [sheet] } = await issue(stores, accountId, [freshCustomer('seed-jia-2', '甲店', '60')]);
+  const jiaId = sheet.partyId;
+  await stores.memory.upsertCustomerPrice(accountId, jiaId, {
+    ...command(), catalogVariantId: bagVariant.variantId, unitPriceCents: 500,
+  });
+
+  const runAmbiguousUngrounded = async () => {
+    const agentModel = async () => ({
+      role: 'assistant',
+      content: null,
+      tool_calls: [{
+        id: 'tc-ambig-roll',
+        type: 'function',
+        function: {
+          name: 'edit_draft',
+          arguments: JSON.stringify({
+            operations: [{ action: 'add', customer: '', product: '春卷', brand: '', specification: '', quantity: '1', unit: '袋' }],
+          }),
+        },
+      }],
+    });
+    const intentModel = async () => ({ draft: true, preview: false, query: false, answering: false });
+    const runtime = new AgentRuntime(stores.pool, stores.trips, new TextOrders(stores.pool), agentModel, intentModel);
+    const current = (await stores.trips.workspace(accountId)).draft;
+    const { turnId } = await runtime.submit(accountId, readTurnInput({
+      draftId: current.id, revision: current.revision, requestId: randomUUID(), text: '春卷 1 件',
+    }), async () => {});
+    for (let i = 0; i < 200; i++) {
+      const turn = (await runtime.store.conversation(accountId)).turns.find(candidate => candidate.id === turnId);
+      if (turn && turn.status !== 'running') break;
+      await pause(25);
+    }
+    const after = (await stores.trips.workspace(accountId)).draft;
+    const target = after.customers.find(entry => entry.items.some(item => item.product === '春卷'));
+    const roll = target.items.find(item => item.product === '春卷');
+    assert.equal(roll.catalogStatus, 'ambiguous');
+    assert.equal(roll.price, null);
+    assert.match(roll.priceHint, /原话未提到该计价单位/);
+    return { draft: after, customer: target, roll };
+  };
+
+  // 路径 1：PUT /v1/drafts/:id 补店名「甲店」-> 不得借同名多款消歧套入 ¥5 袋装熟客价
+  const p1 = await runAmbiguousUngrounded();
+  const renamed = await stores.drafts.save(accountId, readSaveDraft(p1.draft.id, {
+    ...command(),
+    revision: p1.draft.revision,
+    customers: p1.draft.customers.map(entry => entry.id === p1.customer.id ? { ...entry, customer: '甲店' } : entry),
+  }));
+  const roll1 = renamed.customers.find(entry => entry.id === p1.customer.id).items.find(item => item.id === p1.roll.id);
+  assert.equal(roll1.price, null);
+  assert.equal(roll1.priceSource, null);
+  assert.match(roll1.priceHint, /原话未提到该计价单位/);
+
+  // 路径 2：POST /v1/agent/customer-choice 关联「甲店」-> 同样不得套入 ¥5 熟客价
+  await stores.drafts.clear(accountId, renamed.id, { ...command(), revision: renamed.revision });
+  const p2 = await runAmbiguousUngrounded();
+  const chosen = await stores.memory.chooseDraftCustomer(accountId, {
+    ...command(),
+    draftId: p2.draft.id,
+    revision: p2.draft.revision,
+    draftCustomerId: p2.customer.id,
+    choice: 'existing',
+    customerId: jiaId,
+    remember: false,
+  });
+  assert.equal(chosen.priceUpdates, undefined);
+  const afterChoice = (await stores.trips.workspace(accountId)).draft;
+  const roll2 = afterChoice.customers.find(entry => entry.id === p2.customer.id).items.find(item => item.id === p2.roll.id);
+  assert.equal(roll2.price, null);
+  assert.equal(roll2.priceSource, null);
+  assert.match(roll2.priceHint, /原话未提到该计价单位/);
 });

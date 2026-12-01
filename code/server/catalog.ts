@@ -47,7 +47,7 @@ export const UNGROUNDED_UNIT_HINT = '原话未提到该计价单位，请核对�
 export function isUngroundedUnitMismatch(
   item: Pick<ItemInput, 'catalogStatus' | 'catalogVariantId' | 'priceHint'>,
 ): boolean {
-  return item.catalogStatus === 'unit_mismatch'
+  return (item.catalogStatus === 'unit_mismatch' || item.catalogStatus === 'ambiguous')
     && !item.catalogVariantId
     && Boolean(item.priceHint?.includes(UNGROUNDED_UNIT_HINT));
 }
@@ -132,18 +132,113 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function splitSourceClauses(rawSource: string): string[] {
-  return rawSource.split(/[，,、。；;\n！？!?]+/).map(part => part.trim()).filter(Boolean);
+function matchingProductClauses(
+  rawSource: string,
+  productMentions: readonly string[],
+  otherMentions: readonly string[] = [],
+  qualifiedSelfMentions: readonly string[] = [],
+): string[] {
+  const sentences = rawSource.split(/[。；;\n！？!?]+/).map(part => part.trim()).filter(Boolean);
+  const selfTerms = [...new Set(productMentions.map(catalogKey).filter(Boolean))];
+  const qualifiedTerms = [...new Set(qualifiedSelfMentions.map(catalogKey).filter(Boolean))];
+  const otherTerms = [...new Set(otherMentions.map(catalogKey).filter(Boolean))];
+  const allKnownTerms = [...new Set([...selfTerms, ...otherTerms])];
+  if (!selfTerms.length) return [];
+
+  const collect = (targetTerms: readonly string[]) => {
+    const results: string[] = [];
+    for (const sentence of sentences) {
+      const clauses = sentence.split(/[，,、]+/).map(part => part.trim()).filter(Boolean);
+      for (let i = 0; i < clauses.length; i++) {
+        const key = catalogKey(clauses[i]);
+        if (!targetTerms.some(term => key.includes(term))) continue;
+        // 同一句内紧随其后、未提及任何货品名的逗号续句（如「，3箱每箱80元，再要同款3袋每袋20元」）归属本货品作用域。
+        const group = [clauses[i]];
+        for (let j = i + 1; j < clauses.length; j++) {
+          const nextKey = catalogKey(clauses[j]);
+          if (allKnownTerms.some(term => nextKey.includes(term))) break;
+          group.push(clauses[j]);
+        }
+        results.push(narrowClauseForItem(group.join('，'), productMentions, otherMentions, qualifiedSelfMentions));
+      }
+    }
+    return results;
+  };
+
+  if (qualifiedTerms.length) {
+    const qualifiedHits = collect(qualifiedTerms);
+    if (qualifiedHits.length) return qualifiedHits;
+  }
+  return collect(selfTerms);
 }
 
-function matchingProductClauses(rawSource: string, productMentions: readonly string[]): string[] {
-  const clauses = splitSourceClauses(rawSource);
-  const terms = [...new Set(productMentions.map(catalogKey).filter(Boolean))];
-  if (!terms.length) return [];
-  return clauses.filter(clause => {
-    const key = catalogKey(clause);
-    return terms.some(term => key.includes(term));
-  });
+function findMentionSpans(text: string, terms: readonly string[]): { start: number; end: number }[] {
+  const lower = text.normalize('NFKC').toLowerCase();
+  const unique = [...new Set(terms.map(term => term.normalize('NFKC').trim().toLowerCase()).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  const spans: { start: number; end: number }[] = [];
+  for (const term of unique) {
+    let from = 0;
+    while (from < lower.length) {
+      const at = lower.indexOf(term, from);
+      if (at < 0) break;
+      spans.push({ start: at, end: at + term.length });
+      from = at + term.length;
+    }
+  }
+  spans.sort((a, b) => a.start - b.start || b.end - a.end);
+  const kept: { start: number; end: number }[] = [];
+  for (const span of spans) {
+    if (kept.some(prev => span.start >= prev.start && span.end <= prev.end)) continue;
+    kept.push(span);
+  }
+  return kept;
+}
+
+function narrowClauseForItem(
+  clause: string,
+  selfMentions: readonly string[],
+  otherMentions: readonly string[],
+  qualifiedSelfMentions: readonly string[] = [],
+): string {
+  if (!otherMentions.length) return clause;
+  const qualifiedSpans = qualifiedSelfMentions.length ? findMentionSpans(clause, qualifiedSelfMentions) : [];
+  const selfSpans = qualifiedSpans.length ? qualifiedSpans : findMentionSpans(clause, selfMentions);
+  if (!selfSpans.length) return clause;
+  const otherSpans = findMentionSpans(clause, otherMentions).filter(other =>
+    !selfSpans.some(self => other.start < self.end && self.start < other.end));
+  if (!otherSpans.length) return clause;
+
+  const hasQtyUnit = (segment: string) =>
+    explicitSalesUnitPattern.test(segment) || explicitWeightUnitPattern.test(segment);
+
+  const slices: string[] = [];
+  for (const self of selfSpans) {
+    const prevOther = [...otherSpans].reverse().find(other => other.end <= self.start);
+    const nextOther = otherSpans.find(other => other.start >= self.end);
+    const leftBound = prevOther ? prevOther.end : 0;
+    const rightBound = nextOther ? nextOther.start : clause.length;
+    const beforeSelf = clause.slice(leftBound, self.start);
+    const afterSelf = clause.slice(self.end, rightBound);
+    let sliceStart = leftBound;
+    let sliceEnd = rightBound;
+    if (nextOther) {
+      const afterNextEnd = otherSpans.find(other => other.start >= nextOther.end)?.start ?? clause.length;
+      const afterNext = clause.slice(nextOther.end, afterNextEnd);
+      if (hasQtyUnit(beforeSelf) || (!hasQtyUnit(afterNext) && hasQtyUnit(afterSelf))) {
+        sliceEnd = self.end;
+      }
+    }
+    if (prevOther) {
+      const prevLeft = [...otherSpans].reverse().find(other => other.end <= prevOther.start)?.end ?? 0;
+      const beforePrev = clause.slice(prevLeft, prevOther.start);
+      if (!hasQtyUnit(beforePrev) && hasQtyUnit(afterSelf)) {
+        sliceStart = self.start;
+      }
+    }
+    slices.push(clause.slice(sliceStart, sliceEnd));
+  }
+  return slices.join(' ');
 }
 
 function stripNonQuantityUnitContexts(scope: string, specText: string, unitAlternation: string): string {
@@ -211,13 +306,18 @@ function extractScopeUnits(scopes: readonly string[], specText: string, unitKey:
     }
   }
 
+  // 当分句已有其他售卖单位（如「1 包 6 块」「2 箱 80 块」）且当前计价单位非「块」时，把「块」识别为口语金额词而非计数单位。
+  if (unitKey !== '块' && salesFound.has('块') && salesFound.size > 1) {
+    salesFound.delete('块');
+  }
   // 分句中已有明确售卖单位（如「2箱鱼丸1kg」）时，未入规格的重量词视为包装重，不误作计价单位。
   if (salesFound.size && !weightUnitsSet.has(unitKey)) return [...salesFound];
   return [...new Set([...salesFound, ...weightFound])];
 }
 
-function sourceMentionsExplicitUnit(rawSource: string, productMentions: readonly string[], specText: string, singleItem: boolean) {
-  const matched = matchingProductClauses(rawSource, productMentions);
+function sourceMentionsExplicitUnit(rawSource: string, productMentions: readonly string[], specText: string, singleItem: boolean,
+  otherMentions: readonly string[] = [], qualifiedSelfMentions: readonly string[] = []) {
+  const matched = matchingProductClauses(rawSource, productMentions, otherMentions, qualifiedSelfMentions);
   const scopes = matched.length ? matched : singleItem ? [rawSource] : [];
   const escapedSpec = escapeRegExp(specText.trim());
   return scopes.some(scope => {
@@ -228,8 +328,49 @@ function sourceMentionsExplicitUnit(rawSource: string, productMentions: readonly
   });
 }
 
+function evaluateUnitGrounding(
+  item: ItemInput,
+  previous: ItemInput | undefined,
+  rawSource: string,
+  productMentions: readonly string[],
+  specText: string,
+  singleItem: boolean,
+  otherMentions: readonly string[] = [],
+  qualifiedSelfMentions: readonly string[] = [],
+) {
+  const matchedScopes = matchingProductClauses(rawSource, productMentions, otherMentions, qualifiedSelfMentions);
+  const unitKey = catalogKey(item.unit);
+  const priorUnitValid = Boolean(previous && item.unit === previous.unit && !isUngroundedUnitMismatch(previous));
+  const matchedUnits = unitKey ? extractScopeUnits(matchedScopes, specText, unitKey) : [];
+  const scopeUnits = !unitKey ? []
+    : matchedUnits.length ? matchedUnits
+      : singleItem ? extractScopeUnits([rawSource], specText, unitKey) : [];
+  const literalUnitGrounded = !unitKey || priorUnitValid || scopeUnits.some(unit =>
+    unit === unitKey || (weightUnitsSet.has(unit) && weightUnitsSet.has(unitKey)));
+  const crossTierUnits = !unitKey || literalUnitGrounded
+    ? []
+    : scopeUnits.filter(unit => !sameUnitTier(unit, unitKey));
+  const sameTierUnits = !unitKey || literalUnitGrounded || crossTierUnits.length > 0
+    ? []
+    : scopeUnits.filter(unit => unit !== unitKey && sameUnitTier(unit, unitKey));
+  const groundedUnits = !unitKey
+    ? []
+    : literalUnitGrounded
+      ? scopeUnits.filter(unit => unit !== unitKey && sameUnitTier(unit, unitKey))
+      : sameTierUnits.length === 1
+        ? sameTierUnits
+        : [];
+  const unitGrounded = !unitKey || literalUnitGrounded || (crossTierUnits.length === 0 && sameTierUnits.length === 1);
+  // 模型提前归一单位时（字面未出现、仅命中唯一同层原报单位），用原话实报单位送入查表，由 matchSynonymUnit 校验散件唯一性。
+  const effectiveUnit = !literalUnitGrounded && unitGrounded && sameTierUnits.length === 1
+    ? sameTierUnits[0]
+    : item.unit;
+  return { unitGrounded, groundedUnits, effectiveUnit };
+}
+
 function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined, source: string,
-  catalog: readonly CatalogVariant[], mention: ReturnType<typeof pinyinMentions>, rawSource: string, singleItem: boolean) {
+  catalog: readonly CatalogVariant[], mention: ReturnType<typeof pinyinMentions>, rawSource: string, singleItem: boolean,
+  otherMentions: readonly string[] = []) {
   const brand = catalogKey(item.brand);
   const specification = catalogKey(normalizeCatalogSpec(item.specification));
   const productName = catalogKey(item.product);
@@ -296,36 +437,17 @@ function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined
       return found ? [alias, found] : [];
     });
   const productMentions = [product, spokenProduct ?? '', spokenBrandProduct ?? '', previous?.product ?? '', ...catalogAliasMentions];
-  const matchedScopes = matchingProductClauses(rawSource, productMentions);
-
+  const qualifiedSelfMentions = [
+    hasBrand && item.brand && product ? `${item.brand}${product}` : '',
+    hasBrand && item.brand && product ? `${item.brand} ${product}` : '',
+    spokenBrandProduct ?? '',
+  ].filter(Boolean);
   const unitKey = catalogKey(item.unit);
-  const priorUnitValid = Boolean(previous && item.unit === previous.unit && !isUngroundedUnitMismatch(previous));
-  const matchedUnits = unitKey ? extractScopeUnits(matchedScopes, nextSpecification, unitKey) : [];
-  const scopeUnits = !unitKey ? []
-    : matchedUnits.length ? matchedUnits
-      : singleItem ? extractScopeUnits([rawSource], nextSpecification, unitKey) : [];
-  const literalUnitGrounded = !unitKey || priorUnitValid || scopeUnits.some(unit =>
-    unit === unitKey || (weightUnitsSet.has(unit) && weightUnitsSet.has(unitKey)));
-  const crossTierUnits = !unitKey || literalUnitGrounded
-    ? []
-    : scopeUnits.filter(unit => !sameUnitTier(unit, unitKey));
-  const sameTierUnits = !unitKey || literalUnitGrounded || crossTierUnits.length > 0
-    ? []
-    : scopeUnits.filter(unit => unit !== unitKey && sameUnitTier(unit, unitKey));
-  const groundedUnits = !unitKey
-    ? []
-    : literalUnitGrounded
-      ? scopeUnits.filter(unit => unit !== unitKey && sameUnitTier(unit, unitKey))
-      : sameTierUnits.length === 1
-        ? sameTierUnits
-        : [];
-  const unitGrounded = !unitKey || literalUnitGrounded || (crossTierUnits.length === 0 && sameTierUnits.length === 1);
-  // 模型提前归一单位时（字面未出现、仅命中唯一同层原报单位），用原话实报单位送入查表，由 matchSynonymUnit 校验散件唯一性。
-  const effectiveUnit = !literalUnitGrounded && unitGrounded && sameTierUnits.length === 1
-    ? sameTierUnits[0]
-    : item.unit;
+  const { unitGrounded, groundedUnits, effectiveUnit } = evaluateUnitGrounding(
+    item, previous, rawSource, productMentions, nextSpecification, singleItem, otherMentions, qualifiedSelfMentions,
+  );
   const omittedSpokenUnit = !unitKey && (!(previous?.product.trim()) || item.unit !== previous.unit)
-    && sourceMentionsExplicitUnit(rawSource, productMentions, nextSpecification, singleItem);
+    && sourceMentionsExplicitUnit(rawSource, productMentions, nextSpecification, singleItem, otherMentions, qualifiedSelfMentions);
   return {
     item: { ...item, product, brand: hasBrand ? item.brand : '', specification: hasSpec ? nextSpecification : '', unit: effectiveUnit },
     unitGrounded, groundedUnits, omittedSpokenUnit, spokenProduct, spokenBrandProduct,
@@ -390,12 +512,36 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       }));
       const quotes = allTargets.map(row => row.quote);
       const quoteByItem = new Map(allTargets.map(row => [row.item, row.quote]));
+      const rawNormalized = normalizeCatalogSpec(sourceText);
+      const normalizedKey = catalogKey(rawNormalized);
+      const noCatalogMention = pinyinMentions(normalizedKey);
+      const singleNoCatalogItem = changed.length === 1;
+      const peerTermsFor = (target: ItemInput) => changed
+        .filter(row => row.item !== target)
+        .flatMap(row => {
+          const prior = previously.get(row.item.id)?.item;
+          const spoken = noCatalogMention(catalogKey(row.item.product));
+          return [
+            row.item.brand && row.item.product ? `${row.item.brand}${row.item.product}` : '',
+            row.item.product, spoken ?? '', prior?.product ?? '',
+          ].filter(Boolean);
+        });
       for (const { customer, item, index } of freshTextPriced) {
         const incomingPrice = nullablePrice(item.price)!;
         const previous = previously.get(item.id)?.item;
-        const quote = quoteByItem.get(item);
-        const quoted = quote ? quotedLinePrices(sourceText, quote, quotes) : [];
-        const purePriceReply = Boolean(previous && nullablePrice(previous.price) === null
+        const spokenProd = noCatalogMention(catalogKey(item.product));
+        const selfMentions = [item.product, spokenProd ?? '', previous?.product ?? ''].filter(Boolean);
+        const qualifiedSelf = item.brand && item.product ? [`${item.brand}${item.product}`, `${item.brand} ${item.product}`] : [];
+        const { unitGrounded, groundedUnits } = evaluateUnitGrounding(
+          item, previous, rawNormalized, selfMentions, normalizeCatalogSpec(item.specification),
+          singleNoCatalogItem, peerTermsFor(item), qualifiedSelf,
+        );
+        const baseQuote = quoteByItem.get(item);
+        const quote = baseQuote && unitGrounded && groundedUnits.length
+          ? { ...baseQuote, units: [...new Set([baseQuote.unit, ...groundedUnits].filter(Boolean))] }
+          : baseQuote;
+        const quoted = quote && unitGrounded ? quotedLinePrices(sourceText, quote, quotes) : [];
+        const purePriceReply = Boolean(unitGrounded && previous && nullablePrice(previous.price) === null
           && changed.length === 1 && !itemIdentityChanged(item, previous) && isPurePriceReply(sourceText, incomingPrice));
         if (quoted.includes(yuanToCents(incomingPrice)) || purePriceReply) {
           customer.items[index] = { ...item, priceSource: 'spoken' };
@@ -404,14 +550,17 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         const protectPrevious = previous && !itemIdentityChanged(item, previous)
           && (previous.priceSource == null || previous.priceSource === 'manual' || previous.priceSource === 'spoken');
         customer.items[index] = { ...item, price: protectPrevious ? previous.price : null,
-          priceSource: protectPrevious ? previous.priceSource : null };
+          priceSource: protectPrevious ? previous.priceSource : null,
+          ...(!unitGrounded && !protectPrevious ? { catalogStatus: 'unit_mismatch' as const, priceHint: UNGROUNDED_UNIT_HINT } : {}) };
         if (!protectPrevious) {
           const target = `${customer.customer} ${item.product}`.trim();
           decisions.push({
             ruleId: 'catalog.ungrounded_text_price_cleared',
             decision: 'block',
             layer: 'catalog',
-            reason: `原话未明确报出单价 ¥${incomingPrice}，已留空待补`,
+            reason: !unitGrounded
+              ? `${UNGROUNDED_UNIT_HINT}，已清空单价 ¥${incomingPrice}`
+              : `原话未明确报出单价 ¥${incomingPrice}，已留空待补`,
             ...(target ? { target } : {}),
           });
         }
@@ -434,11 +583,32 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
     for (const match of hint?.matchAll(/原报「([^」]+)」已按「([^」]+)」匹配/g) ?? []) units.push(match[1], match[2]);
     return units;
   };
+  const changedMentions = new Map(changed.map(({ item }) => {
+    const previous = previously.get(item.id)?.item;
+    const spoken = mention ? mention(catalogKey(item.product)) : undefined;
+    const productKey = catalogKey(item.product);
+    const aliasTerms = mention ? variants
+      .filter(variant => catalogKey(variant.product) === productKey)
+      .flatMap(variant => variant.aliases)
+      .flatMap(alias => {
+        const found = mention(catalogKey(alias));
+        return found ? [alias, found] : [];
+      }) : [];
+    const terms = [
+      item.brand && item.product ? `${item.brand}${item.product}` : '',
+      item.brand && item.product ? `${item.brand} ${item.product}` : '',
+      item.product, spoken ?? '', previous?.product ?? '', ...aliasTerms,
+    ].filter(Boolean);
+    return [item, terms] as const;
+  }));
   const targets = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim() || changedItems.has(item)).map(item => {
     const previous = previously.get(item.id);
     const aliases = directory?.aliases.filter(alias => alias.customerId === customer.partyId) ?? [];
+    const otherMentions = changedItems.has(item)
+      ? changed.filter(row => row.item !== item).flatMap(row => changedMentions.get(row.item) ?? [])
+      : [];
     const grounded = normalizedSource !== undefined && rawNormalizedSource !== undefined && mention && changedItems.has(item)
-      ? groundedCatalogDetails(item, previous?.item, normalizedSource, variants, mention, rawNormalizedSource, singleChangedItem)
+      ? groundedCatalogDetails(item, previous?.item, normalizedSource, variants, mention, rawNormalizedSource, singleChangedItem, otherMentions)
       : { item, unitGrounded: true, groundedUnits: [] as string[], omittedSpokenUnit: false, spokenProduct: undefined, spokenBrandProduct: undefined };
     const input = grounded.item;
     const strippedDetail = changedItems.has(item) && (input.product !== item.product
@@ -453,7 +623,9 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
           hint: UNGROUNDED_UNIT_HINT }
         : rawMatch.status === 'unit_mismatch'
           ? { ...rawMatch, hint: UNGROUNDED_UNIT_HINT }
-          : rawMatch
+          : rawMatch.status === 'ambiguous'
+            ? { ...rawMatch, hint: [UNGROUNDED_UNIT_HINT, rawMatch.hint].filter(Boolean).join(' · ') }
+            : rawMatch
       : rawMatch;
     const matchedVariants = 'variant' in match ? [match.variant] : match.candidates;
     // 同层单位归一后，原话里按原报单位或库内等价单位报的价都算这一行，绝不放行跨层或未核验单位报价。

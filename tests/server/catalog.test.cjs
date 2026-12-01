@@ -1877,3 +1877,65 @@ test('7.4-fix R1-P0-2 routes early-normalized model units through matchSynonymUn
   assert.deepEqual([matched.unit, matched.price, matched.priceSource, matched.catalogStatus],
     ['袋', '6.00', 'catalog', 'active']);
 });
+
+test('7.4-fix Round-2 regressions: space-separated items, no-catalog cross-tier quote, same-product multi-piece disambiguation, and oral kuai price', async () => {
+  const client = { query: async () => ({ rows: [] }) };
+
+  // R2-P0-1: 空格分隔多货品「甲店春卷 1 件 鱼丸 2 袋」与前缀写法「甲店 1 件春卷 2 袋鱼丸」，春卷绝不能借鱼丸的「袋」套袋价
+  const twoProductCatalog = variants([
+    ['R2A', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R2B', '1', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '袋', '10', '在售', '已核实', ''],
+  ]);
+  for (const source of ['甲店春卷 1 件 鱼丸 2 袋', '甲店 1 件春卷 2 袋鱼丸']) {
+    const spaceDraft = draftWith(
+      item('春卷', { id: 'sp-roll', unit: '袋', quantity: '1' }),
+      item('鱼丸', { id: 'sp-ball', unit: '袋', quantity: '2' }),
+    );
+    await applyCatalogToDraft(client, 'account', spaceDraft, draftWith(), twoProductCatalog, source);
+    const [roll, ball] = state(spaceDraft);
+    assert.deepEqual([roll.price, roll.priceSource, roll.catalogStatus], [null, null, 'unit_mismatch'], source);
+    assert.match(roll.priceHint, /原话未提到该计价单位/, source);
+    assert.deepEqual([ball.unit, ball.price, ball.priceSource, ball.catalogStatus], ['袋', '10.00', 'catalog', 'active'], source);
+  }
+
+  // R2-P0-2: 无货品库、无熟客价账号「甲店春卷 1 件，每包 6 元」，模型输出 1 包、单价 6 -> 必须清空单价并拦截
+  const noCatalogDraft = draftWith(item('春卷', { unit: '包', quantity: '1', price: '6' }));
+  const noCatalogResult = await applyCatalogToDraft(client, 'account', noCatalogDraft, draftWith(), [], '甲店春卷 1 件，每包 6 元');
+  const [noCatRow] = state(noCatalogDraft);
+  assert.deepEqual([noCatRow.price, noCatRow.priceSource, noCatRow.catalogStatus], [null, null, 'unit_mismatch']);
+  assert.match(noCatRow.priceHint, /原话未提到该计价单位/);
+  assert.ok(noCatalogResult.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'));
+
+  // R2-P0-3: 同一鱼丸货品同时有原味袋装 ¥6 与香菇盒装 ¥12，甲店仅存袋装熟客价 ¥5；报「甲店鱼丸 1 个」模型吐「1 袋」-> 熟客消歧不得绕过散件唯一性
+  const multiFlavorPieceCatalog = variants([
+    ['R2C', '1', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '原味', '袋', '6', '在售', '已核实', ''],
+    ['R2C', '2', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '香菇', '盒', '12', '在售', '已核实', ''],
+  ]);
+  const regularBagClient = { async query(sql) {
+    if (!sql.includes('dispatch.customer_prices')) return { rows: [] };
+    return { rows: [{ ...customerPriceKey(multiFlavorPieceCatalog[0]), customerId: 'party-jia',
+      catalogVariantId: multiFlavorPieceCatalog[0].variantId, priceCents: '500', updatedAt: new Date('2026-01-01') }] };
+  } };
+  const disambigBlocked = draftWith(item('鱼丸', { unit: '袋', quantity: '1' }));
+  disambigBlocked.customers[0].partyId = 'party-jia';
+  await applyCatalogToDraft(regularBagClient, 'account', disambigBlocked, draftWith(), multiFlavorPieceCatalog, '甲店鱼丸 1 个');
+  const [blockedBall] = state(disambigBlocked);
+  assert.deepEqual([blockedBall.unit, blockedBall.price, blockedBall.priceSource, blockedBall.catalogStatus],
+    ['个', null, null, 'ambiguous']);
+
+  // 正向对照：原话明确说「甲店鱼丸 1 袋」-> 走精确单位，正常带出原味袋装熟客价 ¥5
+  const disambigExact = draftWith(item('鱼丸', { unit: '袋', quantity: '1' }));
+  disambigExact.customers[0].partyId = 'party-jia';
+  await applyCatalogToDraft(regularBagClient, 'account', disambigExact, draftWith(), multiFlavorPieceCatalog, '甲店鱼丸 1 袋');
+  const [exactBall] = state(disambigExact);
+  assert.deepEqual([exactBall.unit, exactBall.price, exactBall.priceSource, exactBall.catalogStatus],
+    ['袋', '5.00', 'customer_price', 'active']);
+
+  // R2-P1: 口语报价「甲店春卷 1 包 6 块」中的「块」是金额词不是计数单位，合法报价必须保留
+  const oralKuai = draftWith(item('春卷', { unit: '袋', quantity: '1', price: '6' }));
+  await applyCatalogToDraft(client, 'account', oralKuai, draftWith(), twoProductCatalog, '甲店春卷 1 包 6 块');
+  const [kuaiRow] = state(oralKuai);
+  assert.deepEqual([kuaiRow.unit, kuaiRow.price, kuaiRow.priceSource, kuaiRow.catalogStatus],
+    ['袋', '6', 'spoken', 'active']);
+  assert.equal(kuaiRow.priceHint, '原报「包」已按「袋」匹配');
+});

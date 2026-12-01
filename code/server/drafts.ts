@@ -148,7 +148,7 @@ export class DraftStore {
       const workspace = await readWorkspace(client, accountId);
       if (workspace.id !== draftId) throw missingDraft();
       if (workspace.currentTripId === draftId) throw new HttpError(409, 'draft_confirmed', '本趟已确认，请开始下一趟');
-      if (workspace.revision !== revision) throw new HttpError(409, 'draft_changed', '草稿已更新，请刷新后重新录音。');
+      if (workspace.revision !== revision) throw new HttpError(409, 'draft_changed', '本趟订单有变动，请刷新后重新录音。');
     });
   }
 
@@ -162,7 +162,7 @@ export class DraftStore {
         throw new HttpError(409, 'draft_confirmed', '本趟已确认，请开始下一趟');
       }
       if (current.revision !== draft.revision) {
-        throw new HttpError(409, 'draft_changed', '草稿已更新，请核对最新版本后再保存');
+        throw new HttpError(409, 'draft_changed', '本趟订单有变动，请核对后再保存');
       }
       const existingIds = draft.customers.flatMap(customer => customer.partyId ? [customer.partyId] : []);
       if (existingIds.length) {
@@ -300,7 +300,7 @@ export class DraftStore {
   async clear(accountId: string, draftId: string, value: unknown): Promise<TripDraft> {
     const body = readCommand(value);
     const { requestId, revision } = body;
-    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
+    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的本趟订单版本');
     return writeAccount(this.pool, accountId, requestId, { action: 'clear-draft', draftId, revision }, async (client, current) => {
       checkDraft(current, draftId, revision);
       const { rowCount } = await client.query(
@@ -328,7 +328,7 @@ export class DraftStore {
   async resolveConflict(accountId: string, draftId: string, conflictId: string, value: unknown): Promise<TripDraft> {
     const body = readCommand(value);
     const { requestId, revision, action } = body;
-    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
+    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的本趟订单版本');
     if (action !== 'replace' && action !== 'add' && action !== 'keep') {
       throw new HttpError(400, 'invalid_conflict_action', '请选择有效的冲突处理方式');
     }

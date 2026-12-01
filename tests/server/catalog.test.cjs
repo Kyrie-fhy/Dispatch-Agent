@@ -1170,11 +1170,11 @@ test('duplicate checks are directional by brand and specification and permit oth
   const onlyConflict = mergeOrder(start, orderOutput([duplicate]), new Set(), source, true);
   assert.equal(onlyConflict.draft, null);
   assert.deepEqual(onlyConflict.issues, [{ code: 'text_needs_review',
-    message: '「甲店 · 水饺」草稿里已有同款，请说明是再加一行还是修改已有数量。' }]);
+    message: '「甲店 · 水饺」订单本里已有同款，请说明是再加一行还是修改已有数量。' }]);
   assert.deepEqual(onlyConflict.conflicts, mixed.conflicts);
   assert.deepEqual(prepareEdits(start, { operations: [duplicate, add('甲店', '馄饨')] }, [],
     '甲店安井水饺一箱，馄饨两箱').questions, [
-    { customer: '甲店', text: '「甲店 · 安井 水饺 500g」草稿里已有同款，需要修改已有数量还是保留原明细？', options: [] },
+    { customer: '甲店', text: '「甲店 · 安井 水饺 500g」订单本里已有同款，需要修改已有数量还是保留原明细？', options: [] },
   ]);
 });
 

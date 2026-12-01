@@ -287,14 +287,14 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
         ruleId: 'edit.duplicate_product_ambiguity',
         decision: 'confirm',
         layer: 'edit',
-        reason: '草稿已有同款货品，需确认修改数量还是保留原明细',
+        reason: '订单本已有同款货品，需确认修改数量还是保留原明细',
         ...(target ? { target } : {}),
       });
       if (operations.length === 1 && originalRow && quantity !== undefined && quantity === Number(conflict.quantity)) {
         questions.push(...quantityQuestion(originalRow, quantity).questions);
       } else {
         questions.push({ customer: conflict.customer,
-          text: `「${conflict.customer} · ${label}」草稿里已有同款，需要修改已有数量还是保留原明细？`, options: [] });
+          text: `「${conflict.customer} · ${label}」订单本里已有同款，需要修改已有数量还是保留原明细？`, options: [] });
       }
     }
   }
@@ -472,7 +472,7 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
   }
   if (added) lines.unshift(`新增 ${added} 行`);
   if (JSON.stringify(next.customers) === JSON.stringify(draft.customers)) {
-    return questions.length ? withDecisions({ questions, conflicts }) : issues('草稿已有相同内容，请核对明细。');
+    return questions.length ? withDecisions({ questions, conflicts }) : issues('本趟订单已有相同内容，请核对明细。');
   }
   if (!lines.length) lines.push('已补充客户或货品信息');
   return withDecisions({ draft: { ...next, revision: draft.revision + 1 }, lines, added,

@@ -26,7 +26,7 @@
     </view>
     <view wx:else class="card account-card">
       <view class="account-title">我的账号</view>
-      <view class="hint">微信登录后同步本账号的录单草稿、正式送货单与熟客档案。</view>
+      <view class="hint">微信登录后同步本账号的本趟订单、正式送货单与熟客档案。</view>
       <button wx:if="{{!revokeFailed}}" class="btn-primary" bindtap="login" disabled="{{busy}}">微信登录</button>
       <button wx:else class="btn-danger-ghost account-btn" bindtap="logout" disabled="{{busy}}">重试退出</button>
     </view>
@@ -38,7 +38,7 @@
         <view class="identity-dot"></view>
         <view class="identity-text">
           <view class="identity-title">{{remarkName || '微信账号已登录'}}</view>
-          <view class="identity-sub">{{remarkName ? '微信账号已登录 · 数据独立同步' : '本账号草稿、正式单与熟客独立同步'}}</view>
+          <view class="identity-sub">{{remarkName ? '微信账号已登录 · 数据独立同步' : '本账号本趟订单、正式单与熟客独立同步'}}</view>
         </view>
       </view>
       <view class="identity-tag">已同步</view>
@@ -117,7 +117,7 @@
     </view>
 
     <view class="action-group">
-      <button wx:if="{{canEditForm}}" class="btn-secondary workspace-btn" bindtap="openWorkspace" disabled="{{busy}}">打开表单手动改草稿</button>
+      <button wx:if="{{canEditForm}}" class="btn-secondary workspace-btn" bindtap="openWorkspace" disabled="{{busy}}">打开表单手动改订单</button>
       <button class="btn-danger-ghost logout-btn" bindtap="logout" disabled="{{busy}}">退出登录</button>
     </view>
   </block>

@@ -29,7 +29,7 @@ export function readable(value: unknown, limit: number): value is string {
 
 function readOrderBasis(value: unknown) {
   const input = readPreviewInput(value);
-  if (!validRevision(input.revision, true)) throw new HttpError(409, 'draft_revision_limit', '草稿已达到修订上限');
+  if (!validRevision(input.revision, true)) throw new HttpError(409, 'draft_revision_limit', '本趟订单修改次数已达上限');
   return input;
 }
 
@@ -251,7 +251,7 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
       const row = targets[Number(op.target) - 1];
       if (isPlaceholder(row.item)) needsReview('请写明客户和货品，先录入一条明细。');
       if (customer && row.customer.customer.trim() && normalized(row.customer.customer) !== normalized(customer)) {
-        needsReview('客户名称与草稿冲突，请手动核对。');
+        needsReview('客户名称与本趟订单冲突，请手动核对。');
       }
       const selected = original[Number(op.target) - 1];
       const alternatives = original.filter(candidate => candidate !== selected && !isPlaceholder(candidate.item));
@@ -263,7 +263,7 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
       }
       if (customer && !row.customer.customer.trim()) {
         if (next.customers.some(entry => entry !== row.customer && normalized(entry.customer) === normalized(customer))) {
-          needsReview('草稿已有同名客户，请手动核对明细归属。');
+          needsReview('订单本里已有同名客户，请手动核对明细归属。');
         }
         row.customer.customer = customer;
         row.customer.partyId = partyChoice(row.customer, customer);
@@ -278,7 +278,7 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
           continue;
         }
         if (existing && normalized(existing) !== normalized(incoming)) {
-          needsReview('这段文字与草稿已填内容冲突，请在对应明细中手动核对。');
+          needsReview('这段文字与本趟订单已填内容冲突，请在对应明细中手动核对。');
         }
         if (!existing) row.item[field] = incoming;
       }
@@ -295,7 +295,7 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
       if (!product && (!image || !fields.quantity)) needsReview(image
         ? '图片中的货品和数量都无法确认，请直接手动填写。' : '请说明要添加的货品名称，或直接手动填写。');
       const matches = customer ? next.customers.filter(entry => normalized(entry.customer) === normalized(customer)) : [];
-      if (matches.length > 1) needsReview('草稿有多个同名客户，请手动选择对应客户后添加明细。');
+      if (matches.length > 1) needsReview('订单本里有多个同名客户，请手动选择对应客户后添加明细。');
       let owner: CustomerDraft | undefined = matches[0] ?? (!customer ? unnamedCustomer : undefined);
       if (!owner) {
         owner = next.customers.find(entry => !entry.customer.trim() && !entry.partyId && entry.items.every(isPlaceholder));
@@ -322,7 +322,7 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
         const customerLabel = owner.customer || '未填写客户';
         const comparable = catalogFields && matchesCatalog(duplicate) ? catalogFields : fields;
         if (!agent) {
-          needsReview(`「${customerLabel} · ${product}」草稿里已有同款，请补充品牌/规格/单位，或直接修改现有明细。`);
+          needsReview(`「${customerLabel} · ${product}」订单本里已有同款，请补充品牌/规格/单位，或直接修改现有明细。`);
         }
         // 只有原行确实来自历史截图时，图片通道的同款完全重复（续截重叠）才自动跳过，不阻断同图后续新货。
         if (image && preExistingItemIds.has(duplicate.id) && !skippedItemIds.has(duplicate.id)
@@ -372,7 +372,7 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
   }
   if (JSON.stringify(withoutSourceMeta(next.customers)) === JSON.stringify(withoutSourceMeta(draft.customers))) {
     if (conflicts.length || skippedDuplicates.length) return null;
-    needsReview(image ? '图片没有新增可填写的内容，请核对草稿。' : '这段文字没有新增可填写的内容，请核对草稿。');
+    needsReview(image ? '图片没有新增可填写的内容，请核对订单本。' : '这段文字没有新增可填写的内容，请核对订单本。');
   }
   return { ...next, revision: draft.revision + 1 };
 }
@@ -391,7 +391,7 @@ export function mergeOrder(draft: TripDraft, output: unknown, partyNames: Set<st
     }
     const [conflict] = conflicts;
     return { draft: null, issues: [{ code: text === undefined ? 'image_needs_review' : 'text_needs_review',
-      message: `「${conflict.customer} · ${conflict.product}」草稿里已有同款，请说明是再加一行还是修改已有数量。` }],
+      message: `「${conflict.customer} · ${conflict.product}」订单本里已有同款，请说明是再加一行还是修改已有数量。` }],
     conflicts, skippedDuplicates, allSkipped: false };
   } catch (error) {
     if (!(error instanceof OrderReview)) throw error;
@@ -417,13 +417,13 @@ function checkBasis(current: Workspace, input: Input) {
   if (current.id !== input.draftId) throw missingDraft();
   if (current.currentTripId === current.id) throw new HttpError(409, 'draft_confirmed', '本趟已确认，请开始下一趟');
   if (current.revision !== input.revision) throw new HttpError(409, 'draft_changed', 'materialId' in input
-    ? '草稿已更新，请刷新后核对。图片已保留。' : '草稿已更新，请刷新后核对，原文仍在。');
+    ? '本趟订单有变动，请刷新后核对。图片已保留。' : '本趟订单有变动，请刷新后核对，原文仍在。');
 }
 
 async function checkDuplicate(client: PoolClient, account: string, draftId: string, digest: Buffer) {
   const result = await client.query('SELECT 1 FROM dispatch.text_order_inputs WHERE account_id=$1 AND draft_id=$2 AND text_digest=$3',
     [account, draftId, digest]);
-  if (result.rowCount) throw new HttpError(409, 'duplicate_order_text', '这段文字已录入本趟草稿。请核对原明细，或发送新增内容。');
+  if (result.rowCount) throw new HttpError(409, 'duplicate_order_text', '这段文字已记入本趟订单本。请核对原明细，或发送新增内容。');
 }
 
 export class TextOrders {
@@ -435,7 +435,7 @@ export class TextOrders {
     const result = await this.organize(account, input, checkSession);
     if ('draft' in result) return { draft: result.draft };
     if (result.allSkipped) {
-      throw new HttpError(422, 'image_needs_review', '图片内容均已在草稿中，未重复录入。');
+      throw new HttpError(422, 'image_needs_review', '图片内容本趟都已记过，未重复录入。');
     }
     const [issue] = result.issues;
     throw new HttpError(422, issue.code, issue.message);
@@ -492,11 +492,11 @@ export class TextOrders {
           output = hooks.recognized.output;
         } else output = await this.imageModel({ content: picture.content, mime: picture.mime }, hooks);
       } else {
-        if (!this.model) throw new HttpError(503, 'text_model_unavailable', '文字整理暂未开启。可以保留原文，先手动填写草稿。');
+        if (!this.model) throw new HttpError(503, 'text_model_unavailable', '文字整理暂未开启。可以保留原文，先手动填写订单。');
         const current = targetRows(snapshot.draft).map(({ customer, item }, index) =>
           ({ target: index + 1, customer: customer.customer, ...fieldsOf(item), ...(isPlaceholder(item) ? { unit: '' } : {}) }));
         if (JSON.stringify(current).length > contextLimit) {
-          throw new HttpError(422, 'text_context_too_large', '当前草稿明细较多，请手动补充，已保存的草稿仍可使用。');
+          throw new HttpError(422, 'text_context_too_large', '本趟订单明细较多，请手动补充，已记下的订单内容仍可使用。');
         }
         output = await this.model({ text: input.text, current });
       }

@@ -27,8 +27,8 @@ export function validRevision(value: unknown, increment = false): value is numbe
 
 export function readPreviewInput(value: unknown) {
   const body = readCommand(value);
-  const draftId = readId(body.draftId, '草稿编号');
-  if (!validRevision(body.revision)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
+  const draftId = readId(body.draftId, '本趟订单编号');
+  if (!validRevision(body.revision)) throw new HttpError(400, 'invalid_draft', '请提供有效的本趟订单版本');
   return { requestId: body.requestId, draftId, revision: body.revision };
 }
 
@@ -39,7 +39,7 @@ export function readConfirmInput(value: unknown) {
 
 export function readNextInput(value: unknown) {
   const body = readCommand(value);
-  return { requestId: body.requestId, draftId: readId(body.draftId, '草稿编号') };
+  return { requestId: body.requestId, draftId: readId(body.draftId, '本趟订单编号') };
 }
 
 export function validSheetKey(value: unknown): value is string {

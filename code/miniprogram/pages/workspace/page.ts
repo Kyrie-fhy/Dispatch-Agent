@@ -239,7 +239,7 @@ Page({
     const generation = this.generation;
     wx.showModal({
       title: '退出工作区',
-      content: '当前修改尚未保存。退出后将恢复上次保存的草稿。',
+      content: '当前修改尚未保存。退出后将恢复上次保存的本趟订单。',
       confirmText: '退出',
       success: ({ confirm }) => {
         if (confirm && generation === this.generation) void this.finishLogout();
@@ -540,7 +540,7 @@ Page({
         throw new Error('合并后的文字超出字数限制，请缩短文字框中的内容后再用原录音重试。');
       }
       this.voiceFile = null;
-      this.setData({ section: 'draft', orderText: combined, textNotice: '转写已填入，请编辑核对后再整理到草稿。' });
+      this.setData({ section: 'draft', orderText: combined, textNotice: '转写已填入，请编辑核对后再整理到订单本。' });
     } catch (error) {
       if (generation === this.generation) {
         if (error instanceof VoiceFileError || (error instanceof WorkspaceError && error.status >= 400 && error.status < 500)) {
@@ -560,23 +560,23 @@ Page({
     if (generation !== this.generation) throw error;
     if (this.data.dirty) {
       this.setData({ conflict: latest, section: 'draft' });
-      throw new Error('草稿已变化，请先核对工作区的最新草稿。');
+      throw new Error('本趟订单有变动，请先核对最新订单本内容。');
     }
     const sameTrip = latest.draft.id === this.data.draft?.id;
     await this.restore(generation, token, latest);
     throw new Error(!sameTrip ? '已切换到新一趟。请为当前趟重新录入材料。'
-      : latest.draftConfirmed ? '本趟已确认，请开始下一趟。' : '已刷新草稿，请核对最新明细后重试。');
+      : latest.draftConfirmed ? '本趟已确认，请开始下一趟。' : '已刷新订单本，请核对最新明细后重试。');
   },
 
   acceptOrganizedDraft(before: TripDraft, after: unknown, source: '文字' | '图片') {
     if (!isTripDraft(after) || after.id !== before.id || after.revision !== before.revision + 1 ||
         this.data.draft?.id !== before.id || this.data.draft.revision !== before.revision) {
-      throw new Error(`草稿已变化，请刷新工作区后核对。${source === '文字' ? '原文仍在' : '图片已保留'}。`);
+      throw new Error(`本趟订单有变动，请刷新工作区后核对。${source === '文字' ? '原文仍在' : '图片已保留'}。`);
     }
     const questions = textOrderQuestions(after);
     this.pending = null;
     this.setData({ textSaved: true,
-      textNotice: questions.length ? '已写入草稿，请补齐下列信息。' : '已写入草稿，请核对货品和单价。' });
+      textNotice: questions.length ? '已写入订单本，请补齐下列信息。' : '已写入订单本，请核对货品和单价。' });
     this.showDraft(after, questions[0]?.id ?? this.data.active?.id);
   },
 

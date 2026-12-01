@@ -33,7 +33,7 @@ export async function requireActiveAccount(client: PoolClient, accountId: string
 }
 
 export function missingDraft(): HttpError {
-  return new HttpError(404, 'draft_not_found', '未找到草稿');
+  return new HttpError(404, 'draft_not_found', '未找到本趟订单');
 }
 
 export async function readWorkspace(client: PoolClient, accountId: string, lock = false): Promise<Workspace> {

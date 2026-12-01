@@ -62,7 +62,7 @@ function historyTurnView(turn: AgentTurn): HistoryTurnView {
     id: turn.id, text: turn.text, pictures: turn.materialIds.length, changes, undone, questions, previewLabel,
     deliverySummary: proposal ? { customer: proposal.customer, edits: proposal.edits,
       totalLabel: '¥' + money(proposal.totalCents), outcome } : null,
-    reply: changes.length && reply === '草稿已更新。' ? '' : reply,
+    reply: changes.length && (reply === '订单本已更新。' || reply === '草稿已更新。') ? '' : reply,
   };
 }
 

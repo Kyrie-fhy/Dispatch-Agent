@@ -64,10 +64,10 @@ type StoredTurn = {
 
 export function checkDraft(workspace: Workspace, draftId: string, revision: number, increment = false) {
   if (workspace.id !== draftId || workspace.revision !== revision) {
-    throw new HttpError(409, 'draft_changed', '草稿已更新或换趟，请核对最新草稿后重试。');
+    throw new HttpError(409, 'draft_changed', '本趟订单有变动或已换趟，请核对最新订单本后重试。');
   }
   if (workspace.currentTripId === draftId) throw new HttpError(409, 'draft_confirmed', '本趟已确认，请查看正式单。');
-  if (increment && !validRevision(revision, true)) throw new HttpError(409, 'draft_revision_limit', '草稿已达到修订上限');
+  if (increment && !validRevision(revision, true)) throw new HttpError(409, 'draft_revision_limit', '本趟订单修改次数已达上限');
 }
 
 export async function event(client: PoolClient, key: TurnKey, kind: string, payload: object) {
@@ -138,7 +138,7 @@ async function endTurn(client: PoolClient, key: TurnKey, status: Exclude<AgentSt
   const turn = await getTurn(client, key.account, key.id, true);
   if (turn.status !== 'running') return;
   const changed = turn.endRevision !== turn.startRevision;
-  const message = status === 'completed' ? text : `${text}${changed ? '已保存的草稿改动仍在。' : '草稿没有变化。'}`;
+  const message = status === 'completed' ? text : `${text}${changed ? '已记下的订单内容仍在。' : '订单本没有变化。'}`;
   await client.query('UPDATE dispatch.agent_turns SET status = $3 WHERE account_id = $1 AND id = $2',
     [key.account, key.id, status]);
   await client.query(`INSERT INTO dispatch.agent_messages (account_id, turn_id, role, content)

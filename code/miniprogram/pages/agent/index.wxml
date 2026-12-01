@@ -137,7 +137,7 @@
             <view class="trip-pill-actions">
               <button wx:if="{{draftSummary.pendingCount}}" class="pill-btn pill-btn-warn" data-tab="pending"
                 bindtap="openOrderSheet">填价</button>
-              <button class="pill-btn pill-btn-primary" data-tab="all" bindtap="openOrderSheet">单据本 ›</button>
+              <button class="pill-btn pill-btn-primary" data-tab="all" bindtap="openOrderSheet">订单本 ›</button>
             </view>
           </view>
           <view wx:else class="trip-pill-top">
@@ -197,7 +197,7 @@
             </view>
             <view class="starter-actions">
               <button wx:if="{{draftSummary && draftSummary.hasLines}}" class="card-btn-primary" data-tab="all"
-                bindtap="openOrderSheet">打开单据本</button>
+                bindtap="openOrderSheet">打开订单本</button>
               <button wx:else class="card-btn-primary" disabled="{{busy || polling || !draftsAvailable}}"
                 bindtap="openImageMenu">批量传订单截图（一次最多 9 张）</button>
               <button class="card-btn-secondary" disabled="{{busy || polling || !draftsAvailable}}"
@@ -268,7 +268,7 @@
                 </view>
               </block>
               <view wx:if="{{!turn.undone && !confirmed}}" class="delta-foot">
-                <text class="delta-link" data-tab="all" bindtap="openOrderSheet">已汇总进顶部「单据本」 ›</text>
+                <text class="delta-link" data-tab="all" bindtap="openOrderSheet">已汇总进顶部「订单本」 ›</text>
                 <button wx:if="{{turn.canUndo}}" class="delta-undo" disabled="{{busy || polling}}"
                   data-id="{{turn.id}}" bindtap="undo">撤回</button>
               </view>
@@ -326,7 +326,7 @@
                   </block>
                   <block wx:elif="{{group.key === 'missingQuantity'}}">
                     <button class="todo-btn" disabled="{{busy || polling}}" data-line="{{group.firstLineId}}"
-                      data-tab="all" bindtap="openOrderSheetToLine">去单据本定位 ›</button>
+                      data-tab="all" bindtap="openOrderSheetToLine">去订单本定位 ›</button>
                   </block>
                   <block wx:else>
                     <button class="todo-btn" disabled="{{busy || polling}}" data-tab="pending" bindtap="openOrderSheet">去填价 ›</button>

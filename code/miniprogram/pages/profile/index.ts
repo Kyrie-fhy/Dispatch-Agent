@@ -108,7 +108,7 @@ Page({
       tripMode: result.draftConfirmed ? '送货进行中' : '晚间录单中',
       tripDetail: result.draftConfirmed
         ? (result.currentTrip ? `第 ${result.currentTrip.version} 版正式单已生成` : '本趟正式单已生成')
-        : (customers ? `本趟草稿 ${customers} 家 ${lines} 行` : '本趟草稿暂无货品'),
+        : (customers ? `本趟待出单 ${customers} 家 ${lines} 行` : '本趟还没记货'),
       partyCount: result.parties.length,
       canEditForm: !result.draftConfirmed,
     });

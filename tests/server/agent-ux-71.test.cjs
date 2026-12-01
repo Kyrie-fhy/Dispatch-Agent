@@ -511,7 +511,7 @@ test('7.1-fix-1 treats an all-duplicate continued screenshot as a gentle no-op',
       assert.equal(turn.events.some(event => event.kind === 'questions' && event.payload.questions.length), false);
       const after = await read(api, token);
       assert.equal(after.revision, before.revision, '整图重复不应递增修订');
-      assert.match(JSON.stringify(turn.events), /图片内容均已在草稿中，未重复录入/);
+      assert.match(JSON.stringify(turn.events), /图片内容本趟都已记过，未重复录入/);
     } finally {
       await api.stop();
     }

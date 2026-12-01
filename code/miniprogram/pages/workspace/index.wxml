@@ -5,7 +5,7 @@
 
   <view wx:if="{{!signedIn}}" class="card">
     <view class="section-title">微信登录</view>
-    <view class="hint">登录后可继续上次保存的草稿，并查看本趟正式单。</view>
+    <view class="hint">登录后可继续上次保存的本趟订单，并查看本趟正式单。</view>
     <button class="primary" bindtap="login" disabled="{{busy}}" loading="{{busy}}">微信登录</button>
     <button wx:if="{{revokeFailed}}" bindtap="retryLogout" disabled="{{busy}}">重试撤销上次会话</button>
   </view>
@@ -57,9 +57,9 @@
             <textarea class="order-text" value="{{orderText}}" maxlength="{{textOrderLimit}}" bindinput="editOrderText"
               disabled="{{busy || !!conflict}}" placeholder="例如：老王要两箱安井水饺 500g" />
             <view wx:if="{{textNotice}}" class="hint" role="status">{{textNotice}}</view>
-            <view wx:elif="{{orderText}}" class="hint">整理后才会进入草稿；也可以在下方手动填写。</view>
+            <view wx:elif="{{orderText}}" class="hint">整理后才会进入订单本；也可以在下方手动填写。</view>
             <button class="primary" bindtap="organizeText" disabled="{{busy || !!conflict || !orderText}}"
-              loading="{{organizingText}}">{{organizingText ? '正在整理文字' : '整理到草稿'}}</button>
+              loading="{{organizingText}}">{{organizingText ? '正在整理文字' : '整理到订单本'}}</button>
             <view wx:if="{{textQuestions.length}}" class="section-title">待补齐</view>
             <view wx:for="{{textQuestions}}" wx:for-item="question" wx:key="id" class="line">
               <view class="product">{{question.name}}</view>
@@ -68,9 +68,9 @@
             </view>
           </view>
           <view class="card" wx:if="{{conflict}}">
-            <view class="section-title">核对工作区的最新草稿</view>
+            <view class="section-title">核对最新订单本内容</view>
             <view class="hint">下方编辑区保留了你的修改。请核对服务端最新版本后选择。</view>
-            <view class="hint">服务端草稿 · 修订 {{conflict.draft.revision}}{{conflict.draftConfirmed ? ' · 已出单' : ''}}</view>
+            <view class="hint">服务端订单本 · 修订 {{conflict.draft.revision}}{{conflict.draftConfirmed ? ' · 已出单' : ''}}</view>
             <view class="line" wx:for="{{conflict.draft.customers}}" wx:for-item="customer" wx:key="id">
               <view class="product">{{customer.customer || '未命名客户'}}</view>
               <view wx:for="{{deliveryMvp ? formal.deliveryRows[index].lines : customer.items}}" wx:for-item="line" wx:key="id">
@@ -78,7 +78,7 @@
               </view>
             </view>
             <button class="primary" bindtap="useSavedDraft" disabled="{{busy}}">使用服务端版本</button>
-            <button wx:if="{{!conflict.draftConfirmed && draft.id === conflict.draft.id}}" bindtap="keepLocalDraft" disabled="{{busy}}">用我的草稿覆盖并保存</button>
+            <button wx:if="{{!conflict.draftConfirmed && draft.id === conflict.draft.id}}" bindtap="keepLocalDraft" disabled="{{busy}}">用我的修改覆盖并保存</button>
           </view>
           <view class="card">
             <view class="section-title">本趟客户</view>
@@ -102,7 +102,7 @@
             <template is="edit-lines" data="{{form: form, locked: busy || !!conflict, showPendingPrice: true}}" />
             <button wx:if="{{draft.customers.length > 1}}" bindtap="removeCustomer" disabled="{{busy || !!conflict}}">移除此客户</button>
           </view>
-          <button bindtap="saveDraft" disabled="{{busy || !dirty || !!conflict}}">保存草稿</button>
+          <button bindtap="saveDraft" disabled="{{busy || !dirty || !!conflict}}">保存本趟订单</button>
           <button class="primary" bindtap="showPreview" disabled="{{busy || !!conflict}}" loading="{{busy}}">预览整趟</button>
         </block>
       </block>

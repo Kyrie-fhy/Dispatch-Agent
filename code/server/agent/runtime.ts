@@ -159,10 +159,10 @@ function matchesConfirmation(question: Question, confirmation: NonNullable<Previ
 function plan(intent: Intent, imageCount: number, answering: boolean, received: string): PlanStep[] {
   const steps = [{ id: 'intent', text: received }];
   const add = (id: string, text: string) => { steps.push({ id, text }); };
-  if (intent.draft && !answering) add('read', '读当前草稿');
+  if (intent.draft && !answering) add('read', '看本趟订单');
   for (let i = 0; i < imageCount; i++) add(`image-${i}`, `识别第 ${i + 1} 张图`);
-  if (imageCount) add('merge', '合并进草稿');
-  if (intent.draft) add('edit', answering ? '按你的回答改草稿' : '整理进草稿');
+  if (imageCount) add('merge', '记入订单本');
+  if (intent.draft) add('edit', answering ? '按你的回答改订单' : '整理进订单本');
   if (intent.draft || imageCount) add('check', answering ? '核对剩下的问题' : '核对缺项');
   if (intent.draft) add('summary', '汇报');
   if (intent.query) {
@@ -221,11 +221,11 @@ export function imageConflictQuestions(conflicts: readonly ProductConflict[]): Q
     for (const option of options) usedOptions.add(option);
     if (canChange) {
       return { customer: conflict.customer,
-        text: `「${conflict.customer} · ${label}」草稿里已有 ${existingDesc}，新图是 ${incomingDesc}，要怎么处理？`,
+        text: `「${conflict.customer} · ${label}」订单本里已有 ${existingDesc}，新图是 ${incomingDesc}，要怎么处理？`,
         options };
     }
     return { customer: conflict.customer,
-      text: `「${conflict.customer} · ${label}」草稿里已有 ${existingDesc}，新图信息不完整或有差异（${incomingDesc}），请核对后直接修改或保留原明细。`,
+      text: `「${conflict.customer} · ${label}」订单本里已有 ${existingDesc}，新图信息不完整或有差异（${incomingDesc}），请核对后直接修改或保留原明细。`,
       options };
   });
 }
@@ -240,7 +240,7 @@ function imageSkippedDecisions(skipped: readonly SkippedDuplicate[] = []): Contr
     ruleId: 'edit.image_exact_duplicate_skipped',
     decision: 'modify',
     layer: 'edit',
-    reason: '续截图片与草稿已有明细完全一致，已自动跳过不阻断新货录入',
+    reason: '续截图片与订单本已有明细完全一致，已自动跳过不阻断新货录入',
     target: `${row.customer} ${row.product}`.trim(),
   }));
 }
@@ -533,7 +533,7 @@ export class AgentRuntime {
                 run.lines.push(result.skippedHint);
               }
             } else if ('allSkipped' in result && result.allSkipped) {
-              run.lines.push('图片内容均已在草稿中，未重复录入');
+              run.lines.push('图片内容本趟都已记过，未重复录入');
               allImagesSkipped = true;
             } else if ('skippedHint' in result && typeof result.skippedHint === 'string' && result.skippedHint) {
               run.lines.push(result.skippedHint);
@@ -581,7 +581,7 @@ export class AgentRuntime {
         const editQuestions = run.questions.length - beforeEditQuestions;
         const needsInput = editQuestions > 0 && beforeEdit === run.revision;
         await step('edit', needsInput ? 'needs_input' : 'done',
-          needsInput ? `${editQuestions} 处需要你确认` : run.lines.length ? run.lines.join('；') : '草稿没有变化');
+          needsInput ? `${editQuestions} 处需要你确认` : run.lines.length ? run.lines.join('；') : '订单本没有变化');
       }
 
       let questionSource: string | undefined;
@@ -624,7 +624,7 @@ export class AgentRuntime {
       if (roundReceipt) run.lines.unshift(roundReceipt);
       if (intent.draft) {
         await begin('summary');
-        await step('summary', 'done', run.lines.length ? run.lines.join('；') : '草稿没有变化');
+        await step('summary', 'done', run.lines.length ? run.lines.join('；') : '订单本没有变化');
       }
       if (intent.query) {
         await begin('query');
@@ -670,11 +670,11 @@ export class AgentRuntime {
         && run.revision === input.revision && !run.questions.length;
       const onlyKeptExisting = keepImageLine && run.lines.length === 1;
       const summary = roundReceipt ? `${roundReceipt}。`
-        : onlyImagesSkipped ? '图片内容均已在草稿中，未重复录入。'
+        : onlyImagesSkipped ? '图片内容本趟都已记过，未重复录入。'
         : onlyKeptExisting ? `${run.lines[0]}。`
-        : run.revision !== input.revision && run.lines.length ? '草稿已更新。'
-        : allImagesSkipped && !input.text ? '图片内容均已在草稿中，未重复录入。'
-        : '草稿没有变化。';
+        : run.revision !== input.revision && run.lines.length ? '订单本已更新。'
+        : allImagesSkipped && !input.text ? '图片内容本趟都已记过，未重复录入。'
+        : '订单本没有变化。';
       await this.store.finish(key, 'completed', [replyText, summary].filter(Boolean).join('\n'));
     } catch (error) {
       const code = signal.aborted ? 'agent_timeout' : error instanceof HttpError ? error.code : 'agent_failed';
@@ -1011,7 +1011,7 @@ export class AgentRuntime {
     try {
       if (name === 'preview_trip') {
         if (run.readRevision !== run.revision) {
-          const result = { issues: ['请先读取当前修订的草稿并核对必填项。'] };
+          const result = { issues: ['请先核对当前版本的本趟订单和必填项。'] };
           await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues });
           return result;
         }
@@ -1178,7 +1178,7 @@ export class AgentRuntime {
           await this.traceTool(run, name, args, { outcome: 'skipped',
             skippedDuplicates: result.skippedDuplicates?.length ?? 0,
             ...(decisions.length ? { decisions } : {}) });
-          return { added: 0, allSkipped: true, skippedHint: '图片内容均已在草稿中，未重复录入' };
+          return { added: 0, allSkipped: true, skippedHint: '图片内容本趟都已记过，未重复录入' };
         }
         if (result.conflicts?.length) {
           await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,

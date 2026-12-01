@@ -25,7 +25,7 @@ function draftItemFields(item: ItemInput): ItemInput {
     || (item.catalogStatus != null && !catalogStatuses.includes(item.catalogStatus))
     || (item.priceSource != null && !itemPriceSources.includes(item.priceSource))
     || (item.priceHint != null && (typeof item.priceHint !== 'string' || !cleanText(item.priceHint, 4000)))) {
-    throw new HttpError(400, 'invalid_catalog_metadata', '草稿的货品规格或价格来源不正确');
+    throw new HttpError(400, 'invalid_catalog_metadata', '本趟订单的货品规格或价格来源不正确');
   }
   return Object.assign(itemFields(item), Object.fromEntries(
     catalogFields.filter(key => item[key] !== undefined).map(key => [key, item[key]])));
@@ -83,15 +83,15 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     : body.customers;
   const draft = { id, revision: body.revision, customers: customersInput };
   if (!isTripDraft(draft) || !validRevision(draft.revision, true)) {
-    throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
+    throw new HttpError(400, 'invalid_draft', '本趟订单格式或版本不正确');
   }
   let repriceLineIds: string[] | undefined;
   if (body.repriceLineIds !== undefined) {
     if (!Array.isArray(body.repriceLineIds) || body.repriceLineIds.some(lineId => !validSheetKey(lineId))) {
-      throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
+      throw new HttpError(400, 'invalid_draft', '本趟订单格式或版本不正确');
     }
     repriceLineIds = [...new Set(body.repriceLineIds as string[])];
-    if (repriceLineIds.length > 64) throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
+    if (repriceLineIds.length > 64) throw new HttpError(400, 'invalid_draft', '本趟订单格式或版本不正确');
   }
   let repriceVariants: Record<string, string> | undefined;
   if (body.repriceVariants !== undefined) {
@@ -100,7 +100,7 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     if (!isObject(value) || Array.isArray(value) || entries.length > 64
       || entries.some(([lineId, variantId]) => !validSheetKey(lineId)
         || typeof variantId !== 'string' || !uuidPattern.test(variantId))) {
-      throw new HttpError(400, 'invalid_draft', '草稿格式或版本不正确');
+      throw new HttpError(400, 'invalid_draft', '本趟订单格式或版本不正确');
     }
     if (entries.length) repriceVariants = Object.fromEntries(entries) as Record<string, string>;
   }
@@ -113,7 +113,7 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     if (customer.sourceMaterialIds !== undefined) {
       if (!Array.isArray(customer.sourceMaterialIds) || customer.sourceMaterialIds.length > 20
         || customer.sourceMaterialIds.some(id => typeof id !== 'string' || !uuidPattern.test(id))) {
-        throw new HttpError(400, 'invalid_draft', '草稿的来源截图不正确');
+        throw new HttpError(400, 'invalid_draft', '本趟订单的来源截图不正确');
       }
       sourceMaterialIds = [...new Set(customer.sourceMaterialIds)];
     }
@@ -121,7 +121,7 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     if (customer.sourceTextExcerpt !== undefined) {
       if (typeof customer.sourceTextExcerpt !== 'string' || !cleanText(customer.sourceTextExcerpt, 160)
         || /[\x00-\x1F\x7F]/.test(customer.sourceTextExcerpt)) {
-        throw new HttpError(400, 'invalid_draft', '草稿的来源原文摘要不正确');
+        throw new HttpError(400, 'invalid_draft', '本趟订单的来源原文摘要不正确');
       }
       const trimmed = customer.sourceTextExcerpt.trim();
       if (trimmed) sourceTextExcerpt = trimmed;
@@ -136,7 +136,7 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
           || (conflict.quantity.trim() && !/^[1-9]\d*$/.test(conflict.quantity.trim()))
           || (conflict.existingQuantity.trim() && !/^[1-9]\d*$/.test(conflict.existingQuantity.trim()))
           || textValues.some(entry => !cleanText(entry, 200) || /[\x00-\x1F\x7F]/.test(entry))) {
-          throw new HttpError(400, 'invalid_draft', '草稿的待确认图片冲突格式不正确');
+          throw new HttpError(400, 'invalid_draft', '本趟订单的待确认图片冲突格式不正确');
         }
       }
       if (customer.pendingConflicts.length) pendingConflicts = customer.pendingConflicts;
@@ -145,7 +145,7 @@ export function readSaveDraft(id: string, value: unknown): SaveDraftInput {
     const items = customer.items.map(draftItemFields);
     for (const item of items) fields.push(...Object.values(itemFields(item)));
     if (!fields.every(value => value === null || cleanText(value, 200))) {
-      throw new HttpError(400, 'invalid_draft', '草稿字段过长或包含无效字符');
+      throw new HttpError(400, 'invalid_draft', '本趟订单字段过长或包含无效字符');
     }
     return { id: customer.id, customer: customer.customer, items, ...(customer.partyId === undefined ? {} : { partyId: customer.partyId }),
       ...(sourceMaterialIds?.length ? { sourceMaterialIds } : {}),

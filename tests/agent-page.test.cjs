@@ -3334,7 +3334,7 @@ test('7.1-3 removes manual form shortcuts, personalizes the welcome and keeps th
   for (const banned of ['手动填表', '手动改单', 'openWorkspaceFromSheet', 'bindtap="openWorkspace"']) {
     assert.equal(agentWxml.includes(banned), false, `助手页不得再出现 ${banned}`);
   }
-  assert.ok(profileWxml.includes('bindtap="openWorkspace"') && profileWxml.includes('打开表单手动改草稿'),
+  assert.ok(profileWxml.includes('bindtap="openWorkspace"') && profileWxml.includes('打开表单手动改订单'),
     '「我的」页保留唯一应急手动表单入口');
   for (const token of ['点一下开始说', '点一下结束', '嗨！老白，直接传截图，剩下交给我',
     '批量传订单截图（一次最多 9 张）', '直接说话报单', '继续跟助手说', 'fillSamplePrompt', 'previewThumb',
@@ -7295,4 +7295,147 @@ test('7.4-3 defaults price edit remember checkboxes to true, skips noop catalog 
   assert.ok(wxml.includes('openLinkPartySheet'));
   assert.ok(wxml.includes('默认记住下次自动带出；仅本单特价请取消勾选'));
   assert.ok(wxml.includes('先将「'));
+});
+
+test('7.4-4 removes user-visible draft and receipt-book jargon across courier pages', () => {
+  const path = require('node:path');
+  const root = path.resolve(__dirname, '..');
+  const stripComments = source => source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const courierDirs = ['agent', 'profile', 'trip-picking', 'trip-delivery', 'history', 'customers', 'workspace'];
+  const allowedCompatPatterns = [
+    /text === '草稿已更新。'/,
+    /reply === '草稿已更新。'/,
+  ];
+
+  for (const dir of courierDirs) {
+    const absDir = path.join(root, 'code/miniprogram/pages', dir);
+    for (const file of fs.readdirSync(absDir)) {
+      if (!file.endsWith('.wxml') && !file.endsWith('.ts')) continue;
+      const content = stripComments(fs.readFileSync(path.join(absDir, file), 'utf8'));
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!/草稿|单据本/.test(line)) continue;
+        const isCompat = file === 'index.ts' && (dir === 'agent' || dir === 'history')
+          && allowedCompatPatterns.some(pattern => pattern.test(line));
+        assert.ok(isCompat, `配送员端页面 ${dir}/${file}:${i + 1} 残留旧术语：${line.trim()}`);
+      }
+    }
+  }
+
+  const distAgentWxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const distProfileWxml = fs.readFileSync(require.resolve('../code/dist/pages/profile/index.wxml'), 'utf8');
+  for (const token of ['订单本 ›', '打开订单本', '已汇总进顶部「订单本」 ›', '去订单本定位 ›']) {
+    assert.ok(distAgentWxml.includes(token), `助手页缺少统一术语：${token}`);
+  }
+  assert.ok(distProfileWxml.includes('打开表单手动改订单'), '「我的」页应急入口应使用「打开表单手动改订单」');
+  assert.equal(/单据本|草稿/.test(distAgentWxml), false, '助手页构建产物不得残留单据本/草稿');
+  assert.equal(/单据本|草稿/.test(distProfileWxml), false, '「我的」页构建产物不得残留单据本/草稿');
+});
+
+test('7.4-4 collapses both legacy and new generic update replies in agent and history pages and updates courier copy', async t => {
+  const baseDraft = order();
+  const draft = structuredClone(baseDraft);
+  draft.customers[0].pendingConflicts = [{
+    id: 'cf-1', lineId: draft.customers[0].items[0].id, product: '水饺', brand: '安井', specification: '500g',
+    unit: '箱', quantity: '3', existingQuantity: '2', existingUnit: '箱',
+  }];
+  const { page, pageFor, event, handle, setDraft, setTurns } = setup(t, baseDraft);
+  const profile = pageFor('profile');
+  const history = pageFor('history');
+  setDraft(draft);
+  const summary = previewTrip(baseDraft, true);
+  const tripSummary = {
+    id: 'trip-legacy', issuedAt: '2026-12-01T08:00:00.000Z', customers: 1, lines: 1,
+    totalCents: summary.totalCents, pricedLines: 1, pendingPrices: 0, delivered: 1, current: false,
+  };
+  const formalTrip = {
+    trip: { id: 'trip-legacy', versions: [{ version: 1, customers: summary.customers, totalCents: summary.totalCents,
+      savedAt: '2026-12-01T08:00:00.000Z' }], statuses: { [draft.customers[0].id]: 'delivered' }, statusRevision: 1 },
+    picking: [{ product: '水饺', brand: '安井', specification: '500g', unit: '箱', quantity: 2 }],
+    deliveryEdits: {},
+    sheets: [{ sheetId: draft.customers[0].id, reviewed: true, deliveryCompleted: true }],
+  };
+  handle(request => {
+    if (request.path === '/workspace') {
+      request.ok({ draft, parties: [], draftConfirmed: false, currentTrip: null });
+      return true;
+    }
+    if (request.path === '/trips') {
+      request.ok({ trips: [tripSummary], nextBefore: null });
+      return true;
+    }
+    if (request.path === '/trips/trip-legacy') {
+      request.ok(formalTrip);
+      return true;
+    }
+    if (request.path === '/trips/trip-legacy/turns') {
+      request.ok({
+        tripId: 'trip-legacy',
+        turns: [
+          {
+            id: 'h-legacy', status: 'completed', revision: 0, materialIds: [], text: '老王两箱水饺',
+            events: [
+              { seq: 1, kind: 'change', payload: { lines: ['新增 1 行'] } },
+              { seq: 2, kind: 'end', payload: { status: 'completed', text: '草稿已更新。', revision: 1 } },
+            ],
+          },
+          {
+            id: 'h-new', status: 'completed', revision: 1, materialIds: [], text: '再加一箱虾滑',
+            events: [
+              { seq: 1, kind: 'change', payload: { lines: ['新增 1 行'] } },
+              { seq: 2, kind: 'end', payload: { status: 'completed', text: '订单本已更新。', revision: 2 } },
+            ],
+          },
+          {
+            id: 'h-custom', status: 'completed', revision: 2, materialIds: [], text: '还有什么',
+            events: [
+              { seq: 1, kind: 'end', payload: { status: 'completed', text: '订单本没有变化。', revision: 2 } },
+            ],
+          },
+        ],
+      });
+      return true;
+    }
+    return false;
+  });
+
+  const legacyTurn = {
+    id: 'turn-legacy', text: '老王两箱水饺', materialIds: [], revision: 0, status: 'completed',
+    events: [
+      event('change', { lines: ['新增 1 行'] }),
+      event('end', { status: 'completed', text: '草稿已更新。', revision: 1 }),
+    ],
+  };
+  const newTurn = {
+    id: 'turn-new', text: '再加一箱虾滑', materialIds: [], revision: 1, status: 'completed',
+    events: [
+      event('change', { lines: ['新增 1 行'] }),
+      event('end', { status: 'completed', text: '订单本已更新。', revision: 2 }),
+    ],
+  };
+  setTurns([legacyTurn, newTurn]);
+
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.turns[0].reply, '', '历史「草稿已更新。」在有变更列表时仍静默折叠');
+  assert.equal(page.data.turns[0].summaryText, '已记上 1 样货');
+  assert.equal(page.data.turns[1].reply, '', '新文案「订单本已更新。」在有变更列表时同样静默折叠');
+  assert.equal(page.data.turns[1].summaryText, '已记上 1 样货');
+  assert.match(page.data.draftSummary.pendingConflicts[0].text, /订单本里已有/);
+  assert.equal(page.data.draftSummary.pendingConflicts[0].text.includes('草稿'), false);
+
+  await profile.onShow();
+  assert.equal(profile.data.tripDetail, '本趟待出单 1 家 1 行');
+
+  await history.onShow();
+  await history.openTrip(tap({ id: 'trip-legacy' }));
+  await history.switchHistoryTab(tap({ tab: 'turns' }));
+  assert.equal(history.data.tripTurns.length, 3);
+  assert.equal(history.data.tripTurns[0].reply, '', '历史页兼容折叠旧回合「草稿已更新。」');
+  assert.equal(history.data.tripTurns[1].reply, '', '历史页同步折叠新回合「订单本已更新。」');
+  assert.equal(history.data.tripTurns[2].reply, '订单本没有变化。', '非泛化更新摘要保留正常显示');
 });

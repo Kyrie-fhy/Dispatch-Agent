@@ -631,11 +631,11 @@ export class CatalogStore {
         const customer = draft.customers.find(entry => entry.id === draftCustomerId);
         const index = customer?.items.findIndex(entry => entry.id === lineId) ?? -1;
         if (!customer || index < 0 || !customer.items[index].product.trim()) {
-          throw new HttpError(404, 'draft_line_not_found', '未找到这条草稿明细');
+          throw new HttpError(404, 'draft_line_not_found', '未找到订单本里的这条明细');
         }
         const item = customer.items[index];
         const catalog = await loadCatalog(client, accountId);
-        if (!catalog.length) throw new HttpError(409, 'catalog_choice_changed', '账号尚无可选货品，请刷新草稿');
+        if (!catalog.length) throw new HttpError(409, 'catalog_choice_changed', '账号尚无可选货品，请刷新订单本');
         const available = matchCatalogItem(item, catalog);
         let match: CatalogMatch = { status: 'external', candidates: [] };
         if (selected) {

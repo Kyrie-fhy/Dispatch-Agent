@@ -533,7 +533,7 @@ export class MemoryStore {
       if (running.rowCount) throw new HttpError(429, 'agent_busy', '助手正在处理上一条消息，请稍后再选。');
       const draft = workspaceDraft(workspace);
       const customer = draft.customers.find(entry => entry.id === draftCustomerId);
-      if (!customer) throw new HttpError(404, 'draft_customer_not_found', '未找到草稿里的这位客户');
+      if (!customer) throw new HttpError(404, 'draft_customer_not_found', '未找到订单本里的这位客户');
       const customers = await readParties(client, accountId);
       const alreadyLinked = typeof customer.partyId === 'string';
       let remembered: boolean | null = null;
@@ -553,7 +553,7 @@ export class MemoryStore {
           throw new HttpError(409, 'customer_merge_review', `「${party.name}」已有同款或相似明细（${names}），请选择如何合并。`);
         }
         if (!overlap.length && input.merge) {
-          throw new HttpError(409, 'draft_changed', '待合并的明细已变化，请核对草稿后重新选择。');
+          throw new HttpError(409, 'draft_changed', '待合并的明细已变化，请核对订单本后重新选择。');
         }
         if (sibling) {
           const items = input.merge === 'keep_existing' ? customer.items.filter(item => !overlap.includes(item)) : customer.items;
@@ -652,7 +652,7 @@ export class MemoryStore {
       const draft = workspaceDraft(workspace);
       const customer = draft.customers.find(entry => entry.id === draftCustomerId);
       const item = customer?.items.find(entry => entry.id === lineId);
-      if (!customer || !item?.product.trim()) throw new HttpError(404, 'draft_line_not_found', '未找到这条草稿明细');
+      if (!customer || !item?.product.trim()) throw new HttpError(404, 'draft_line_not_found', '未找到订单本里的这条明细');
       if (rememberRegular && (typeof customer.partyId !== 'string'
         || !(await client.query('SELECT 1 FROM dispatch.parties WHERE account_id = $1 AND id = $2',
           [accountId, customer.partyId])).rowCount)) {

@@ -30,7 +30,7 @@ type TripRow = {
 type VersionRow = Omit<TripVersion, 'totalCents' | 'savedAt' | 'amendmentId'> & { totalCents: string; savedAt: Date; amendmentId: string | null };
 
 function draftChanged(): HttpError {
-  return new HttpError(409, 'draft_changed', '草稿已变化，请按最新草稿重新预览');
+  return new HttpError(409, 'draft_changed', '本趟订单有变动，请重新预览');
 }
 
 function missingTrip(): HttpError {
@@ -113,7 +113,7 @@ export class TripStore {
         summary = previewTrip(draft, true);
         choices = resolveCustomerChoices(draft, parties);
       } catch (error) {
-        const message = error instanceof Error ? error.message : '请检查草稿内容';
+        const message = error instanceof Error ? error.message : '请检查本趟订单内容';
         throw new HttpError(400, 'invalid_draft', message);
       }
       const preview = { previewId: randomUUID(), draftId, revision, ...summary, choices };
@@ -145,7 +145,7 @@ export class TripStore {
   async nextDraft(accountId: string, { requestId, draftId }: ReturnType<typeof readNextInput>): Promise<TripDraft> {
     return writeAccount(this.pool, accountId, requestId, { action: 'next-draft', draftId }, async (client, workspace) => {
       if (workspace.id !== draftId || workspace.currentTripId !== draftId) {
-        throw new HttpError(409, 'draft_open', '请先确认当前草稿，再开始下一趟');
+        throw new HttpError(409, 'draft_open', '请先确认本趟订单，再开始下一趟');
       }
       const draft = workspaceDraft({ ...emptyTrip(randomUUID), currentTripId: workspace.currentTripId });
       await client.query(`

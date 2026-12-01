@@ -296,6 +296,7 @@ function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boole
       || '正在整理…'
     : '';
   const endText = (end?.text ?? '').trim();
+  const isGenericUpdateReply = (text: string) => text === '订单本已更新。' || text === '草稿已更新。';
   let summaryText = '';
   const addedCount = changes.reduce((sum, line) => {
     const match = /^新增 (\d+) 行$/.exec(line);
@@ -303,7 +304,7 @@ function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boole
   }, 0);
   if (turn.status !== 'running') {
     if (undone) summaryText = '这一步已撤回';
-    else if (endText && !(endText === '草稿已更新。' && changes.length)) summaryText = endText;
+    else if (endText && !(isGenericUpdateReply(endText) && changes.length)) summaryText = endText;
     else if (changes.length) summaryText = addedCount > 0 ? `已记上 ${addedCount} 样货` : '已更新本单明细';
     else if (preview) summaryText = '送货单预览已准备好，核对后点确认出单';
     else if (proposal) summaryText = '已整理门店送货核对卡';
@@ -319,7 +320,7 @@ function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boole
   return { id: turn.id, text: turn.text, pictures: materialIds.length, materialIds, pictureItems, modelUnavailable,
     checklist, questions: questionViews, changes, undone, issued, links, showChoices,
     status: turn.status, runningStepText, summaryText, showChangeList, collapsibleChanges,
-    reply: changes.length && end?.text === '草稿已更新。' ? '' : end?.text ?? '',
+    reply: changes.length && isGenericUpdateReply(end?.text ?? '') ? '' : end?.text ?? '',
     elapsed: end?.elapsedMs === undefined ? '' : `用时 ${Math.max(1, Math.round(end.elapsedMs / 1000))} 秒`,
     canAnswer, showNameCard, showDeliveryFooter, allDelivered,
     canRetry: last && (turn.status === 'failed' || turn.status === 'interrupted'),
@@ -478,7 +479,7 @@ function draftSummary(draft: TripDraft, pending: number, choiceCount = 0, catalo
     const canAdd = validQty && /^[1-9]\d*$/.test(existingQty);
     return {
       id: conflict.id, customerName, label,
-      text: `「${customerName} · ${label}」草稿里已有 ${existingDesc}，新图是 ${incomingDesc}，要怎么处理？`,
+      text: `「${customerName} · ${label}」订单本里已有 ${existingDesc}，新图是 ${incomingDesc}，要怎么处理？`,
       canReplace, canAdd,
       replaceLabel: canReplace ? `改成 ${conflict.quantity} ${incomingUnit}` : '',
       addLabel: canAdd ? `加上 ${conflict.quantity} ${incomingUnit}` : '',
@@ -2849,7 +2850,7 @@ Page({
       const result = await transcribeVoice(draft, bytes, agentSession.token, true);
       if (!current()) return;
       if (result.draftId !== this.draft?.id || result.revision !== this.draft.revision) {
-        this.notify('草稿已更新，请重新说一次单价');
+        this.notify('本趟订单有变动，请重新说一次单价');
         return;
       }
       this.applyDrawerSpokenPrices(target, lineId, result.text || '');
@@ -3092,7 +3093,7 @@ Page({
         }
         if (error instanceof WorkspaceError && error.code === 'draft_changed') {
           await this.reloadAfterConflict(error, draftConflicts);
-          this.setData({ priceDrawerError: '草稿已更新，请核对后再保存' });
+          this.setData({ priceDrawerError: '本趟订单有变动，请核对后再保存' });
           return;
         }
         this.setData({ priceDrawerError: errorMessage(error) });
@@ -3874,7 +3875,7 @@ Page({
     try {
       const bytes = await readVoiceFile(file.path);
       const result = await transcribeVoice(file.draft, bytes, agentSession.token, true);
-      if (result.draftId !== this.draft?.id || result.revision !== this.draft.revision) throw new Error('草稿已变化，请重新录音。');
+      if (result.draftId !== this.draft?.id || result.revision !== this.draft.revision) throw new Error('本趟订单有变动，请重新录音。');
       const text = [this.data.text.trim(), result.text.trim()].filter(Boolean).join('\n');
       if (!result.text.trim()) throw new Error('语音转写没有返回文字，请重试。');
       if (text.length > textOrderLimit) throw new Error('转写后文字太长，请缩短输入框内容再重试。');

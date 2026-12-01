@@ -787,7 +787,12 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   );
   const afterMeasure = new RegExp(`^\\s*(?:${measures})`);
   const priceLabel = new RegExp(`(?:单价|价格)${priceLabelEnd}`);
-  const totalLabel = /(?:一共|总共|合计|总计|共计|总价|总金额|共收|共要|共需|总共算|一共算|共)\s*(?:是|为|收|算|付|卖|需要|需|要|得)?\s*[:：]?\s*(?:大约|大概|约)?\s*[¥￥]?\s*$/;
+  const totalPrefix = '(?:一共|总共|合计|总计|共计|总价|总金额|共收|共要|共需|总共算|一共算|共)';
+  const totalTail = '\\s*(?:是|为|收|算|付|卖|需要|需|要|得)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*$';
+  const totalLabel = new RegExp(`${totalPrefix}${totalTail}`);
+  const totalWithQuantityLabel = new RegExp(
+    `${totalPrefix}\\s*(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*(?:${measures})\\s*(?:一共|总共|合计|总计|共计|共)?${totalTail}`,
+  );
   const unitIsKuai = new Set([line.unit, ...(line.units ?? [])].map(catalogKey).filter(Boolean)).has('块');
   const prices = new Set<number>();
   for (const token of spokenNumbers(source)) {
@@ -805,16 +810,17 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     if (!Number.isSafeInteger(cents) || cents <= 0) continue;
     const before = source.slice(0, token.start);
     const local = before.split(boundary).pop() ?? '';
-    if (totalLabel.test(local)) continue;
     const preUnit = local.match(leadingUnit)?.[1];
     const perUnit = after.match(trailingUnit)?.[1];
+    const hasPriceLabel = priceLabel.test(local);
+    if (totalLabel.test(local) || (!preUnit && !perUnit && !hasPriceLabel && totalWithQuantityLabel.test(local))) continue;
     const matchesUnit = (row: QuotedPriceLine) => {
       const units = new Set([row.unit, ...(row.units ?? [])].map(catalogKey).filter(Boolean));
       return (!preUnit || units.has(catalogKey(preUnit))) && (!perUnit || units.has(catalogKey(perUnit)));
     };
     if (!matchesUnit(line)) continue;
     const currencyWord = /元/.test(quoted) || (/块/.test(quoted) && !unitIsKuai);
-    const marked = currencyWord || /[¥￥]\s*$/.test(local) || preUnit || priceLabel.test(local);
+    const marked = currencyWord || /[¥￥]\s*$/.test(local) || preUnit || hasPriceLabel;
     if (!marked && !perUnit) continue;
     if (/(?:不是|不要按|别按)\s*[¥￥]?\s*$/.test(local)) continue;
 

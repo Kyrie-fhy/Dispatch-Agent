@@ -1171,3 +1171,28 @@ test('7.4-fix R6-P0-3 quotedLinePrices prefers current comma clause for leading 
   assert.deepEqual(quotedLinePrices(trailingSecond, row500g, [row500g, row1kg]), []);
   assert.deepEqual(quotedLinePrices(trailingSecond, row1kg, [row500g, row1kg]), [6000]);
 });
+
+test('7.4-fix R6-P0-4 quotedLinePrices rejects order totals with interposed quantity and measure while keeping unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+  const springRollBox = { products: ['春卷'], customers: ['甲店'], unit: '箱' };
+
+  for (const [source, row] of [
+    ['甲店春卷500g 2袋，总共2袋60元', springRollBag],
+    ['甲店春卷2袋，一共2袋收60元', springRollBag],
+    ['甲店春卷2袋，合计2袋约60元', springRollBag],
+    ['甲店春卷2袋，共2袋要60元', springRollBag],
+    ['甲店春卷2箱，总共2箱共160元', springRollBox],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), [], `夹带数量单位的总价不得当作单价: ${source}`);
+  }
+
+  for (const source of [
+    '甲店春卷2袋，总共2袋，每袋30元',
+    '甲店春卷2袋，一共2袋，单价30元',
+    '甲店春卷2袋，总共2袋每袋30元',
+    '甲店春卷2袋，总共2袋30元/袋',
+    '甲店春卷2袋，共2袋，每袋30元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价不得被总价规则误杀: ${source}`);
+  }
+});

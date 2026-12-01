@@ -781,12 +781,13 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   const measures = '[箱袋盒包板卷件桶瓶个支提排串罐听根片盘条只组份套斤块]|公斤|千克|kg(?![a-z])';
   const priceLabelConnector = '\\s*(?:是|算|定|报价|改成|改为|改到|调到|为)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*';
   const priceLabelEnd = `${priceLabelConnector}$`;
-  const leadingUnit = new RegExp(`每\\s*(${measures})(?:\\s*(?:单价|价格))?${priceLabelEnd}`);
+  const unitPriceSuffix = '(?:\\s*的?\\s*(?:单价|价格|价钱|价))?';
+  const leadingUnit = new RegExp(`每\\s*(${measures})${unitPriceSuffix}${priceLabelEnd}`);
   const trailingUnit = new RegExp(
-    `^\\s*(?:元|块)?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})(?:\\s*(?:单价|价格))?${priceLabelConnector}[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
+    `^\\s*(?:元|块)?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})${unitPriceSuffix}${priceLabelConnector}[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
   );
   const afterMeasure = new RegExp(`^\\s*(?:${measures})`);
-  const priceLabel = new RegExp(`(?:单价|价格)${priceLabelEnd}`);
+  const priceLabel = new RegExp(`(?:单价|价格|价钱)${priceLabelEnd}`);
   const totalPrefix = '(?:一共|总共|合计|总计|共计|总价|总金额|共收|共要|共需|总共算|一共算|共)';
   const totalTail = '\\s*(?:是|为|收|算|付|卖|需要|需|要|得)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*$';
   const totalLabel = new RegExp(`${totalPrefix}${totalTail}`);

@@ -1196,3 +1196,25 @@ test('7.4-fix R6-P0-4 quotedLinePrices rejects order totals with interposed quan
     assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价不得被总价规则误杀: ${source}`);
   }
 });
+
+test('7.4-fix R6-P0-5 quotedLinePrices recognizes particle 的 and colloquial price nouns in leading unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  for (const source of [
+    '甲店春卷500g 2包，每套的价格约60元',
+    '甲店春卷500g 2包，每套的单价：60元',
+    '甲店春卷500g 2包，每套的价钱是60元',
+    '甲店春卷500g 2包，每套价60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `异单位带「的/价钱/价」前置报价不得放行给袋装行: ${source}`);
+  }
+
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  for (const source of [
+    '甲店礼盒2套，每套的价格约60元',
+    '甲店礼盒2套，每套的单价：60元',
+    '甲店礼盒2套，每套的价钱是60元',
+    '甲店礼盒2套，每套价60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), [6000], `同单位带「的/价钱/价」前置报价应放行: ${source}`);
+  }
+});

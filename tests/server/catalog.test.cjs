@@ -3861,3 +3861,49 @@ test('7.4-fix R8-P0-4 strips negated 把/将/从/由 edit-target units while pre
     }
   }
 });
+
+test('7.4-fix R8-P0-5 blocks semicolon continuation quote leakage onto 500g row when model omits second row', async () => {
+  const twoSpecCatalog = variants([
+    ['R8E1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R8E1', '2', '冻品', '春卷1kg', '', '春卷', '1kg', '单规格', '袋', '10', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 1. 有货品库漏行反向 1 & 2：仅返回甲店 500g 且误填 price: '60' -> 清空非法报价回落 ¥6.00，预览 600 分
+  for (const [label, source] of [
+    ['cross-store-omitted', '甲店春卷500g 1袋；乙店1kg 2袋，每袋60元'],
+    ['same-store-omitted', '甲店春卷500g 1袋；1kg 2袋，每袋60元'],
+  ]) {
+    const d = draftWith(item('春卷', { id: `r8-p0-5-cat-${label}`, specification: '500g', unit: '袋', quantity: '1', price: '60' }));
+    const res = await applyCatalogToDraft(client, 'account', d, draftWith(), twoSpecCatalog, source);
+    const [row] = state(d);
+    assert.deepEqual([row.unit, row.price, row.priceSource, row.catalogStatus], ['袋', '6.00', 'catalog', 'active'], label);
+    assert.ok(res.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'), label);
+    assert.equal(previewTrip(d, true).totalCents, 600, label);
+  }
+
+  // 2. 无货品库漏行反向同步验证：仅返回甲店 500g 且填 price: '60' -> 清空非法报价留空 price: null，预览 0 分
+  for (const [label, source] of [
+    ['nc-cross-store-omitted', '甲店春卷500g 1袋；乙店1kg 2袋，每袋60元'],
+    ['nc-same-store-omitted', '甲店春卷500g 1袋；1kg 2袋，每袋60元'],
+  ]) {
+    const d = draftWith(item('春卷', { id: `r8-p0-5-nc-${label}`, specification: '500g', unit: '袋', quantity: '1', price: '60' }));
+    const res = await applyCatalogToDraft(client, 'account', d, draftWith(), [], source);
+    const [row] = state(d);
+    assert.deepEqual([row.price, row.priceSource], [null, null], label);
+    assert.ok(res.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'), label);
+    assert.equal(previewTrip(d, true).totalCents, 0, label);
+  }
+
+  // 3. 正向对照：两行完整返回时 1kg 仍保留 spoken ¥60、500g 走库内 ¥6.00（预览 12600 分）
+  const fullDraft = draftWith(
+    item('春卷', { id: 'r8-p0-5-full-500', specification: '500g', unit: '袋', quantity: '1', price: null }),
+    item('春卷', { id: 'r8-p0-5-full-1kg', specification: '1kg', unit: '袋', quantity: '2', price: '60' }),
+  );
+  const fullRes = await applyCatalogToDraft(client, 'account', fullDraft, draftWith(), twoSpecCatalog, '甲店春卷500g 1袋；1kg 2袋，每袋60元');
+  const [f500, f1kg] = state(fullDraft);
+  assert.deepEqual([f500.price, f500.priceSource], ['6.00', 'catalog']);
+  assert.deepEqual([f1kg.price, f1kg.priceSource], ['60', 'spoken']);
+  assert.equal(Boolean(fullRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
+  assert.equal(previewTrip(fullDraft, true).totalCents, 12600);
+});

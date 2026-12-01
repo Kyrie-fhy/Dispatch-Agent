@@ -1462,3 +1462,38 @@ test('7.4-fix R8-P0-3 recognizes expanded preposition billing verbs and trailing
     assert.deepEqual(quotedLinePrices(source, giftSet), [], `否定计费报价不得放行: ${source}`);
   }
 });
+
+test('7.4-fix R8-P0-5 enforces single-line hard spec and leading customer guards on semicolon continuations even when rows are omitted', () => {
+  const row500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: true };
+  const row1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋', requireProductMention: true };
+  const rowOrig = { products: ['春卷'], customers: ['甲店'], specifications: ['原味'], unit: '袋', requireProductMention: true };
+  const rowSpicy = { products: ['春卷'], customers: ['甲店'], specifications: ['麻辣'], unit: '袋', requireProductMention: true };
+
+  // 1. 单候选漏行反向拦截（仅传 [row500]）：跨店与跨硬规格一律返回 []
+  for (const source of [
+    '甲店春卷500g 1袋；乙店1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；乙店500g 2袋，每袋60元',
+    '甲店春卷500g 1袋；1公斤 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row500, [row500]), [], `漏行单候选不得把后段报价串给前段 500g: ${source}`);
+  }
+
+  // 2. 正向对照：1kg（无论单候选还是双候选）放行 [6000]，500g 返回 []
+  for (const source of [
+    '甲店春卷500g 1袋；1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；甲店1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；再要1kg 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row1kg, [row1kg]), [6000], `单候选 1kg 应命中: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, row1kg, [row500, row1kg]), [6000], `双候选 1kg 应命中: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, row500, [row500, row1kg]), [], `500g 不得命中: ${source}`);
+  }
+
+  // 3. 口味文本规格豁免正向与漏行反向
+  const flavorSource = '甲店春卷原味 1袋；麻辣 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(flavorSource, rowSpicy, [rowOrig, rowSpicy]), [6000]);
+  assert.deepEqual(quotedLinePrices(flavorSource, rowSpicy, [rowSpicy]), [6000]);
+  assert.deepEqual(quotedLinePrices(flavorSource, rowOrig, [rowOrig, rowSpicy]), []);
+  assert.deepEqual(quotedLinePrices(flavorSource, rowOrig, [rowOrig]), []);
+});

@@ -904,6 +904,58 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const useClauseProduct = candidates.some(row => clauseProductScore(row) > -Infinity);
     const baseProductScore = (row: QuotedPriceLine) =>
       useClauseProduct ? clauseProductScore(row) : nearest(productTerms(row), segment, localAfter);
+    const segmentForSpecs = `${segment} ${localAfter}`.replace(
+      new RegExp(`(?:\\d+(?:\\.\\d+)?)\\s*(?:元|块)钱?(?:\\s*(?:[/／一1]|每)\\s*(?:${measures}))?`, 'g'),
+      ' ',
+    );
+    const rawSegmentHardSpecs = parseSpecTokens(segmentForSpecs).hardSpecs
+      .filter(spec => !/^\d+(?:\.\d+)?$/.test(spec));
+    const semiStop = new RegExp(
+      `(?:\\d|[一二两俩三仨四五六七八九十百千万半几]+\\s*[整大中小散]?(?:${measures})|每\\s*(?:${measures})|按\\s*(?:每\\s*)?(?:${measures})|以\\s*(?:每\\s*)?(?:${measures})|单价|价格|价钱|[¥￥])`,
+    );
+    const semiLeadingRaw = (() => {
+      if (!semiPreceding) return '';
+      const trimmed = segment.trimStart();
+      const stopIndex = trimmed.search(semiStop);
+      const prefix = stopIndex < 0 ? trimmed : trimmed.slice(0, stopIndex);
+      return prefix.replace(/^[\s，,、:：]+|[\s，,、:：]+$/g, '');
+    })();
+    const semiLeadingStripped = semiLeadingRaw
+      .replace(/^(?:另加|再加|加上|再要|再来|再拿|还有|另外|顺便|外加|以及|此外|同款|再补|再添|还要|再给|再送|再发|再买|再订|继续|再|另|还|要|来|拿|补|添|加|给|送|发|买|订)+\s*/g, '')
+      .replace(/[\s，,、:：]+$/g, '')
+      .replace(/(?:另加|再加|加上|再要|再来|再拿|再补|再添|还要|要|来|拿|补|添|加|买|订|的)+$/g, '')
+      .replace(/[\s，,、:：]+$/g, '');
+    const semiAllowsRow = (row: QuotedPriceLine) => {
+      const rowUnits = new Set([row.unit, ...(row.units ?? [])].map(u => catalogKey(normalizeCatalogSpec(u))).filter(Boolean));
+      const segmentHardSpecs = rawSegmentHardSpecs.filter(spec => {
+        const match = /^\d+(?:\.\d+)?(.+)$/.exec(spec);
+        return !match || !rowUnits.has(catalogKey(match[1]));
+      });
+      if (segmentHardSpecs.length > 0) {
+        const rowHardSpecs = (row.specifications ?? []).flatMap(spec => parseSpecTokens(spec).hardSpecs);
+        if (nearestSpec(rowHardSpecs, specSegment, specAfter) === -Infinity) return false;
+      }
+      if (semiLeadingStripped) {
+        const allowedTerms = [
+          ...(row.customers ?? []),
+          ...(row.specifications ?? []).flatMap(spec => {
+            const key = catalogKey(normalizeCatalogSpec(spec));
+            return key ? modifierStems(key) : [];
+          }),
+        ].map(term => catalogKey(term)).filter(Boolean).sort((a, b) => b.length - a.length);
+        if (!allowedTerms.length) return false;
+        const fullyCovered = (textLead: string) => {
+          let rem = catalogKey(textLead);
+          if (!rem) return true;
+          for (const term of allowedTerms) {
+            if (rem.includes(term)) rem = rem.split(term).join('');
+          }
+          return rem.length === 0;
+        };
+        if (!fullyCovered(semiLeadingStripped) && !fullyCovered(semiLeadingRaw)) return false;
+      }
+      return true;
+    };
     const segmentCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], segment, localAfter);
     const semiCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], semiPreceding, '');
     const semiSwitchesCustomer = Boolean(semiPreceding) && candidates.some(row => {
@@ -914,8 +966,9 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     });
     const useSemiProduct = Boolean(semiPreceding) && !semiSwitchesCustomer
       && candidates.every(row => baseProductScore(row) === -Infinity);
+    if (Boolean(semiPreceding) && baseProductScore(line) === -Infinity && !semiAllowsRow(line)) continue;
     const productScore = (row: QuotedPriceLine) =>
-      useSemiProduct ? nearest(productTerms(row), semiPreceding, '') : baseProductScore(row);
+      useSemiProduct && semiAllowsRow(row) ? nearest(productTerms(row), semiPreceding, '') : baseProductScore(row);
     const product = productScore(line);
     if (line.requireProductMention && product === -Infinity) continue;
     // An incompatible unit cannot move a quote onto a different named product, closer customer, or closer specification.

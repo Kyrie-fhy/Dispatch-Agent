@@ -778,12 +778,13 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   candidates: readonly QuotedPriceLine[] = [line]): number[] {
   const source = text.normalize('NFKC').toLowerCase();
   const boundary = /[。;；!！?？\r\n]/;
-  const measures = '[箱袋盒包板卷件桶瓶个支提盘条只组份斤块]|公斤|千克';
+  const measures = '[箱袋盒包板卷件桶瓶个支提排串罐听根片盘条只组份套斤块]|公斤|千克|kg(?![a-z])';
   const priceLabelEnd = '\\s*(?:是|算|定|报价|改成|改为|调到|为)?\\s*[¥￥]?\\s*$';
   const leadingUnit = new RegExp(`每\\s*(${measures})(?:\\s*(?:单价|价格))?${priceLabelEnd}`);
   const trailingUnit = new RegExp(
     `^\\s*(?:元|块)?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})(?:\\s*(?:单价|价格))?\\s*(?:是|算|定|报价|改成|改为|调到|为)?\\s*[¥￥]?\\s*[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
   );
+  const afterMeasure = new RegExp(`^\\s*(?:${measures})`);
   const priceLabel = new RegExp(`(?:单价|价格)${priceLabelEnd}`);
   const totalLabel = /(?:一共|总共|合计|总计|共计|总价|总金额|共收|共要|总共算|一共算|共)\s*(?:是|为|收|算|付|卖)?\s*:?\s*[¥￥]?\s*$/;
   const unitIsKuai = new Set([line.unit, ...(line.units ?? [])].map(catalogKey).filter(Boolean)).has('块');
@@ -791,12 +792,13 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   for (const token of spokenNumbers(source)) {
     const rawQuoted = source.slice(token.start, token.end);
     const rawAfter = source.slice(token.end);
-    // 口语「3块一块 / 3元一块」会被 spokenNumbers 贪婪吃成「3块一」+「块」，此处还原为报价「3块」+「一块」。
-    const kuaiSplit = /^(.+?[元块])\s*([一1])$/.exec(rawQuoted);
-    const splitPerKuai = Boolean(kuaiSplit && /^\s*块/.test(rawAfter));
-    const quoted = splitPerKuai ? kuaiSplit![1] : rawQuoted;
-    const after = splitPerKuai ? `${kuaiSplit![2]}${rawAfter}` : rawAfter;
-    const tokenValue = splitPerKuai ? (spokenNumbers(quoted)[0]?.value ?? null) : token.value;
+    // 口语「3块一块 / 60块一套 / 30元一kg」或「八十二一套」会被 spokenNumbers 贪婪吃进尾字「一/1」，此处按完整计量词表还原。
+    const perUnitSplit = /^(.+?[元块]钱?)\s*([一1])$/.exec(rawQuoted);
+    const chinesePerUnitSplit = !perUnitSplit && /[十百千万亿].*[一二三四五六七八九]一$/.test(rawQuoted) && afterMeasure.test(rawAfter);
+    const splitPerUnit = Boolean(perUnitSplit && afterMeasure.test(rawAfter));
+    const quoted = splitPerUnit ? perUnitSplit![1] : chinesePerUnitSplit ? rawQuoted.slice(0, -1) : rawQuoted;
+    const after = splitPerUnit ? `${perUnitSplit![2]}${rawAfter}` : chinesePerUnitSplit ? `一${rawAfter}` : rawAfter;
+    const tokenValue = (splitPerUnit || chinesePerUnitSplit) ? (spokenNumbers(quoted)[0]?.value ?? null) : token.value;
     if (tokenValue === null) continue;
     const cents = yuanToCents(String(tokenValue));
     if (!Number.isSafeInteger(cents) || cents <= 0) continue;

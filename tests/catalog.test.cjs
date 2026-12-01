@@ -943,3 +943,64 @@ test('7.4-3 unit_mismatch branch falls back to explicit customer_prices while ke
   assert.equal(stopped.price, null);
   assert.match(stopped.priceHint, /已下架/);
 });
+
+test('7.4-fix R3-P0-4 quotedLinePrices recognizes independent measures (套/排/串/罐/听/根/片/kg) and guards kg boundaries', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  for (const source of [
+    '甲店春卷 1 包，每套 60 元',
+    '甲店春卷 1 包，60元/套',
+    '甲店春卷 1 包，60块一套',
+    '甲店春卷 1 包，60元1套',
+    '甲店春卷 1 包，60块钱一套',
+    '甲店春卷 1 包，八十二一套',
+    '甲店春卷 1 包，每排 50 元',
+    '甲店春卷 1 包，50块一排',
+    '甲店春卷 1 包，每串 15 元',
+    '甲店春卷 1 包，每罐 25 元',
+    '甲店春卷 1 包，每听 8 元',
+    '甲店春卷 1 包，每根 5 元',
+    '甲店春卷 1 包，每片 3 元',
+    '甲店春卷 1 包，每kg 30 元',
+    '甲店春卷 1 包，每KG 30 元',
+    '甲店春卷 1 包，30元/kg',
+    '甲店春卷 1 包，30块一kg',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `跨单位报价不得放行给袋装行: ${source}`);
+  }
+
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  for (const [source, expected] of [
+    ['甲店礼盒 1 套，每套 60 元', [6000]],
+    ['甲店礼盒 1 套，60元/套', [6000]],
+    ['甲店礼盒 1 套，60块一套', [6000]],
+    ['甲店礼盒 1 套，60块钱一套', [6000]],
+    ['甲店礼盒 1 套，八十二一套', [8200]],
+    ['甲店礼盒 1 套，每排 60 元', []],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), expected, source);
+  }
+
+  for (const [unit, source, expected] of [
+    ['排', '甲店酸奶 1 排，每排 50 元', [5000]],
+    ['排', '甲店酸奶 1 排，50块一排', [5000]],
+    ['串', '甲店烤串 1 串，每串 15 元', [1500]],
+    ['罐', '甲店午餐肉 1 罐，每罐 25 元', [2500]],
+    ['听', '甲店饮料 1 听，每听 8 元', [800]],
+    ['根', '甲店烤肠 1 根，每根 5 元', [500]],
+    ['片', '甲店芝士 1 片，每片 3 元', [300]],
+    ['kg', '甲店牛肉 1 kg，每kg 30 元', [3000]],
+    ['kg', '甲店牛肉 1 kg，每KG 30 元', [3000]],
+    ['kg', '甲店牛肉 1 kg，30元/kg', [3000]],
+    ['kg', '甲店牛肉 1 kg，30块一kg', [3000]],
+  ]) {
+    const product = source.match(/^甲店(.+?)\s+1/)?.[1] ?? '测试货';
+    assert.deepEqual(quotedLinePrices(source, { products: [product], customers: ['甲店'], unit }), expected, source);
+  }
+
+  // kg 边界防误匹配：英文词前缀（如 kga）不得被当作 kg 计价单位
+  const beefKg = { products: ['牛肉'], customers: ['甲店'], unit: 'kg' };
+  assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，30/kga', beefKg), []);
+  assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，30/kg', beefKg), [3000]);
+  assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，每kga 30', beefKg), []);
+  assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，每kg 30', beefKg), [3000]);
+});

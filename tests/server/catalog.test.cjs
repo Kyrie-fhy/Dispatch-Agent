@@ -2240,3 +2240,82 @@ test('7.4-fix R3-P0-3 marks ungrounded unpriced no-catalog and external lines as
   assert.ok(mixedRes.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'));
   assert.deepEqual([mixedFish.unit, mixedFish.price, mixedFish.priceSource], ['箱', '80.00', 'customer_price']);
 });
+
+test('7.4-fix R3-P0-4 blocks cross-unit quotes for 套/排/串/罐/听/根/片/kg while preserving same-unit quotes', async () => {
+  const catalog = variants([
+    ['R3D1', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R3D2', '1', '冻品', '海欣礼盒装', '海欣', '礼盒', '2kg', '单规格', '套', '50', '在售', '已核实', ''],
+    ['R3D3', '1', '冻品', '大庄园牛肉', '大庄园', '牛肉', '单规格', '单规格', 'kg', '45', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 1. 库内春卷仅有袋价 ¥6，原话报「1 包」配跨单位报价（套/排/串/罐/听/根/片/kg），绝不标为 spoken，清空非法报价并回落库内袋价 ¥6.00
+  for (const [source, quotedPrice] of [
+    ['甲店春卷 1 包，每套 60 元', '60'],
+    ['甲店春卷 1 包，60 元/套', '60'],
+    ['甲店春卷 1 包，60块一套', '60'],
+    ['甲店春卷 1 包，每排 50 元', '50'],
+    ['甲店春卷 1 包，每串 15 元', '15'],
+    ['甲店春卷 1 包，每罐 25 元', '25'],
+    ['甲店春卷 1 包，每听 8 元', '8'],
+    ['甲店春卷 1 包，每根 5 元', '5'],
+    ['甲店春卷 1 包，每片 3 元', '3'],
+    ['甲店春卷 1 包，每kg 30 元', '30'],
+    ['甲店春卷 1 包，30元/kg', '30'],
+    ['甲店春卷 1 包，每KG 30 元', '30'],
+  ]) {
+    const draft = draftWith(item('春卷', { id: `r3-p0-4-${quotedPrice}`, unit: '袋', quantity: '1', price: quotedPrice }));
+    const res = await applyCatalogToDraft(client, 'account', draft, draftWith(), catalog, source);
+    const [row] = state(draft);
+    assert.deepEqual([row.unit, row.price, row.priceSource, row.catalogStatus, row.priceHint],
+      ['袋', '6.00', 'catalog', 'active', '原报「包」已按「袋」匹配'],
+      `跨单位报价不得标为 spoken，须回落库内袋价: ${source}`);
+    assert.ok(res.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'),
+      `须记录 catalog.ungrounded_text_price_cleared: ${source}`);
+  }
+
+  // 2. 无货品库路径同样拦截跨单位报价（「每套 60 元」「60块一套」「每排 50 元」「每kg 30 元」），不得标为 spoken
+  for (const [source, quotedPrice] of [
+    ['甲店春卷 1 包，每套 60 元', '60'],
+    ['甲店春卷 1 包，60块一套', '60'],
+    ['甲店春卷 1 包，每排 50 元', '50'],
+    ['甲店春卷 1 包，每kg 30 元', '30'],
+  ]) {
+    const noCatDraft = draftWith(item('春卷', { id: `r3-p0-4-nocat-${quotedPrice}`, unit: '袋', quantity: '1', price: quotedPrice }));
+    const noCatRes = await applyCatalogToDraft(client, 'account', noCatDraft, draftWith(), [], source);
+    const [row] = state(noCatDraft);
+    assert.deepEqual([row.price, row.priceSource], [null, null], `无库跨单位报价须清空待补: ${source}`);
+    assert.ok(noCatRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'), source);
+  }
+
+  // 3. 正向对照：库内与库外单位本身为「套」的货品，报「每套 60 元」「60 元/套」「60块一套」正常保留 spoken 报价 ¥60
+  for (const [label, targetCatalog, product] of [
+    ['in-catalog', catalog, '礼盒'],
+    ['external-with-catalog', catalog, '年货礼盒'],
+    ['no-catalog', [], '礼盒'],
+  ]) {
+    for (const source of [
+      `甲店${product} 1 套，每套 60 元`,
+      `甲店${product} 1 套，60 元/套`,
+      `甲店${product} 1 套，60块一套`,
+    ]) {
+      const positiveDraft = draftWith(item(product, { id: `r3-p0-4-pos-${label}`, unit: '套', quantity: '1', price: '60' }));
+      const positiveRes = await applyCatalogToDraft(client, 'account', positiveDraft, draftWith(), targetCatalog, source);
+      const [row] = state(positiveDraft);
+      assert.deepEqual([row.unit, row.price, row.priceSource], ['套', '60', 'spoken'], `${label}: ${source}`);
+      assert.equal(Boolean(positiveRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared')),
+        false, `${label}: ${source}`);
+    }
+  }
+
+  // 4. 正向对照：单位本身为「kg」/「排」时，同单位报价同样正常保留 spoken
+  const kgDraft = draftWith(item('牛肉', { id: 'r3-p0-4-pos-kg', unit: 'kg', quantity: '1', price: '30' }));
+  await applyCatalogToDraft(client, 'account', kgDraft, draftWith(), catalog, '甲店牛肉 1 kg，每kg 30 元');
+  const [kgRow] = state(kgDraft);
+  assert.deepEqual([kgRow.unit, kgRow.price, kgRow.priceSource, kgRow.catalogStatus], ['kg', '30', 'spoken', 'active']);
+
+  const rowDraft = draftWith(item('酸奶', { id: 'r3-p0-4-pos-pai', unit: '排', quantity: '1', price: '50' }));
+  await applyCatalogToDraft(client, 'account', rowDraft, draftWith(), [], '甲店酸奶 1 排，每排 50 元');
+  const [paiRow] = state(rowDraft);
+  assert.deepEqual([paiRow.unit, paiRow.price, paiRow.priceSource], ['排', '50', 'spoken']);
+});

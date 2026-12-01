@@ -84,6 +84,83 @@ export function safeFields(op: Record<string, unknown>, invalidModel: () => neve
   return fields;
 }
 
+const imageStringFields = ['customer', 'product', 'brand', 'specification', 'unit'] as const;
+
+function cleanImagePrice(raw: string): string {
+  const cleaned = raw
+    .normalize('NFKC')
+    .trim()
+    .replace(/^[¥￥]\s*/, '')
+    .replace(/\s*(?:元\s*(?:\/\s*[\p{L}]{1,8})?|\/\s*[\p{L}]{1,8}|元)$/u, '')
+    .trim();
+  return cleaned && validTextField('price', cleaned) ? cleaned : '';
+}
+
+// 图片通道前置安全归一：宽容 null、数字与冗余备注键，清洗标价符号，非正整数数量仅置空保行而不造数。
+export function normalizeImageOperation(rawOp: unknown): Record<string, unknown> | null {
+  if (!isObject(rawOp)) return null;
+  let action: 'add';
+  if (rawOp.action === 'add') {
+    action = 'add';
+  } else if (rawOp.action === undefined || rawOp.action === null) {
+    const hasCoreField = ['customer', ...textFields].some(key => rawOp[key] !== undefined && rawOp[key] !== null);
+    if (!hasCoreField) return null;
+    action = 'add';
+  } else {
+    return null;
+  }
+
+  const normalizedOp: Record<string, unknown> = { action };
+  if (rawOp.target !== undefined && rawOp.target !== null) {
+    normalizedOp.target = rawOp.target;
+  }
+
+  for (const key of imageStringFields) {
+    const value = rawOp[key];
+    if (value === undefined || value === null) continue;
+    if (!readable(value, 200)) return null;
+    const trimmed = value.trim();
+    if (trimmed) normalizedOp[key] = trimmed;
+  }
+
+  if ('price' in rawOp && rawOp.price !== undefined && rawOp.price !== null) {
+    const value = rawOp.price;
+    if (typeof value === 'number') {
+      if (Number.isFinite(value) && value > 0) {
+        const text = String(value);
+        normalizedOp.price = validTextField('price', text) ? text : '';
+      } else {
+        normalizedOp.price = '';
+      }
+    } else if (typeof value === 'string') {
+      if (!readable(value, 200)) return null;
+      normalizedOp.price = cleanImagePrice(value);
+    } else {
+      return null;
+    }
+  }
+
+  if ('quantity' in rawOp && rawOp.quantity !== undefined && rawOp.quantity !== null) {
+    const value = rawOp.quantity;
+    if (typeof value === 'number') {
+      if (Number.isFinite(value) && value > 0) {
+        const text = String(value);
+        normalizedOp.quantity = validTextField('quantity', text) ? text : '';
+      } else {
+        normalizedOp.quantity = '';
+      }
+    } else if (typeof value === 'string') {
+      if (!readable(value, 200)) return null;
+      const trimmed = value.normalize('NFKC').trim();
+      normalizedOp.quantity = trimmed && validTextField('quantity', trimmed) ? trimmed : '';
+    } else {
+      return null;
+    }
+  }
+
+  return normalizedOp;
+}
+
 export type ProductConflict = { customer: string; product: string; brand: string; specification: string; unit: string;
   quantity: string; existingRow: Pick<ItemInput, 'id' | 'product' | 'brand' | 'specification' | 'unit' | 'quantity'> };
 
@@ -159,7 +236,8 @@ function prepareOrder(draft: TripDraft, output: unknown, partyNames: Set<string>
   const referenceScore = ({ customer, item }: typeof original[number]) =>
     [...new Set([customer.customer, ...productFields.map(field => item[field])].map(compact))]
       .filter(term => term && source.includes(term)).length;
-  for (const op of output.operations as unknown[]) {
+  for (const rawOp of output.operations as unknown[]) {
+    const op = image ? normalizeImageOperation(rawOp) : rawOp;
     if (!isObject(op) || (op.action !== 'add' && (image || op.action !== 'fill'))
         || Object.keys(op).some(key => !['action', 'target', 'customer', ...textFields].includes(key))) invalidModel();
     if (!readable(op.customer ?? '', 200)) invalidModel();

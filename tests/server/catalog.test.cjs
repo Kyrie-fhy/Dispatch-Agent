@@ -3613,3 +3613,78 @@ test('7.4-fix R7-P0-5 preserves explicit spoken price on semicolon-delimited omi
     assert.equal(previewTrip(noCatDraft, true).totalCents, 12000, label);
   }
 });
+
+test('7.4-fix R7-P1-1 emits unit confirmation receipt only after unit_mismatch is actually cleared in mixed turns', async () => {
+  const twoProdCatalog = variants([
+    ['R7F1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R7F2', '1', '冻品', '水饺', '', '水饺', '', '单规格', '袋', '20', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  for (const [mode, catalogArg, catalogEnabled, expectedDumplingPrice, expectedRollPrice] of [
+    ['with-catalog', twoProdCatalog, true, '20.00', '6.00'],
+    ['no-catalog', [], false, null, null],
+  ]) {
+    const blockedDraft = draftWith(item('春卷', {
+      id: `r7-p1-1-roll-${mode}`,
+      specification: catalogEnabled ? '500g' : '',
+      unit: '袋',
+      quantity: '3',
+      price: null,
+      priceSource: null,
+      catalogStatus: 'unit_mismatch',
+      priceHint: '原话未提到该计价单位，请核对单位后再配价',
+    }));
+
+    // 1. 混合回合反向：「甲店春卷不按袋算，另加水饺2袋」（春卷同值 unit='袋' + 新增水饺 2袋）
+    //    -> 水饺写入，春卷保持 unit_mismatch + price: null，且合并回执中绝不含「确认单位：袋」
+    const mixedBefore = structuredClone(blockedDraft);
+    const mixedSource = '甲店春卷不按袋算，另加水饺2袋';
+    const mixedEdit = prepareEdits(
+      mixedBefore,
+      {
+        operations: [
+          { action: 'update', target: 1, unit: '袋' },
+          { action: 'add', customer: '甲店', product: '水饺', quantity: '2', unit: '袋' },
+        ],
+      },
+      [],
+      mixedSource,
+      undefined,
+      false,
+      undefined,
+      catalogEnabled,
+    );
+    assert.ok(mixedEdit.draft, `${mode}: ${JSON.stringify(mixedEdit)}`);
+    const mixedCatalog = await applyCatalogToDraft(client, 'account', mixedEdit.draft, mixedBefore, catalogArg, mixedSource);
+    const [roll, dumpling] = state(mixedEdit.draft);
+    assert.deepEqual([roll.unit, roll.price, roll.priceSource, roll.catalogStatus], ['袋', null, null, 'unit_mismatch'], mode);
+    assert.match(roll.priceHint, /原话未提到该计价单位/, mode);
+    assert.deepEqual([dumpling.product, dumpling.quantity, dumpling.unit, dumpling.price], ['水饺', '2', '袋', expectedDumplingPrice], mode);
+    const mixedLines = [...mixedEdit.lines, ...mixedCatalog.lines];
+    assert.equal(mixedLines.some(line => line.includes('确认单位：袋')), false, `${mode}: 拦截未解除不得输出确认单位：袋: ${JSON.stringify(mixedLines)}`);
+    assert.equal(mixedLines.some(line => line.includes('原话未提到该计价单位')), false, `${mode}: 未变化拦截行不重复刷屏: ${JSON.stringify(mixedLines)}`);
+
+    // 2. 正向单独确认：「甲店春卷按袋算」-> 解除拦截且回执清晰包含「确认单位：袋」
+    const posBefore = structuredClone(blockedDraft);
+    const posSource = '甲店春卷按袋算';
+    const posEdit = prepareEdits(
+      posBefore,
+      { operations: [{ action: 'update', target: 1, unit: '袋' }] },
+      [],
+      posSource,
+      undefined,
+      false,
+      undefined,
+      catalogEnabled,
+    );
+    assert.ok(posEdit.draft, `${mode}: ${JSON.stringify(posEdit)}`);
+    const posCatalog = await applyCatalogToDraft(client, 'account', posEdit.draft, posBefore, catalogArg, posSource);
+    const [posRoll] = state(posEdit.draft);
+    assert.equal(posRoll.catalogStatus === 'unit_mismatch', false, mode);
+    assert.equal(posRoll.price, expectedRollPrice, mode);
+    const posLines = [...posEdit.lines, ...posCatalog.lines];
+    assert.ok(posLines.some(line => line.includes('确认单位：袋')), `${mode}: 正向确认应输出确认单位：袋: ${JSON.stringify(posLines)}`);
+    assert.equal(posLines.includes('已补充客户或货品信息'), false, `${mode}: 不应夹带兜底文案: ${JSON.stringify(posLines)}`);
+  }
+});

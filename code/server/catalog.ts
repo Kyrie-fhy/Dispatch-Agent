@@ -1046,6 +1046,12 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   catalog?: readonly CatalogVariant[], sourceText?: string) {
   const lines: string[] = [];
   const decisions: ControlDecision[] = [];
+  const appendConfirmedUnit = (customer: CustomerDraft, previous: ItemInput | undefined, finalItem: ItemInput) => {
+    if (previous && isUngroundedUnitMismatch(previous) && !isUngroundedUnitMismatch(finalItem)
+      && finalItem.unit === previous.unit) {
+      lines.push(`${customer.customer} ${finalItem.product} 确认单位：${finalItem.unit}`.trim());
+    }
+  };
   const changes: { draftCustomerId: string; lineId: string; product: string; status: ItemInput['catalogStatus'];
     priceSource: ItemInput['priceSource'];
     price: string | null; priceHint: string | null;
@@ -1170,11 +1176,15 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
             const { catalogStatus: _status, priceHint: _hint, ...cleared } = item;
             customer.items[index] = cleared;
           }
+          appendConfirmedUnit(customer, previous, customer.items[index]);
           continue;
         }
         const freshTextPrice = isFreshTextPrice(item);
         const incomingPrice = nullablePrice(item.price)!;
-        if (!freshTextPrice && unitGrounded) continue;
+        if (!freshTextPrice && unitGrounded) {
+          appendConfirmedUnit(customer, previous, customer.items[index]);
+          continue;
+        }
         const quote = quoteByItem.get(item);
         const quoted = quote && unitGrounded ? quotedLinePrices(sourceText, quote, quotes) : [];
         const purePriceReply = Boolean(unitGrounded && previous && nullablePrice(previous.price) === null
@@ -1186,6 +1196,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
           } else {
             customer.items[index] = { ...item, priceSource: 'spoken' };
           }
+          appendConfirmedUnit(customer, previous, customer.items[index]);
           continue;
         }
         const protectPrevious = unitGrounded && previous && !itemIdentityChanged(item, previous)
@@ -1195,6 +1206,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
           ...(!unitGrounded && !protectPrevious ? { catalogStatus: 'unit_mismatch' as const, priceHint: UNGROUNDED_UNIT_HINT } : {}) };
         customer.items[index] = previous && sameDraftItem(previous, clearedItem)
           ? structuredClone(previous) : clearedItem;
+        appendConfirmedUnit(customer, previous, customer.items[index]);
         if (!protectPrevious) {
           const target = `${customer.customer} ${item.product}`.trim();
           decisions.push({
@@ -1441,7 +1453,11 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         ...(lineTarget ? { target: lineTarget } : {}),
       });
     }
-    customer.items[index] = previous && sameDraftItem(previous, next) ? structuredClone(previous) : next;
+    const unchanged = Boolean(previous && sameDraftItem(previous, next));
+    const finalItem = unchanged ? structuredClone(previous!) : next;
+    customer.items[index] = finalItem;
+    appendConfirmedUnit(customer, previous, finalItem);
+    if (unchanged) continue;
     const update = catalogPriceUpdate(customer, previous ?? { ...item, price: null, priceSource: null }, next);
     const spokenName = spokenBrandProduct && spokenBrandProduct !== catalogKey(input.brand + input.product)
       ? spokenBrandProduct : spokenProduct && spokenProduct !== catalogKey(input.product) ? spokenProduct : undefined;

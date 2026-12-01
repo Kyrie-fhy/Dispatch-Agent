@@ -221,6 +221,7 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
   let conflicts: ReturnType<typeof mergeOrder>['conflicts'] = [];
   const confirmations: string[] = [];
   let deleting = false;
+  let confirmedUngroundedCount = 0;
   const names = new Set(parties.map(party => normalized(party.name)));
   const response = normalized(source);
   const priorText = previous?.payload.sourceText ?? previous?.text;
@@ -432,9 +433,7 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
     }
     const identityChanged = itemIdentityChanged(row.item, old.item);
     if (identityChanged || confirmingUngroundedUnit) clearCatalogIdentity(row.item);
-    if (confirmingUngroundedUnit && !identityChanged) {
-      lines.push(`${label} 确认单位：${row.item.unit}`.trim());
-    }
+    if (confirmingUngroundedUnit && !identityChanged) confirmedUngroundedCount++;
     if (!fields.price && (unitChanged || productChanged || (identityChanged
       && (row.item.priceSource === 'catalog' || row.item.priceSource === 'customer_history')))) {
       row.item.price = null;
@@ -481,7 +480,7 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
   if (JSON.stringify(next.customers) === JSON.stringify(draft.customers)) {
     return questions.length ? withDecisions({ questions, conflicts }) : issues('本趟订单已有相同内容，请核对明细。');
   }
-  if (!lines.length) lines.push('已补充客户或货品信息');
+  if (!lines.length && !confirmedUngroundedCount) lines.push('已补充客户或货品信息');
   return withDecisions({ draft: { ...next, revision: draft.revision + 1 }, lines, added,
     ...(questions.length ? { questions, conflicts } : {}) });
 }

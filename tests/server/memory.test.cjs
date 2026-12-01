@@ -1926,3 +1926,98 @@ test('7.4-fix R7-P0-4 AgentRuntime keeps unit_mismatch blocked on negated edit-t
   });
   assert.equal(preview2.totalCents, 0);
 });
+
+test('7.4-fix R7-P1-1 AgentRuntime omits unit confirmation receipt in mixed turn when spring roll stays blocked and emits it on positive confirmation', { timeout: 30_000 }, async t => {
+  const stores = await isolatedDatabase(t);
+  const accountId = await login(stores, 'a');
+  const catalogStore = new CatalogStore(stores.db);
+  await catalogStore.importCsv('dev:a', exportCatalogCsv([
+    {
+      productCode: 'R7F1', variantCode: '1', category: '冻品', product: '春卷', brand: '',
+      packaging: '500g', flavorOrGrade: null, specification: '500g', unit: '袋',
+      priceCents: 600, status: 'active', aliases: [],
+    },
+    {
+      productCode: 'R7F2', variantCode: '1', category: '冻品', product: '水饺', brand: '',
+      packaging: '', flavorOrGrade: null, specification: '', unit: '袋',
+      priceCents: 2000, status: 'active', aliases: [],
+    },
+  ]));
+
+  const agentModel = async messages => {
+    if (messages.at(-1)?.role === 'tool') {
+      return { role: 'assistant', content: '已整理本趟订单。', tool_calls: [] };
+    }
+    const payload = JSON.parse(messages.at(-1).content);
+    const userMsg = String(payload.text || '');
+    const operations = userMsg.includes('3件')
+      ? [{ action: 'add', customer: '甲店', product: '春卷', brand: '', specification: '500g', quantity: '3', unit: '袋' }]
+      : userMsg.includes('水饺')
+        ? [
+          { action: 'update', target: 1, unit: '袋' },
+          { action: 'add', customer: '甲店', product: '水饺', brand: '', specification: '', quantity: '2', unit: '袋' },
+        ]
+        : [{ action: 'update', target: 1, unit: '袋' }];
+    return {
+      role: 'assistant',
+      content: null,
+      tool_calls: [{
+        id: `tc-r7-p1-1-${randomUUID()}`,
+        type: 'function',
+        function: {
+          name: 'edit_draft',
+          arguments: JSON.stringify({ operations }),
+        },
+      }],
+    };
+  };
+  const intentModel = async () => ({ draft: true, preview: false, query: false, answering: false });
+  const runtime = new AgentRuntime(stores.pool, stores.trips, new TextOrders(stores.pool), agentModel, intentModel);
+  const submitAndWait = async text => {
+    const current = (await stores.trips.workspace(accountId)).draft;
+    const { turnId } = await runtime.submit(accountId, readTurnInput({
+      draftId: current.id, revision: current.revision, requestId: randomUUID(), text,
+    }), async () => {});
+    let turn;
+    for (let i = 0; i < 200; i++) {
+      turn = (await runtime.store.conversation(accountId)).turns.find(candidate => candidate.id === turnId);
+      if (turn && turn.status !== 'running') break;
+      await pause(25);
+    }
+    const draft = (await stores.trips.workspace(accountId)).draft;
+    return { draft, turn };
+  };
+
+  // 1. 首轮：「甲店春卷500g 3件」，模型吐 3 袋 -> 拦截 unit_mismatch
+  const turn1 = await submitAndWait('甲店春卷500g 3件');
+  const c1 = turn1.draft.customers.find(entry => entry.customer === '甲店');
+  const r1 = c1.items.find(item => item.product === '春卷');
+  assert.deepEqual([r1.quantity, r1.unit, r1.price, r1.catalogStatus], ['3', '袋', null, 'unit_mismatch']);
+
+  // 2. 二轮混合回合：「甲店春卷不按袋算，另加水饺2袋」-> 水饺入单（¥20/袋，预览 4000 分），春卷保持拦截，回执绝不出现「确认单位：袋」
+  const turn2 = await submitAndWait('甲店春卷不按袋算，另加水饺2袋');
+  assert.equal(turn2.turn.status, 'completed');
+  const c2 = turn2.draft.customers.find(entry => entry.id === c1.id);
+  const r2Roll = c2.items.find(item => item.id === r1.id);
+  const r2Dumpling = c2.items.find(item => item.product === '水饺');
+  assert.deepEqual([r2Roll.unit, r2Roll.price, r2Roll.priceSource, r2Roll.catalogStatus], ['袋', null, null, 'unit_mismatch']);
+  assert.match(r2Roll.priceHint, /原话未提到该计价单位/);
+  assert.deepEqual([r2Dumpling.quantity, r2Dumpling.unit, r2Dumpling.price, r2Dumpling.priceSource], ['2', '袋', '20.00', 'catalog']);
+  assert.equal(JSON.stringify(turn2.turn.events).includes('确认单位：袋'), false, '混合回合春卷仍拦截时绝不输出确认单位：袋');
+  const preview2 = await stores.trips.preview(accountId, {
+    draftId: turn2.draft.id, revision: turn2.draft.revision, requestId: randomUUID(),
+  });
+  assert.equal(preview2.totalCents, 4000);
+
+  // 3. 三轮：「甲店春卷按袋算」-> 解除拦截并配 ¥6.00（预览 5800 分），且回执正常输出「确认单位：袋」
+  const turn3 = await submitAndWait('甲店春卷按袋算');
+  assert.equal(turn3.turn.status, 'completed');
+  const c3 = turn3.draft.customers.find(entry => entry.id === c1.id);
+  const r3Roll = c3.items.find(item => item.id === r1.id);
+  assert.deepEqual([r3Roll.unit, r3Roll.price, r3Roll.priceSource, r3Roll.catalogStatus], ['袋', '6.00', 'catalog', 'active']);
+  assert.equal(JSON.stringify(turn3.turn.events).includes('确认单位：袋'), true, '解除拦截后应正常输出确认单位：袋');
+  const preview3 = await stores.trips.preview(accountId, {
+    draftId: turn3.draft.id, revision: turn3.draft.revision, requestId: randomUUID(),
+  });
+  assert.equal(preview3.totalCents, 5800);
+});

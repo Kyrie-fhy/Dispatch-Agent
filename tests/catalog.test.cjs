@@ -1062,3 +1062,33 @@ test('7.4-fix R4-P0-5 quotedLinePrices supports colons after leading unit and pr
   assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，每kg：30元', { products: ['牛肉'], customers: ['甲店'], unit: 'kg' }), [3000]);
   assert.deepEqual(quotedLinePrices('甲店水饺 1 箱，每箱: 80元', { products: ['水饺'], customers: ['甲店'], unit: '箱' }), [8000]);
 });
+
+test('7.4-fix R5-P0-2 quotedLinePrices normalizes specifications via normalizeCatalogSpec and guards numeric boundaries', () => {
+  const row500g = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const row1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const row1500g = { products: ['春卷'], customers: ['甲店'], specifications: ['1500g'], unit: '袋' };
+
+  // 1. 中文重量等价写法（1公斤/1千克 -> 1kg、500克 -> 500g、空格与全半角）统一归属最近规格行
+  for (const source of [
+    '甲店春卷500g 1袋，春卷1公斤 2袋，每袋60元',
+    '甲店春卷500克 1袋，春卷1千克 2袋，每袋60元',
+    '甲店春卷500 g 1袋，春卷1 公斤 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row500g, [row500g, row1kg]), [], `500g 行不得抢走 1公斤/1千克 报价: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, row1kg, [row500g, row1kg]), [6000], `1kg 行应命中 1公斤/1千克 报价: ${source}`);
+  }
+
+  // 反向顺序：500克在后时 500g 行命中，1kg 行不串价
+  const revSource = '甲店春卷1千克 1袋，春卷500克 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(revSource, row1kg, [row1kg, row500g]), []);
+  assert.deepEqual(quotedLinePrices(revSource, row500g, [row1kg, row500g]), [6000]);
+
+  // 2. 数值规格边界：500g 不得命中 1500g 尾部
+  const numSource = '甲店春卷500g 1袋，春卷1500g 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(numSource, row500g, [row500g, row1500g]), []);
+  assert.deepEqual(quotedLinePrices(numSource, row1500g, [row500g, row1500g]), [6000]);
+
+  const numRevSource = '甲店春卷1500g 1袋，春卷500g 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(numRevSource, row1500g, [row1500g, row500g]), []);
+  assert.deepEqual(quotedLinePrices(numRevSource, row500g, [row1500g, row500g]), [6000]);
+});

@@ -819,11 +819,35 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
 
     const segment = local || (before.slice(0, -1).split(boundary).pop() ?? '');
     const localAfter = after.split(boundary)[0];
+    const specSegment = normalizeCatalogSpec(segment).toLowerCase();
+    const specAfter = normalizeCatalogSpec(localAfter).toLowerCase();
     // Reuse the closest preceding mention, and allow a leading price when this clause names the row afterwards.
     const nearest = (terms: readonly string[], preceding: string, following: string) =>
       terms.reduce((score, raw) => {
         const term = raw.normalize('NFKC').trim().toLowerCase();
         if (!term) return score;
+        const index = preceding.lastIndexOf(term);
+        if (index >= 0) return Math.max(score, (index + term.length) * 1000 + term.length);
+        const followingIndex = following.indexOf(term);
+        return followingIndex < 0 ? score : Math.max(score, -100000 - followingIndex * 1000 + term.length);
+      }, -Infinity);
+    const nearestSpec = (terms: readonly string[], preceding: string, following: string) =>
+      terms.reduce((score, raw) => {
+        const term = normalizeCatalogSpec(raw).toLowerCase();
+        if (!term) return score;
+        if (/^\d/.test(term)) {
+          const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const suffixGuard = /[a-z]$/i.test(term) ? '(?![a-z])' : /\d$/.test(term) ? '(?!\\d)' : '';
+          const pattern = new RegExp(`(?<![\\d.])${escaped}${suffixGuard}`, 'g');
+          let lastEnd = -1;
+          let hit: RegExpExecArray | null;
+          while ((hit = pattern.exec(preceding))) {
+            lastEnd = hit.index + hit[0].length;
+          }
+          if (lastEnd >= 0) return Math.max(score, lastEnd * 1000 + term.length);
+          const followingIndex = following.search(new RegExp(`(?<![\\d.])${escaped}${suffixGuard}`));
+          return followingIndex < 0 ? score : Math.max(score, -100000 - followingIndex * 1000 + term.length);
+        }
         const index = preceding.lastIndexOf(term);
         if (index >= 0) return Math.max(score, (index + term.length) * 1000 + term.length);
         const followingIndex = following.indexOf(term);
@@ -837,7 +861,7 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const sameProduct = candidates.filter(row => productScore(row) === product);
     const scores = (row: QuotedPriceLine) => [
       nearest(row.customers ?? [], before, localAfter),
-      nearest(row.specifications ?? [], segment, localAfter),
+      nearestSpec(row.specifications ?? [], specSegment, specAfter),
     ];
     const [customer, spec] = scores(line);
     if (sameProduct.some(row => {

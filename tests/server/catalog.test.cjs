@@ -2800,3 +2800,39 @@ test('7.4-fix R5-P0-1 narrows omitted-name peer spec boundaries without crossing
   assert.deepEqual([contBox.unit, contBox.price, contBox.priceSource], ['箱', '80', 'spoken']);
   assert.deepEqual([contBag.unit, contBag.price, contBag.priceSource], ['袋', '20', 'spoken']);
 });
+
+test('7.4-fix R5-P0-2 blocks cross-spec spoken price when source uses equivalent Chinese weight units', async () => {
+  const catalog = variants([
+    ['R5B1', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R5B1', '2', '冻品', '海欣春卷1kg', '海欣', '春卷', '1kg', '单规格', '袋', '10', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const source = '甲店春卷500g 1袋，春卷1公斤 2袋，每袋60元';
+
+  // 1. 反向拦截：模型把 ¥60 误填到 500g 行、1kg 行未填价
+  //    -> 500g 行清空非法报价（记录 catalog.ungrounded_text_price_cleared）并回落库内价 ¥6.00，1kg 行走库内价 ¥10.00
+  const wrongDraft = draftWith(
+    item('春卷', { id: 'r5-p0-2-wrong-500g', specification: '500g', unit: '袋', quantity: '1', price: '60' }),
+    item('春卷', { id: 'r5-p0-2-wrong-1kg', specification: '1kg', unit: '袋', quantity: '2', price: null }),
+  );
+  const wrongRes = await applyCatalogToDraft(client, 'account', wrongDraft, draftWith(), catalog, source);
+  const [wrong500g, wrong1kg] = state(wrongDraft);
+  assert.deepEqual([wrong500g.unit, wrong500g.price, wrong500g.priceSource, wrong500g.catalogStatus],
+    ['袋', '6.00', 'catalog', 'active'], '500g 行不得把 1公斤 后的每袋60元保存为 spoken');
+  assert.deepEqual([wrong1kg.unit, wrong1kg.price, wrong1kg.priceSource, wrong1kg.catalogStatus],
+    ['袋', '10.00', 'catalog', 'active']);
+  assert.ok(wrongRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'));
+
+  // 2. 正向对照：模型把 ¥60 正确填到 1kg 行 -> 1kg 行保留 spoken ¥60、500g 行走库内价 ¥6.00
+  const rightDraft = draftWith(
+    item('春卷', { id: 'r5-p0-2-right-500g', specification: '500g', unit: '袋', quantity: '1', price: null }),
+    item('春卷', { id: 'r5-p0-2-right-1kg', specification: '1kg', unit: '袋', quantity: '2', price: '60' }),
+  );
+  const rightRes = await applyCatalogToDraft(client, 'account', rightDraft, draftWith(), catalog, source);
+  const [right500g, right1kg] = state(rightDraft);
+  assert.deepEqual([right500g.unit, right500g.price, right500g.priceSource, right500g.catalogStatus],
+    ['袋', '6.00', 'catalog', 'active']);
+  assert.deepEqual([right1kg.unit, right1kg.price, right1kg.priceSource, right1kg.catalogStatus],
+    ['袋', '60', 'spoken', 'active']);
+  assert.equal(Boolean(rightRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
+});

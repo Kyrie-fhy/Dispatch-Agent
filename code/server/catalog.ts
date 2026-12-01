@@ -673,7 +673,7 @@ function extractScopeUnits(
     `(?:^|[^\\d.])(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*(${alternation})(?![a-z])`,
     'gi',
   );
-  const editTargetVerbs = '改成|改为|改到|改至|换成|换为|换到|变更为|变为|调整为|调成|调到|调至';
+  const editTargetVerbs = '改成|改为|改到|改至|换成|换为|换到|换至|变更为|变更成|变更到|变更至|变为|变成|调整为|调整成|调整到|调整至|调成|调为|调到|调至';
   const editPattern = (alternation: string) => new RegExp(
     `(?:${editTargetVerbs}|(?<!不要|别)按|单位(?:是|为|${editTargetVerbs})?)\\s*(${alternation})(?![a-z])`,
     'gi',

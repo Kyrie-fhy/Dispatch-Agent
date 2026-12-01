@@ -779,10 +779,11 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   const source = text.normalize('NFKC').toLowerCase();
   const boundary = /[。;；!！?？\r\n]/;
   const measures = '[箱袋盒包板卷件桶瓶个支提排串罐听根片盘条只组份套斤块]|公斤|千克|kg(?![a-z])';
-  const priceLabelEnd = '\\s*(?:是|算|定|报价|改成|改为|调到|为)?\\s*[:：]?\\s*[¥￥]?\\s*$';
+  const priceLabelConnector = '\\s*(?:是|算|定|报价|改成|改为|改到|调到|为)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*';
+  const priceLabelEnd = `${priceLabelConnector}$`;
   const leadingUnit = new RegExp(`每\\s*(${measures})(?:\\s*(?:单价|价格))?${priceLabelEnd}`);
   const trailingUnit = new RegExp(
-    `^\\s*(?:元|块)?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})(?:\\s*(?:单价|价格))?\\s*(?:是|算|定|报价|改成|改为|调到|为)?\\s*[:：]?\\s*[¥￥]?\\s*[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
+    `^\\s*(?:元|块)?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})(?:\\s*(?:单价|价格))?${priceLabelConnector}[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
   );
   const afterMeasure = new RegExp(`^\\s*(?:${measures})`);
   const priceLabel = new RegExp(`(?:单价|价格)${priceLabelEnd}`);

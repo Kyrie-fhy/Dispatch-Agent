@@ -2913,3 +2913,39 @@ test('7.4-fix R5-P0-3 covers edit target verbs (改到/改至/换到/调到/调�
     }
   }
 });
+
+test('7.4-fix R5-P0-4 blocks cross-unit quotes with approximate modifiers and keeps same-unit spoken prices', async () => {
+  const catalog = variants([
+    ['R5D1', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R5D2', '1', '冻品', '海欣礼盒装', '海欣', '礼盒', '2kg', '单规格', '套', '50', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 1. 反向拦截：库内春卷袋价 ¥6，发送「甲店春卷2包，每套：约60元」等跨单位约数报价，模型吐 2 袋 × ¥60
+  //    -> 清空非法报价（记录 catalog.ungrounded_text_price_cleared）并回落库内袋价 ¥6.00，预览 ¥12.00（1200分）
+  for (const source of [
+    '甲店春卷2包，每套：约60元',
+    '甲店春卷2包，每套: 大约60元',
+    '甲店春卷2包，每套大概60元',
+  ]) {
+    const draft = draftWith(item('春卷', { id: 'r5-p0-4-roll', unit: '袋', quantity: '2', price: '60' }));
+    const res = await applyCatalogToDraft(client, 'account', draft, draftWith(), catalog, source);
+    const [row] = state(draft);
+    assert.deepEqual([row.unit, row.price, row.priceSource, row.catalogStatus, row.priceHint],
+      ['袋', '6.00', 'catalog', 'active', '原报「包」已按「袋」匹配'], source);
+    assert.equal(previewTrip(draft, true).totalCents, 1200, source);
+    assert.ok(res.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'), source);
+  }
+
+  // 2. 正向对照：同单位礼盒正常保留 spoken ¥60
+  for (const source of [
+    '甲店礼盒2套，每套：约60元',
+    '甲店礼盒2套，每套: 大概60元',
+  ]) {
+    const draft = draftWith(item('礼盒', { id: 'r5-p0-4-gift', unit: '套', quantity: '2', price: '60' }));
+    const res = await applyCatalogToDraft(client, 'account', draft, draftWith(), catalog, source);
+    const [row] = state(draft);
+    assert.deepEqual([row.unit, row.price, row.priceSource], ['套', '60', 'spoken'], source);
+    assert.equal(Boolean(res.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared')), false, source);
+  }
+});

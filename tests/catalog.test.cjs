@@ -1092,3 +1092,30 @@ test('7.4-fix R5-P0-2 quotedLinePrices normalizes specifications via normalizeCa
   assert.deepEqual(quotedLinePrices(numRevSource, row1500g, [row1500g, row500g]), []);
   assert.deepEqual(quotedLinePrices(numRevSource, row500g, [row1500g, row500g]), [6000]);
 });
+
+test('7.4-fix R5-P0-4 quotedLinePrices supports approximate modifiers after price labels and colons', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  for (const source of [
+    '甲店春卷2包，每套：约60元',
+    '甲店春卷2包，每套: 大约60元',
+    '甲店春卷2包，每套大概60元',
+    '甲店春卷2包，每箱大概80元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `带约数修饰词的跨单位报价不得放行给袋装行: ${source}`);
+  }
+
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  for (const source of [
+    '甲店礼盒2套，每套：约60元',
+    '甲店礼盒2套，每套: 大概60元',
+    '甲店礼盒2套，每套大约60元',
+    '甲店礼盒2套，单价改到约60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), [6000], `同单位带约数报价应放行: ${source}`);
+  }
+
+  assert.deepEqual(
+    quotedLinePrices('甲店水饺2箱，每箱大概80元', { products: ['水饺'], customers: ['甲店'], unit: '箱' }),
+    [8000],
+  );
+});

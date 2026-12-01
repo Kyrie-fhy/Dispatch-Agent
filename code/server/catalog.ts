@@ -281,20 +281,40 @@ function splitClauseByCustomers(
   return segments;
 }
 
+type TokenizedSentence = {
+  precededBySemicolon: boolean;
+  segments: ScopedSegment[];
+};
+
 function tokenizeSentencesByCustomer(
   rawSource: string,
   customerMentions: readonly string[],
   otherCustomerMentions: readonly string[],
   allKnownProductTerms: readonly string[],
-): ScopedSegment[][] {
-  const sentences = rawSource.split(/[。；;\n！？!?]+/).map(part => part.trim()).filter(Boolean);
+): TokenizedSentence[] {
+  const rawParts = rawSource.split(/([。；;\n！？!?]+)/);
+  const sentenceEntries: { text: string; precededBySemicolon: boolean }[] = [];
+  let pendingSep = '';
+  for (let idx = 0; idx < rawParts.length; idx++) {
+    if (idx % 2 === 1) {
+      pendingSep += rawParts[idx];
+      continue;
+    }
+    const text = rawParts[idx].trim();
+    if (!text) continue;
+    const precededBySemicolon = sentenceEntries.length > 0
+      && /[；;]/.test(pendingSep)
+      && !/[。\n！？!?]/.test(pendingSep);
+    sentenceEntries.push({ text, precededBySemicolon });
+    pendingSep = '';
+  }
   let activeOwner: CustomerOwner = 'none';
-  return sentences.map(sentence => {
+  return sentenceEntries.map(({ text: sentence, precededBySemicolon }) => {
     let pendingBare = false;
     const rawClauses = sentence.split(/[，,、]+/).map(part => part.trim()).filter(Boolean);
     const flat = rawClauses.flatMap(clause =>
       splitClauseByCustomers(clause, customerMentions, otherCustomerMentions, allKnownProductTerms));
-    return flat.map(segment => {
+    const segments = flat.map(segment => {
       let owner: CustomerOwner;
       if (segment.explicitOwner !== 'none') {
         owner = pendingBare ? mergeCustomerOwner(activeOwner, segment.explicitOwner) : segment.explicitOwner;
@@ -306,6 +326,7 @@ function tokenizeSentencesByCustomer(
       }
       return { ...segment, owner };
     });
+    return { precededBySemicolon, segments };
   });
 }
 
@@ -322,7 +343,8 @@ function customerFallbackScopes(
   allKnownProductTerms: readonly string[],
 ): string[] {
   if (!otherCustomerMentions.length) return [rawSource];
-  const segments = tokenizeSentencesByCustomer(rawSource, customerMentions, otherCustomerMentions, allKnownProductTerms).flat();
+  const segments = tokenizeSentencesByCustomer(rawSource, customerMentions, otherCustomerMentions, allKnownProductTerms)
+    .flatMap(sentence => sentence.segments);
   return selectCustomerScoped(segments).map(segment => segment.text);
 }
 
@@ -458,42 +480,56 @@ function matchingProductClauses(
 
   const collect = (targetTerms: readonly string[]) => {
     const results: { text: string; owner: CustomerOwner }[] = [];
-    for (const segments of tokenized) {
+    for (let s = 0; s < tokenized.length; s++) {
+      const { segments } = tokenized[s];
       for (let i = 0; i < segments.length; i++) {
         const key = catalogKey(segments[i].text);
         if (!targetTerms.some(term => key.includes(term))) continue;
         // 若首段明确属于同名其他规格（如「甲店海欣春卷500g 1件，1kg 2袋」中为 1kg 行匹配到首段品名），
-        // 向后提取同一客户下省略品名、带本规格的续句作为独立作用域，避免借入前段其他规格的数量单位。
+        // 向后提取同一客户下省略品名、带本规格的续句（含同客户分号续句）作为独立作用域，避免借入前段其他规格的数量单位。
         if (specScope?.hasDifferentSpecPeer && specMatcher.hitsOtherSpec(segments[i].text)
           && !specMatcher.hitsSelfSpec(segments[i].text)) {
-          let j = i + 1;
-          while (j < segments.length) {
-            if (segments[j].explicitOwner !== 'none' && segments[j].owner !== segments[i].owner) break;
-            const nextKey = catalogKey(segments[j].text);
-            if (allKnownTerms.some(term => nextKey.includes(term))) break;
-            if (specMatcher.hitsSelfSpec(segments[j].text)) {
-              const specGroup = [segments[j].text];
-              let k = j + 1;
-              while (k < segments.length) {
-                if (segments[k].explicitOwner !== 'none' && segments[k].owner !== segments[i].owner) break;
-                const contKey = catalogKey(segments[k].text);
-                if (allKnownTerms.some(term => contKey.includes(term))) break;
-                if (specScope.otherSpecGroups?.length && specMatcher.hitsOtherSpec(segments[k].text)
-                  && !specMatcher.hitsSelfSpec(segments[k].text)) break;
-                specGroup.push(segments[k].text);
-                k++;
+          let blocked = false;
+          const scanSpecContinuations = (list: readonly ScopedSegment[], startIndex: number) => {
+            let j = startIndex;
+            while (j < list.length) {
+              if (list[j].explicitOwner !== 'none' && list[j].owner !== segments[i].owner) {
+                blocked = true;
+                break;
               }
-              results.push({
-                text: narrowClauseForItem(
-                  specGroup.join('，'), productMentions, otherMentions, qualifiedSelfMentions, specQualifiedMentions,
-                  selfDistinctSpecTokens, otherDistinctSpecTokens,
-                ),
-                owner: segments[j].owner,
-              });
-              j = k;
-              continue;
+              const nextKey = catalogKey(list[j].text);
+              if (allKnownTerms.some(term => nextKey.includes(term))) {
+                blocked = true;
+                break;
+              }
+              if (specMatcher.hitsSelfSpec(list[j].text)) {
+                const specGroup = [list[j].text];
+                let k = j + 1;
+                while (k < list.length) {
+                  if (list[k].explicitOwner !== 'none' && list[k].owner !== segments[i].owner) break;
+                  const contKey = catalogKey(list[k].text);
+                  if (allKnownTerms.some(term => contKey.includes(term))) break;
+                  if (specScope.otherSpecGroups?.length && specMatcher.hitsOtherSpec(list[k].text)
+                    && !specMatcher.hitsSelfSpec(list[k].text)) break;
+                  specGroup.push(list[k].text);
+                  k++;
+                }
+                results.push({
+                  text: narrowClauseForItem(
+                    specGroup.join('，'), productMentions, otherMentions, qualifiedSelfMentions, specQualifiedMentions,
+                    selfDistinctSpecTokens, otherDistinctSpecTokens,
+                  ),
+                  owner: list[j].owner,
+                });
+                j = k;
+                continue;
+              }
+              j++;
             }
-            j++;
+          };
+          scanSpecContinuations(segments, i + 1);
+          for (let ns = s + 1; !blocked && ns < tokenized.length && tokenized[ns].precededBySemicolon; ns++) {
+            scanSpecContinuations(tokenized[ns].segments, 0);
           }
           continue;
         }

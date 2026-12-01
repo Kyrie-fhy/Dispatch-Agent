@@ -3339,3 +3339,92 @@ test('7.4-fix R6-P0-7 rejects negated unit phrases (不按袋/不是袋/不用�
     }
   }
 });
+
+test('7.4-fix R6-P1-1 supports semicolon-delimited omitted-product spec continuation without crossing stores or strong boundaries', async () => {
+  const springRollCatalog = variants([
+    ['R6H', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R6H', '2', '冻品', '海欣春卷1kg', '海欣', '春卷', '1kg', '单规格', '袋', '10', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const multiCustomerDraft = (...entries) => ({
+    id: 'draft-r6-p1-1',
+    revision: 1,
+    customers: entries.map(([id, customer, items]) => ({ id, customer, partyId: null, items })),
+  });
+
+  // 1. 正反向回归（全角/半角分号，有货品库）：500g 行保持 unit_mismatch，1kg 行通过分号续句归属正常配袋价 ¥10.00，预览 ¥20.00
+  for (const [label, source] of [
+    ['fullwidth-semicolon', '甲店海欣春卷500g 1件；1kg 2袋'],
+    ['halfwidth-semicolon', '甲店海欣春卷500g 1件; 1kg 2袋'],
+  ]) {
+    const d = draftWith(
+      item('春卷', { id: `r6-p1-1-500-${label}`, brand: '海欣', specification: '500g', unit: '袋', quantity: '1' }),
+      item('春卷', { id: `r6-p1-1-1kg-${label}`, brand: '海欣', specification: '1kg', unit: '袋', quantity: '2' }),
+    );
+    await applyCatalogToDraft(client, 'account', d, draftWith(), springRollCatalog, source);
+    const [r500, r1kg] = state(d);
+    assert.deepEqual([r500.price, r500.catalogStatus], [null, 'unit_mismatch'], `${label}: 500g 行必须拦截`);
+    assert.match(r500.priceHint, /原话未提到该计价单位/, label);
+    assert.deepEqual([r1kg.unit, r1kg.price, r1kg.priceSource, r1kg.catalogStatus],
+      ['袋', '10.00', 'catalog', 'active'], `${label}: 1kg 行应正常配袋价 ¥10.00`);
+    assert.equal(previewTrip(d, true).totalCents, 2000, label);
+  }
+
+  // 2. 无货品库路径同步验证：500g 错单位拦截留空并清非法价，1kg 经分号续句归属不被误判 unit_mismatch
+  const noCatSemi = draftWith(
+    item('春卷', { id: 'r6-p1-1-nc-500', brand: '海欣', specification: '500g', unit: '袋', quantity: '1', price: '6' }),
+    item('春卷', { id: 'r6-p1-1-nc-1kg', brand: '海欣', specification: '1kg', unit: '袋', quantity: '2', price: null }),
+  );
+  const noCatRes = await applyCatalogToDraft(client, 'account', noCatSemi, draftWith(), [], '甲店海欣春卷500g 1件 6元；1kg 2袋');
+  const [nc500, nc1kg] = state(noCatSemi);
+  assert.deepEqual([nc500.price, nc500.priceSource, nc500.catalogStatus], [null, null, 'unit_mismatch']);
+  assert.match(nc500.priceHint, /原话未提到该计价单位/);
+  assert.ok(noCatRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'));
+  assert.equal(nc1kg.catalogStatus, undefined);
+
+  // 3. 反向顺序：「500g 1袋；1kg 2件」模型两行均吐袋 -> 500g 正常配 ¥6.00，1kg 绝不借用前段 1袋
+  const revOrder = draftWith(
+    item('春卷', { id: 'r6-p1-1-rev-500', brand: '海欣', specification: '500g', unit: '袋', quantity: '1' }),
+    item('春卷', { id: 'r6-p1-1-rev-1kg', brand: '海欣', specification: '1kg', unit: '袋', quantity: '2' }),
+  );
+  await applyCatalogToDraft(client, 'account', revOrder, draftWith(), springRollCatalog, '甲店海欣春卷500g 1袋；1kg 2件');
+  const [rev500, rev1kg] = state(revOrder);
+  assert.deepEqual([rev500.price, rev500.priceSource, rev500.catalogStatus], ['6.00', 'catalog', 'active']);
+  assert.deepEqual([rev1kg.price, rev1kg.catalogStatus], [null, 'unit_mismatch']);
+  assert.match(rev1kg.priceHint, /原话未提到该计价单位/);
+  assert.equal(previewTrip(revOrder, true).totalCents, 600);
+
+  // 4. 反向跨店隔离：「甲店海欣春卷500g 1件；乙店海欣春卷1kg 2袋」及「甲店海欣春卷500g 1件；乙店1kg 2袋」
+  const crossNamed = multiCustomerDraft(
+    ['c-jia', '甲店', [item('春卷', { id: 'r6-p1-1-cn-jia', brand: '海欣', specification: '500g', unit: '袋', quantity: '1' })]],
+    ['c-yi', '乙店', [item('春卷', { id: 'r6-p1-1-cn-yi', brand: '海欣', specification: '1kg', unit: '袋', quantity: '2' })]],
+  );
+  await applyCatalogToDraft(client, 'account', crossNamed, multiCustomerDraft(), springRollCatalog, '甲店海欣春卷500g 1件；乙店海欣春卷1kg 2袋');
+  const [cnJia, cnYi] = state(crossNamed);
+  assert.deepEqual([cnJia.price, cnJia.catalogStatus], [null, 'unit_mismatch'], '甲店 500g 绝不借用乙店 2袋');
+  assert.deepEqual([cnYi.price, cnYi.priceSource, cnYi.catalogStatus], ['10.00', 'catalog', 'active']);
+
+  const crossOmitted = multiCustomerDraft(
+    ['c-jia', '甲店', [item('春卷', { id: 'r6-p1-1-co-jia', brand: '海欣', specification: '500g', unit: '袋', quantity: '1' })]],
+    ['c-yi', '乙店', [item('春卷', { id: 'r6-p1-1-co-yi', brand: '海欣', specification: '1kg', unit: '袋', quantity: '2' })]],
+  );
+  await applyCatalogToDraft(client, 'account', crossOmitted, multiCustomerDraft(), springRollCatalog, '甲店海欣春卷500g 1件；乙店1kg 2袋');
+  const [coJia, coYi] = state(crossOmitted);
+  assert.deepEqual([coJia.price, coJia.catalogStatus], [null, 'unit_mismatch'], '甲店 500g 绝不借用乙店 2袋');
+  assert.deepEqual([coYi.price, coYi.catalogStatus], [null, 'unit_mismatch'], '乙店省略品名句绝不跨店继承甲店品名');
+
+  // 5. 句号/换行强边界对照：「甲店海欣春卷500g 1件。1kg 2袋」与换行不跨强边界连接
+  for (const [label, source] of [
+    ['period-boundary', '甲店海欣春卷500g 1件。1kg 2袋'],
+    ['newline-boundary', '甲店海欣春卷500g 1件\n1kg 2袋'],
+  ]) {
+    const strong = draftWith(
+      item('春卷', { id: `r6-p1-1-sb-500-${label}`, brand: '海欣', specification: '500g', unit: '袋', quantity: '1' }),
+      item('春卷', { id: `r6-p1-1-sb-1kg-${label}`, brand: '海欣', specification: '1kg', unit: '袋', quantity: '2' }),
+    );
+    await applyCatalogToDraft(client, 'account', strong, draftWith(), springRollCatalog, source);
+    const [s500, s1kg] = state(strong);
+    assert.deepEqual([s500.price, s500.catalogStatus], [null, 'unit_mismatch'], label);
+    assert.deepEqual([s1kg.price, s1kg.catalogStatus], [null, 'unit_mismatch'], `${label}: 句号/换行强边界不跨句连接省略品名`);
+  }
+});

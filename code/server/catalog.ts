@@ -389,6 +389,7 @@ function createSpecMatcher(
     .filter(group => group.length > 0);
   const otherTokenSet = new Set(normalizedOtherGroups.flat());
   const selfDistinctTokens = selfTokens.filter(token => !otherTokenSet.has(token));
+  const otherDistinctTokens = [...otherTokenSet].filter(token => !selfTokenSet.has(token));
 
   const hitsSelfSpec = (text: string): boolean => {
     if (!selfTokens.length) return false;
@@ -414,7 +415,7 @@ function createSpecMatcher(
     return clauses.filter(text => !hitsOtherSpec(text));
   };
 
-  return { hitsSelfSpec, hitsOtherSpec, filterBySpec };
+  return { hitsSelfSpec, hitsOtherSpec, filterBySpec, selfDistinctTokens, otherDistinctTokens };
 }
 
 function matchingProductClauses(
@@ -436,6 +437,8 @@ function matchingProductClauses(
 
   const tokenized = tokenizeSentencesByCustomer(rawSource, customerMentions, otherCustomerMentions, allKnownTerms);
   const specMatcher = createSpecMatcher(specScope?.selfSpecTokens ?? [], specScope?.otherSpecGroups ?? []);
+  const selfDistinctSpecTokens = specScope?.hasDifferentSpecPeer ? specMatcher.selfDistinctTokens : [];
+  const otherDistinctSpecTokens = specScope?.hasDifferentSpecPeer ? specMatcher.otherDistinctTokens : [];
 
   const collect = (targetTerms: readonly string[]) => {
     const results: { text: string; owner: CustomerOwner }[] = [];
@@ -443,18 +446,55 @@ function matchingProductClauses(
       for (let i = 0; i < segments.length; i++) {
         const key = catalogKey(segments[i].text);
         if (!targetTerms.some(term => key.includes(term))) continue;
+        // 若首段明确属于同名其他规格（如「甲店海欣春卷500g 1件，1kg 2袋」中为 1kg 行匹配到首段品名），
+        // 向后提取同一客户下省略品名、带本规格的续句作为独立作用域，避免借入前段其他规格的数量单位。
+        if (specScope?.hasDifferentSpecPeer && specMatcher.hitsOtherSpec(segments[i].text)
+          && !specMatcher.hitsSelfSpec(segments[i].text)) {
+          let j = i + 1;
+          while (j < segments.length) {
+            if (segments[j].explicitOwner !== 'none' && segments[j].owner !== segments[i].owner) break;
+            const nextKey = catalogKey(segments[j].text);
+            if (allKnownTerms.some(term => nextKey.includes(term))) break;
+            if (specMatcher.hitsSelfSpec(segments[j].text)) {
+              const specGroup = [segments[j].text];
+              let k = j + 1;
+              while (k < segments.length) {
+                if (segments[k].explicitOwner !== 'none' && segments[k].owner !== segments[i].owner) break;
+                const contKey = catalogKey(segments[k].text);
+                if (allKnownTerms.some(term => contKey.includes(term))) break;
+                if (specScope.otherSpecGroups?.length && specMatcher.hitsOtherSpec(segments[k].text)
+                  && !specMatcher.hitsSelfSpec(segments[k].text)) break;
+                specGroup.push(segments[k].text);
+                k++;
+              }
+              results.push({
+                text: narrowClauseForItem(
+                  specGroup.join('，'), productMentions, otherMentions, qualifiedSelfMentions, specQualifiedMentions,
+                  selfDistinctSpecTokens, otherDistinctSpecTokens,
+                ),
+                owner: segments[j].owner,
+              });
+              j = k;
+              continue;
+            }
+            j++;
+          }
+          continue;
+        }
         // 同一句内紧随其后、未提及任何货品名且未切换客户的逗号续句（如「，3箱每箱80元，再要同款3袋每袋20元」）归属本货品作用域。
         const group = [segments[i].text];
         for (let j = i + 1; j < segments.length; j++) {
           if (segments[j].explicitOwner !== 'none' && segments[j].owner !== segments[i].owner) break;
           const nextKey = catalogKey(segments[j].text);
           if (allKnownTerms.some(term => nextKey.includes(term))) break;
-          if (specScope?.otherSpecGroups?.length && specMatcher.hitsOtherSpec(segments[j].text)) break;
+          if (specScope?.otherSpecGroups?.length && specMatcher.hitsOtherSpec(segments[j].text)
+            && !specMatcher.hitsSelfSpec(segments[j].text)) break;
           group.push(segments[j].text);
         }
         results.push({
           text: narrowClauseForItem(
             group.join('，'), productMentions, otherMentions, qualifiedSelfMentions, specQualifiedMentions,
+            selfDistinctSpecTokens, otherDistinctSpecTokens,
           ),
           owner: segments[i].owner,
         });
@@ -474,6 +514,16 @@ function matchingProductClauses(
   return collect(selfTerms);
 }
 
+function mergeMentionSpans(spans: readonly { start: number; end: number }[]): { start: number; end: number }[] {
+  const sorted = [...spans].sort((a, b) => a.start - b.start || b.end - a.end);
+  const kept: { start: number; end: number }[] = [];
+  for (const span of sorted) {
+    if (kept.some(prev => span.start >= prev.start && span.end <= prev.end)) continue;
+    kept.push(span);
+  }
+  return kept;
+}
+
 function findMentionSpans(text: string, terms: readonly string[]): { start: number; end: number }[] {
   const lower = text.normalize('NFKC').toLowerCase();
   const unique = [...new Set(terms.map(term => term.normalize('NFKC').trim().toLowerCase()).filter(Boolean))]
@@ -488,13 +538,34 @@ function findMentionSpans(text: string, terms: readonly string[]): { start: numb
       from = at + term.length;
     }
   }
-  spans.sort((a, b) => a.start - b.start || b.end - a.end);
-  const kept: { start: number; end: number }[] = [];
-  for (const span of spans) {
-    if (kept.some(prev => span.start >= prev.start && span.end <= prev.end)) continue;
-    kept.push(span);
+  return mergeMentionSpans(spans);
+}
+
+function findSpecTokenSpans(text: string, tokens: readonly string[]): { start: number; end: number }[] {
+  const lower = text.normalize('NFKC').toLowerCase();
+  const unique = [...new Set(tokens.map(token => catalogKey(normalizeCatalogSpec(token))).filter(Boolean))]
+    .sort((a, b) => b.length - a.length);
+  const spans: { start: number; end: number }[] = [];
+  for (const term of unique) {
+    if (/^\d/.test(term)) {
+      const suffixGuard = /[a-z]$/i.test(term) ? '(?![a-z])' : /\d$/.test(term) ? '(?!\\d)' : '';
+      const pattern = new RegExp(`(?<![\\d.])${escapeRegExp(term)}${suffixGuard}`, 'gi');
+      for (const hit of lower.matchAll(pattern)) {
+        if (hit.index !== undefined) spans.push({ start: hit.index, end: hit.index + hit[0].length });
+      }
+      continue;
+    }
+    for (const stem of modifierStems(term)) {
+      let from = 0;
+      while (from < lower.length) {
+        const at = lower.indexOf(stem, from);
+        if (at < 0) break;
+        spans.push({ start: at, end: at + stem.length });
+        from = at + stem.length;
+      }
+    }
   }
-  return kept;
+  return mergeMentionSpans(spans);
 }
 
 function narrowClauseForItem(
@@ -503,15 +574,23 @@ function narrowClauseForItem(
   otherMentions: readonly string[],
   qualifiedSelfMentions: readonly string[] = [],
   specQualifiedSelfMentions: readonly string[] = [],
+  selfDistinctSpecTokens: readonly string[] = [],
+  otherDistinctSpecTokens: readonly string[] = [],
 ): string {
-  if (!otherMentions.length) return clause;
+  if (!otherMentions.length && !otherDistinctSpecTokens.length) return clause;
   const specSpans = specQualifiedSelfMentions.length ? findMentionSpans(clause, specQualifiedSelfMentions) : [];
-  const qualifiedSpans = !specSpans.length && qualifiedSelfMentions.length
+  const selfSpecTokenSpans = !specSpans.length && selfDistinctSpecTokens.length
+    ? findSpecTokenSpans(clause, selfDistinctSpecTokens) : [];
+  const qualifiedSpans = !specSpans.length && !selfSpecTokenSpans.length && qualifiedSelfMentions.length
     ? findMentionSpans(clause, qualifiedSelfMentions) : [];
   const baseSelfSpans = specSpans.length ? specSpans
-    : qualifiedSpans.length ? qualifiedSpans : findMentionSpans(clause, selfMentions);
+    : selfSpecTokenSpans.length ? selfSpecTokenSpans
+      : qualifiedSpans.length ? qualifiedSpans : findMentionSpans(clause, selfMentions);
   if (!baseSelfSpans.length) return clause;
-  const rawOtherSpans = findMentionSpans(clause, otherMentions);
+  const rawOtherSpans = mergeMentionSpans([
+    ...findMentionSpans(clause, otherMentions),
+    ...(otherDistinctSpecTokens.length ? findSpecTokenSpans(clause, otherDistinctSpecTokens) : []),
+  ]);
   const nonSubsumedSelf = baseSelfSpans.filter(self =>
     !rawOtherSpans.some(other =>
       other.start <= self.start && other.end >= self.end && (other.end - other.start) > (self.end - self.start)));

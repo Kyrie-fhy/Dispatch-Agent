@@ -1218,3 +1218,57 @@ test('7.4-fix R6-P0-5 quotedLinePrices recognizes particle 的 and colloquial pr
     assert.deepEqual(quotedLinePrices(source, giftSet), [6000], `同单位带「的/价钱/价」前置报价应放行: ${source}`);
   }
 });
+
+test('7.4-fix R7-P0-1 restricts clauseAfter preemption to adnominal modifiers so trailing appended items do not steal earlier quotes', () => {
+  const springRoll500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const springRoll1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const yiSpringRoll = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋' };
+  const dumpling = { products: ['水饺'], customers: ['甲店'], specifications: [''], unit: '袋' };
+
+  // 1. 回归拦截：逗号后置单价紧跟并列追加新货（另加/再加/还有/外加），绝不得被后置新货抢走
+  for (const source of [
+    '甲店春卷500g 1袋，每袋60元另加水饺2袋',
+    '甲店春卷500g 1袋，每袋60元再加水饺2袋',
+    '甲店春卷500g 1袋，每袋60元还有水饺2袋',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRoll500, [springRoll500, dumpling]), [6000], source);
+    assert.deepEqual(quotedLinePrices(source, dumpling, [springRoll500, dumpling]), [], source);
+  }
+
+  // 2. 同类扩展拦截：后置追加同品不同规格、后置追加其他门店
+  const appendSpec = '甲店春卷500g 1袋，每袋60元另加1公斤2袋';
+  assert.deepEqual(quotedLinePrices(appendSpec, springRoll500, [springRoll500, springRoll1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(appendSpec, springRoll1kg, [springRoll500, springRoll1kg]), []);
+
+  const appendCustomer = '甲店春卷500g 1袋，每袋60元另加乙店春卷2袋';
+  assert.deepEqual(quotedLinePrices(appendCustomer, springRoll500, [springRoll500, yiSpringRoll]), [6000]);
+  assert.deepEqual(quotedLinePrices(appendCustomer, yiSpringRoll, [springRoll500, yiSpringRoll]), []);
+
+  // 3. 前置定语正向对照：60元一袋的... / 每袋60元的... 保持归属后置中心语，且不被其后追加货抢走
+  const adnom1kg = '甲店春卷500g 1袋，60元一袋的1公斤要2袋';
+  assert.deepEqual(quotedLinePrices(adnom1kg, springRoll500, [springRoll500, springRoll1kg]), []);
+  assert.deepEqual(quotedLinePrices(adnom1kg, springRoll1kg, [springRoll500, springRoll1kg]), [6000]);
+
+  const adnom1kgPlusAppend = '甲店春卷500g 1袋，60元一袋的1公斤要2袋另加水饺2袋';
+  assert.deepEqual(quotedLinePrices(adnom1kgPlusAppend, springRoll500, [springRoll500, springRoll1kg, dumpling]), []);
+  assert.deepEqual(quotedLinePrices(adnom1kgPlusAppend, springRoll1kg, [springRoll500, springRoll1kg, dumpling]), [6000]);
+  assert.deepEqual(quotedLinePrices(adnom1kgPlusAppend, dumpling, [springRoll500, springRoll1kg, dumpling]), []);
+
+  const adnomCustomer = '甲店春卷500g 1袋，60元一袋的乙店春卷要2袋';
+  assert.deepEqual(quotedLinePrices(adnomCustomer, springRoll500, [springRoll500, yiSpringRoll]), []);
+  assert.deepEqual(quotedLinePrices(adnomCustomer, yiSpringRoll, [springRoll500, yiSpringRoll]), [6000]);
+
+  const adnomProduct = '甲店春卷500g 1袋，60元一袋的水饺要2袋';
+  assert.deepEqual(quotedLinePrices(adnomProduct, springRoll500, [springRoll500, dumpling]), []);
+  assert.deepEqual(quotedLinePrices(adnomProduct, dumpling, [springRoll500, dumpling]), [6000]);
+
+  const adnomLeadingPre = '甲店春卷500g 1袋，每袋60元的1公斤要2袋';
+  assert.deepEqual(quotedLinePrices(adnomLeadingPre, springRoll500, [springRoll500, springRoll1kg]), []);
+  assert.deepEqual(quotedLinePrices(adnomLeadingPre, springRoll1kg, [springRoll500, springRoll1kg]), [6000]);
+
+  // 4. 既有无前文品名句式对照保持不变
+  const earlierFish = { products: ['鱼肉丸', '禾味鱼肉丸'], customers: ['试验店'], unit: '箱' };
+  const laterFish = { products: ['水湾鱼肉丸', '鱼肉丸'], customers: ['试验店'], unit: '箱' };
+  assert.deepEqual(quotedLinePrices('试验店每箱12元水湾鱼肉丸两箱', laterFish, [earlierFish, laterFish]), [1200]);
+  assert.deepEqual(quotedLinePrices('试验店每箱12元水湾鱼肉丸两箱', earlierFish, [earlierFish, laterFish]), []);
+});

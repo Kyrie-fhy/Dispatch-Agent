@@ -787,6 +787,10 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     `^\\s*(?:元|块)?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})${unitPriceSuffix}${priceLabelConnector}[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
   );
   const afterMeasure = new RegExp(`^\\s*(?:${measures})`);
+  const adnominalAfter = new RegExp(
+    `^\\s*(?:(?:元|块)钱?)?\\s*(?:(?:[/／一1]|每)\\s*(?:${measures}))?\\s*的(?!\\s*(?:另加|再加|加上|再要|再来|再拿|还有|另外|顺便|外加|以及))`,
+  );
+  const clauseConjunction = /(?:另加|再加|加上|再要|再来|再拿|还有|另外|顺便|外加|以及)/;
   const priceLabel = new RegExp(`(?:单价|价格|价钱)${priceLabelEnd}`);
   const totalPrefix = '(?:一共|总共|合计|总计|共计|总价|总金额|共收|共要|共需|总共算|一共算|共)';
   const totalTail = '\\s*(?:是|为|收|算|付|卖|需要|需|要|得)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*$';
@@ -829,10 +833,11 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const localAfter = after.split(boundary)[0];
     const clauseBefore = local.split(/[，,、]/).pop() ?? '';
     const clauseAfter = localAfter.split(/[，,、]/)[0] ?? '';
+    const effectiveClauseAfter = adnominalAfter.test(clauseAfter) ? (clauseAfter.split(clauseConjunction)[0] ?? '') : '';
     const specSegment = normalizeCatalogSpec(segment).toLowerCase();
     const specAfter = normalizeCatalogSpec(localAfter).toLowerCase();
     const specClauseBefore = normalizeCatalogSpec(clauseBefore).toLowerCase();
-    const specClauseAfter = normalizeCatalogSpec(clauseAfter).toLowerCase();
+    const effectiveSpecClauseAfter = effectiveClauseAfter ? normalizeCatalogSpec(effectiveClauseAfter).toLowerCase() : '';
     // Reuse the closest preceding mention, and allow a leading price when this clause names the row afterwards.
     const nearest = (terms: readonly string[], preceding: string, following: string) =>
       terms.reduce((score, raw) => {
@@ -885,7 +890,7 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
         return term;
       });
     };
-    const clauseProductScore = (row: QuotedPriceLine) => nearest(productTerms(row), clauseBefore, clauseAfter);
+    const clauseProductScore = (row: QuotedPriceLine) => nearest(productTerms(row), clauseBefore, effectiveClauseAfter);
     const useClauseProduct = candidates.some(row => clauseProductScore(row) > -Infinity);
     const productScore = (row: QuotedPriceLine) =>
       useClauseProduct ? clauseProductScore(row) : nearest(productTerms(row), segment, localAfter);
@@ -894,10 +899,10 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     // An incompatible unit cannot move a quote onto a different named product, closer customer, or closer specification.
     if (candidates.some(row => productScore(row) > product)) continue;
     const sameProduct = candidates.filter(row => productScore(row) === product);
-    const clauseCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], clauseBefore, clauseAfter);
+    const clauseCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], clauseBefore, effectiveClauseAfter);
     const useClauseCustomer = sameProduct.some(row => clauseCustomerScore(row) > -Infinity);
     const clauseSpecScore = (row: QuotedPriceLine) =>
-      nearestSpec(row.specifications ?? [], specClauseBefore, specClauseAfter);
+      nearestSpec(row.specifications ?? [], specClauseBefore, effectiveSpecClauseAfter);
     const useClauseSpec = sameProduct.some(row => clauseSpecScore(row) > -Infinity);
     const scores = (row: QuotedPriceLine) => [
       useClauseCustomer ? clauseCustomerScore(row) : nearest(row.customers ?? [], before, localAfter),

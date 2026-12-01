@@ -3428,3 +3428,24 @@ test('7.4-fix R6-P1-1 supports semicolon-delimited omitted-product spec continua
     assert.deepEqual([s1kg.price, s1kg.catalogStatus], [null, 'unit_mismatch'], `${label}: 句号/换行强边界不跨句连接省略品名`);
   }
 });
+
+test('7.4-fix R7-P0-1 keeps trailing quote on spring roll when followed by appended dumpling without comma', async () => {
+  const twoProdCatalog = variants([
+    ['R7A1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R7A2', '1', '冻品', '水饺', '', '水饺', '', '单规格', '袋', '20', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const source = '甲店春卷500g 1袋，每袋60元另加水饺2袋';
+
+  // 模型把 60 元同时填给春卷和水饺 -> 春卷保留 spoken ¥60，水饺清空非法报价并回落库内 ¥20.00，预览 ¥100.00（10000 分）
+  const d = draftWith(
+    item('春卷', { id: 'r7-p0-1-roll', specification: '500g', unit: '袋', quantity: '1', price: '60' }),
+    item('水饺', { id: 'r7-p0-1-dumpling', specification: '', unit: '袋', quantity: '2', price: '60' }),
+  );
+  const res = await applyCatalogToDraft(client, 'account', d, draftWith(), twoProdCatalog, source);
+  const [roll, dumpling] = state(d);
+  assert.deepEqual([roll.unit, roll.price, roll.priceSource, roll.catalogStatus], ['袋', '60', 'spoken', 'active']);
+  assert.deepEqual([dumpling.unit, dumpling.price, dumpling.priceSource, dumpling.catalogStatus], ['袋', '20.00', 'catalog', 'active']);
+  assert.ok(res.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'));
+  assert.equal(previewTrip(d, true).totalCents, 10000);
+});

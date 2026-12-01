@@ -1246,3 +1246,177 @@ test('7.4-fix R2-P0-4 protects ungrounded ambiguous multi-variant lines across D
   assert.equal(roll2.priceSource, null);
   assert.match(roll2.priceHint, /原话未提到该计价单位/);
 });
+
+test('7.4-fix R3-P0-3 blocks ungrounded unpriced no-catalog line from inheriting regular price via DraftStore.save or chooseDraftCustomer', { timeout: 30_000 }, async t => {
+  const stores = await isolatedDatabase(t);
+  const accountId = await login(stores, 'a');
+
+  // 账号无货品库（不导入货品 CSV），预设熟客「甲店」库外春卷袋价 ¥5、件价 ¥55
+  const { sheets: [sheet] } = await issue(stores, accountId, [freshCustomer('seed-jia-nocat', '甲店', '60')]);
+  const jiaId = sheet.partyId;
+  await stores.memory.upsertCustomerPrice(accountId, jiaId, {
+    ...command(), product: '春卷', brand: '', specification: '', unit: '袋', unitPriceCents: 500,
+  });
+  await stores.memory.upsertCustomerPrice(accountId, jiaId, {
+    ...command(), product: '春卷', brand: '', specification: '', unit: '件', unitPriceCents: 5500,
+  });
+
+  const runNoCatalogUngroundedRoll = async () => {
+    const agentModel = async () => ({
+      role: 'assistant',
+      content: null,
+      tool_calls: [{
+        id: 'tc-r3-p0-3-roll',
+        type: 'function',
+        function: {
+          name: 'edit_draft',
+          arguments: JSON.stringify({
+            operations: [{ action: 'add', customer: '', product: '春卷', brand: '', specification: '', quantity: '1', unit: '袋' }],
+          }),
+        },
+      }],
+    });
+    const intentModel = async () => ({ draft: true, preview: false, query: false, answering: false });
+    const runtime = new AgentRuntime(stores.pool, stores.trips, new TextOrders(stores.pool), agentModel, intentModel);
+    const current = (await stores.trips.workspace(accountId)).draft;
+    const { turnId } = await runtime.submit(accountId, readTurnInput({
+      draftId: current.id, revision: current.revision, requestId: randomUUID(), text: '春卷 1 件',
+    }), async () => {});
+    for (let i = 0; i < 200; i++) {
+      const turn = (await runtime.store.conversation(accountId)).turns.find(candidate => candidate.id === turnId);
+      if (turn && turn.status !== 'running') break;
+      await pause(25);
+    }
+    const toolEvents = (await stores.db.query(
+      "SELECT payload FROM dispatch.agent_events WHERE account_id = $1 AND turn_id = $2 AND kind = 'tool' ORDER BY seq",
+      [accountId, turnId],
+    )).rows;
+    assert.ok(
+      toolEvents.some(row => (row.payload.result?.decisions ?? []).some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared')),
+      `无货品库未核验无价行首次保存必须落库裁决码: ${JSON.stringify(toolEvents)}`,
+    );
+    const after = (await stores.trips.workspace(accountId)).draft;
+    const targetCustomer = after.customers.find(entry => entry.items.some(item => item.product === '春卷'));
+    assert.ok(targetCustomer);
+    const roll = targetCustomer.items.find(item => item.product === '春卷');
+    assert.equal(roll.unit, '袋');
+    assert.equal(roll.price, null);
+    assert.equal(roll.priceSource, null);
+    assert.equal(roll.catalogStatus, 'unit_mismatch');
+    assert.match(roll.priceHint, /原话未提到该计价单位/);
+    return { draft: after, customer: targetCustomer, roll };
+  };
+
+  // 路径 1：PUT /v1/drafts/:id 仅补店名为「甲店」（不改单位）-> 严禁洗白套入 ¥5 袋价
+  const path1 = await runNoCatalogUngroundedRoll();
+  const renamed = await stores.drafts.save(accountId, readSaveDraft(path1.draft.id, {
+    ...command(),
+    revision: path1.draft.revision,
+    customers: path1.draft.customers.map(entry =>
+      entry.id === path1.customer.id ? { ...entry, customer: '甲店' } : entry),
+  }));
+  const linked1 = renamed.customers.find(entry => entry.id === path1.customer.id);
+  assert.equal(linked1.partyId, jiaId);
+  const roll1 = linked1.items.find(item => item.id === path1.roll.id);
+  assert.equal(roll1.price, null, '无货品库补店名不得洗白未核验 unit_mismatch 行套入 ¥5');
+  assert.equal(roll1.priceSource, null);
+  assert.equal(roll1.catalogStatus, 'unit_mismatch');
+  assert.match(roll1.priceHint, /原话未提到该计价单位/);
+
+  // 配送员手工将该行单位改为「件」后保存 -> 恢复正常重查并带出「甲店」件价 ¥55
+  const editedToJian = await stores.drafts.save(accountId, readSaveDraft(renamed.id, {
+    ...command(),
+    revision: renamed.revision,
+    customers: renamed.customers.map(entry => entry.id !== path1.customer.id ? entry : {
+      ...entry,
+      items: entry.items.map(item => item.id === path1.roll.id ? { ...item, unit: '件' } : item),
+    }),
+  }));
+  const rollJian = editedToJian.customers.find(entry => entry.id === path1.customer.id).items.find(item => item.id === path1.roll.id);
+  assert.equal(rollJian.unit, '件');
+  assert.equal(rollJian.price, '55.00');
+  assert.equal(rollJian.priceSource, 'customer_price');
+
+  // 配送员再手工改回「袋」并保存 -> 恢复正常重查并带出「甲店」袋价 ¥5
+  const editedToBag = await stores.drafts.save(accountId, readSaveDraft(editedToJian.id, {
+    ...command(),
+    revision: editedToJian.revision,
+    customers: editedToJian.customers.map(entry => entry.id !== path1.customer.id ? entry : {
+      ...entry,
+      items: entry.items.map(item => item.id === path1.roll.id ? { ...item, unit: '袋' } : item),
+    }),
+  }));
+  const rollBag = editedToBag.customers.find(entry => entry.id === path1.customer.id).items.find(item => item.id === path1.roll.id);
+  assert.equal(rollBag.unit, '袋');
+  assert.equal(rollBag.price, '5.00');
+  assert.equal(rollBag.priceSource, 'customer_price');
+
+  // 路径 2：POST /v1/agent/customer-choice 选定关联熟客「甲店」（不改单位）-> 同样严禁洗白套入 ¥5
+  await stores.drafts.clear(accountId, editedToBag.id, { ...command(), revision: editedToBag.revision });
+  const path2 = await runNoCatalogUngroundedRoll();
+  const chosen = await stores.memory.chooseDraftCustomer(accountId, {
+    ...command(),
+    draftId: path2.draft.id,
+    revision: path2.draft.revision,
+    draftCustomerId: path2.customer.id,
+    choice: 'existing',
+    customerId: jiaId,
+    remember: false,
+  });
+  assert.equal(chosen.priceUpdates, undefined, '无货品库选店关联不得为未核验单位行产出 priceUpdates');
+  const afterChoice = (await stores.trips.workspace(accountId)).draft;
+  const linked2 = afterChoice.customers.find(entry => entry.id === path2.customer.id);
+  assert.equal(linked2.partyId, jiaId);
+  const roll2 = linked2.items.find(item => item.id === path2.roll.id);
+  assert.equal(roll2.price, null, '无货品库选店关联不得洗白未核验 unit_mismatch 行套入 ¥5');
+  assert.equal(roll2.priceSource, null);
+  assert.equal(roll2.catalogStatus, 'unit_mismatch');
+  assert.match(roll2.priceHint, /原话未提到该计价单位/);
+
+  // 选店后手工将单位改为「件」保存 -> 正常匹配 ¥55 熟客价
+  const editedAfterChoice = await stores.drafts.save(accountId, readSaveDraft(afterChoice.id, {
+    ...command(),
+    revision: afterChoice.revision,
+    customers: afterChoice.customers.map(entry => entry.id !== path2.customer.id ? entry : {
+      ...entry,
+      items: entry.items.map(item => item.id === path2.roll.id ? { ...item, unit: '件' } : item),
+    }),
+  }));
+  const roll2Jian = editedAfterChoice.customers.find(entry => entry.id === path2.customer.id).items.find(item => item.id === path2.roll.id);
+  assert.equal(roll2Jian.unit, '件');
+  assert.equal(roll2Jian.price, '55.00');
+  assert.equal(roll2Jian.priceSource, 'customer_price');
+
+  // 路径 3：无货品库左滑删除再撤销恢复后选店「甲店」-> 同样严禁洗白套入 ¥5
+  await stores.drafts.clear(accountId, editedAfterChoice.id, { ...command(), revision: editedAfterChoice.revision });
+  const path3 = await runNoCatalogUngroundedRoll();
+  const deleted = await stores.drafts.save(accountId, readSaveDraft(path3.draft.id, {
+    ...command(),
+    revision: path3.draft.revision,
+    customers: [{ id: 'empty-placeholder', customer: '', items: [{ id: 'empty-l', product: '', brand: '', specification: '', unit: '箱', quantity: '', price: null }] }],
+  }));
+  const restored = await stores.drafts.save(accountId, readSaveDraft(deleted.id, {
+    ...command(),
+    revision: deleted.revision,
+    customers: [{ id: path3.customer.id, customer: '', items: [{ ...path3.roll }] }],
+  }));
+  const restoredRoll = restored.customers[0].items.find(item => item.id === path3.roll.id);
+  assert.equal(restoredRoll.catalogStatus, 'unit_mismatch');
+  assert.match(restoredRoll.priceHint, /原话未提到该计价单位/);
+  const chosenAfterUndo = await stores.memory.chooseDraftCustomer(accountId, {
+    ...command(),
+    draftId: restored.id,
+    revision: restored.revision,
+    draftCustomerId: path3.customer.id,
+    choice: 'existing',
+    customerId: jiaId,
+    remember: false,
+  });
+  assert.equal(chosenAfterUndo.priceUpdates, undefined);
+  const afterUndoLink = (await stores.trips.workspace(accountId)).draft;
+  const roll3 = afterUndoLink.customers[0].items.find(item => item.id === path3.roll.id);
+  assert.equal(roll3.price, null);
+  assert.equal(roll3.priceSource ?? null, null);
+  assert.equal(roll3.catalogStatus, 'unit_mismatch');
+  assert.match(roll3.priceHint, /原话未提到该计价单位/);
+});

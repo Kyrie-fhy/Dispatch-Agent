@@ -566,7 +566,7 @@ function evaluateUnitGrounding(
   const effectiveUnit = !literalUnitGrounded && unitGrounded && sameTierUnits.length === 1
     ? sameTierUnits[0]
     : item.unit;
-  return { unitGrounded, groundedUnits, effectiveUnit };
+  return { unitGrounded, groundedUnits, effectiveUnit, scopeUnits };
 }
 
 function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined, source: string,
@@ -645,7 +645,7 @@ function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined
     spokenBrandProduct ?? '',
   ].filter(Boolean);
   const unitKey = catalogKey(item.unit);
-  const { unitGrounded, groundedUnits, effectiveUnit } = evaluateUnitGrounding(
+  const { unitGrounded, groundedUnits, effectiveUnit, scopeUnits } = evaluateUnitGrounding(
     item, previous, rawSource, productMentions, nextSpecification, singleItem, otherMentions, qualifiedSelfMentions,
     customerMentions, otherCustomerMentions,
   );
@@ -656,7 +656,7 @@ function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined
     );
   return {
     item: { ...item, product, brand: hasBrand ? item.brand : '', specification: hasSpec ? nextSpecification : '', unit: effectiveUnit },
-    unitGrounded, groundedUnits, omittedSpokenUnit, spokenProduct, spokenBrandProduct,
+    unitGrounded, groundedUnits, scopeUnits, omittedSpokenUnit, spokenProduct, spokenBrandProduct,
   };
 }
 
@@ -746,12 +746,14 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         if (prior) return nullablePrice(prior.price) !== incoming || prior.unit !== item.unit || prior.product !== item.product;
         return item.priceSource == null;
       };
-      const textPriced = changed.filter(({ item }) => {
+      const textPricedSet = new Set(changed.filter(({ item }) => {
         if (isFreshTextPrice(item)) return true;
         const prior = previously.get(item.id)?.item;
         return Boolean(prior && nullablePrice(item.price) !== null && item.unit.trim());
-      });
-      if (!textPriced.length) return { lines, changes };
+      }).map(row => row.item));
+      const inspectable = changed.filter(({ item }) =>
+        textPricedSet.has(item) || (nullablePrice(item.price) === null && Boolean(item.product.trim() && item.unit.trim())));
+      if (!inspectable.length) return { lines, changes };
       const directory = sourceText ? await readDirectory(client, accountId) : undefined;
       const allTargets = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim()).map(item => {
         const previous = previously.get(item.id);
@@ -780,9 +782,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
             row.item.product, spoken ?? '', prior?.product ?? '',
           ].filter(Boolean);
         });
-      for (const { customer, item, index } of textPriced) {
-        const freshTextPrice = isFreshTextPrice(item);
-        const incomingPrice = nullablePrice(item.price)!;
+      for (const { customer, item, index } of inspectable) {
         const previousEntry = previously.get(item.id);
         const previous = previousEntry?.item;
         const spokenProd = noCatalogMention(catalogKey(item.product));
@@ -792,10 +792,35 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         const otherCustomerMentions = collectOtherCustomerMentions(
           customer, customerMentions, draft.customers, previously, directory,
         );
-        const { unitGrounded, groundedUnits } = evaluateUnitGrounding(
+        const { unitGrounded, groundedUnits, scopeUnits } = evaluateUnitGrounding(
           item, previous, rawNormalized, selfMentions, normalizeCatalogSpec(item.specification),
           singleNoCatalogItem, peerTermsFor(item), qualifiedSelf, customerMentions, otherCustomerMentions,
         );
+        if (!textPricedSet.has(item)) {
+          if (!unitGrounded && scopeUnits.length > 0) {
+            customer.items[index] = {
+              ...item,
+              price: null,
+              priceSource: null,
+              catalogStatus: 'unit_mismatch' as const,
+              priceHint: UNGROUNDED_UNIT_HINT,
+            };
+            const target = `${customer.customer} ${item.product}`.trim();
+            decisions.push({
+              ruleId: 'catalog.unit_mismatch_price_cleared',
+              decision: 'block',
+              layer: 'catalog',
+              reason: UNGROUNDED_UNIT_HINT,
+              ...(target ? { target } : {}),
+            });
+          } else if (unitGrounded && isUngroundedUnitMismatch(item)) {
+            const { catalogStatus: _status, priceHint: _hint, ...cleared } = item;
+            customer.items[index] = cleared;
+          }
+          continue;
+        }
+        const freshTextPrice = isFreshTextPrice(item);
+        const incomingPrice = nullablePrice(item.price)!;
         if (!freshTextPrice && unitGrounded) continue;
         const baseQuote = quoteByItem.get(item);
         const quote = baseQuote && unitGrounded && groundedUnits.length
@@ -805,7 +830,12 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         const purePriceReply = Boolean(unitGrounded && previous && nullablePrice(previous.price) === null
           && changed.length === 1 && !itemIdentityChanged(item, previous) && isPurePriceReply(sourceText, incomingPrice));
         if (quoted.includes(yuanToCents(incomingPrice)) || purePriceReply) {
-          customer.items[index] = { ...item, priceSource: 'spoken' };
+          if (isUngroundedUnitMismatch(item)) {
+            const { catalogStatus: _status, priceHint: _hint, ...cleared } = item;
+            customer.items[index] = { ...cleared, priceSource: 'spoken' };
+          } else {
+            customer.items[index] = { ...item, priceSource: 'spoken' };
+          }
           continue;
         }
         const protectPrevious = unitGrounded && previous && !itemIdentityChanged(item, previous)
@@ -879,7 +909,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         item, previous?.item, normalizedSource, variants, mention, rawNormalizedSource, singleChangedItem,
         otherMentions, customerMentions, otherCustomerMentions,
       )
-      : { item, unitGrounded: true, groundedUnits: [] as string[], omittedSpokenUnit: false, spokenProduct: undefined, spokenBrandProduct: undefined };
+      : { item, unitGrounded: true, groundedUnits: [] as string[], scopeUnits: [] as string[], omittedSpokenUnit: false, spokenProduct: undefined, spokenBrandProduct: undefined };
     const input = grounded.item;
     const strippedDetail = changedItems.has(item) && (input.product !== item.product
       || input.brand !== item.brand || input.specification !== item.specification);
@@ -904,7 +934,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       ...grounded.groundedUnits,
       ...unitSynonymUnits(item.priceHint), ...unitSynonymUnits(previous?.item.priceHint),
     ].map(unit => unit.trim()).filter(Boolean))] : [];
-    return { item, input, strippedDetail, match, unitGrounded: grounded.unitGrounded,
+    return { item, input, strippedDetail, match, unitGrounded: grounded.unitGrounded, scopeUnits: grounded.scopeUnits,
       spokenProduct: grounded.spokenProduct, spokenBrandProduct: grounded.spokenBrandProduct, quote: {
       products: [input.product, grounded.spokenProduct ?? '', previous?.item.product ?? '', ...matchedVariants.flatMap(variant => variant.aliases)],
       customers: [customer.customer, previous?.customer ?? '', ...aliases.map(alias => alias.alias)],
@@ -919,7 +949,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
   const quotes = targets.map(row => row.quote);
   const byItem = new Map(targets.map(row => [row.item, row]));
   for (const { customer, item, index } of changed) {
-    const { input, strippedDetail, match, unitGrounded, quote, spokenProduct, spokenBrandProduct } = byItem.get(item)!;
+    const { input, strippedDetail, match, unitGrounded, scopeUnits, quote, spokenProduct, spokenBrandProduct } = byItem.get(item)!;
     const previous = previously.get(item.id)?.item;
     if (strippedDetail) {
       decisions.push({
@@ -974,7 +1004,8 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       }
     }
     const next = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales, unitGrounded ? customerPrices : []);
-    if (!unitGrounded && incomingPrice !== null && (next.catalogStatus === 'unmatched' || next.catalogStatus === 'external')) {
+    if (!unitGrounded && (incomingPrice !== null || scopeUnits.length > 0)
+      && (next.catalogStatus === 'unmatched' || next.catalogStatus === 'external')) {
       next.catalogStatus = 'unit_mismatch';
       next.priceHint = UNGROUNDED_UNIT_HINT;
     }

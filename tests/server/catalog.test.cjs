@@ -2165,3 +2165,78 @@ test('7.4-fix R3-P0-2 blocks cross-tier edit prices and stale prices when model 
     }
   }
 });
+
+test('7.4-fix R3-P0-3 marks ungrounded unpriced no-catalog and external lines as unit_mismatch without breaking unitless stubs', async () => {
+  const client = { async query(sql) {
+    assert.match(sql, /dispatch\.(?:parties|customer_aliases)/);
+    return { rows: [] };
+  } };
+  const unnamedDraft = (...items) => ({
+    id: 'draft-r3-p0-3',
+    revision: 1,
+    customers: [{ id: 'c-unnamed', customer: '', items }],
+  });
+
+  // 1. 无货品库未命名单：「春卷 1 件」模型吐「1 袋」且 price: null -> 必须留存 unit_mismatch 拦截标记
+  const crossTier = unnamedDraft(item('春卷', { id: 'r3-p0-3-cross', unit: '袋', quantity: '1', price: null }));
+  const crossRes = await applyCatalogToDraft(client, 'account', crossTier, unnamedDraft(), [], '春卷 1 件');
+  const [crossRow] = state(crossTier);
+  assert.deepEqual([crossRow.unit, crossRow.price, crossRow.priceSource, crossRow.catalogStatus],
+    ['袋', null, null, 'unit_mismatch']);
+  assert.match(crossRow.priceHint, /原话未提到该计价单位/);
+  assert.ok(crossRes.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'));
+
+  // 2. 正向对照：无货品库同层「包」/ 精确「袋」不误标 unit_mismatch
+  for (const source of ['春卷 1 包', '春卷 1 袋']) {
+    const okDraft = unnamedDraft(item('春卷', { id: `r3-p0-3-ok-${source}`, unit: '袋', quantity: '1', price: null }));
+    const okCopy = structuredClone(okDraft);
+    const okRes = await applyCatalogToDraft(client, 'account', okDraft, unnamedDraft(), [], source);
+    assert.deepEqual(okDraft, okCopy, `正向对照不应改动原行: ${source}`);
+    assert.deepEqual(okRes, { lines: [], changes: [] }, `正向对照不应产出拦截裁决: ${source}`);
+  }
+
+  // 3. 无单位存根保底：原话不含任何数量单位（如「小店报单」）时不得误标 unit_mismatch
+  const unitless = unnamedDraft(item('临时肠', { id: 'r3-p0-3-stub', unit: '箱', quantity: '2', price: null }));
+  const unitlessCopy = structuredClone(unitless);
+  const unitlessRes = await applyCatalogToDraft(client, 'account', unitless, unnamedDraft(), [], '小店报单');
+  assert.deepEqual(unitlessRes, { lines: [], changes: [] });
+  assert.deepEqual(unitless, unitlessCopy);
+
+  // 4. 库外货品（账号有其他货品库）或同趟存在其他客户熟客价（走主路径 unmatched/external）同样留存 unit_mismatch 拦截标记
+  const otherCatalog = variants([
+    ['R3P03', '1', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '袋', '10', '在售', '已核实', ''],
+  ]);
+  const externalDraft = unnamedDraft(item('春卷', { id: 'r3-p0-3-ext', unit: '袋', quantity: '1', price: null }));
+  const extRes = await applyCatalogToDraft(client, 'account', externalDraft, unnamedDraft(), otherCatalog, '春卷 1 件');
+  const [extRow] = state(externalDraft);
+  assert.deepEqual([extRow.unit, extRow.price, extRow.priceSource, extRow.catalogStatus],
+    ['袋', null, null, 'unit_mismatch']);
+  assert.match(extRow.priceHint, /原话未提到该计价单位/);
+  assert.ok(extRes.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'));
+
+  const mixedCustomerPriceClient = { async query(sql) {
+    if (sql.includes('dispatch.customer_prices')) {
+      return { rows: [{ ...customerPriceKey({ product: '鱼丸', brand: '', specification: '', unit: '箱' }),
+        customerId: 'party-yi', catalogVariantId: null, priceCents: '8000', updatedAt: new Date('2026-01-01') }] };
+    }
+    return { rows: [] };
+  } };
+  const mixedDraft = {
+    id: 'draft-r3-p0-3-mixed',
+    revision: 1,
+    customers: [
+      { id: 'c-unnamed', customer: '', items: [item('春卷', { id: 'r3-p0-3-mixed-roll', unit: '袋', quantity: '1', price: null })] },
+      { id: 'c-yi', customer: '乙店', partyId: 'party-yi', items: [item('鱼丸', { id: 'r3-p0-3-mixed-fish', unit: '箱', quantity: '1', price: null })] },
+    ],
+  };
+  const mixedRes = await applyCatalogToDraft(
+    mixedCustomerPriceClient, 'account', mixedDraft, { id: 'draft-r3-p0-3-mixed', revision: 0, customers: [] },
+    [], '春卷 1 件，乙店鱼丸 1 箱',
+  );
+  const [mixedRoll, mixedFish] = state(mixedDraft);
+  assert.deepEqual([mixedRoll.unit, mixedRoll.price, mixedRoll.priceSource, mixedRoll.catalogStatus],
+    ['袋', null, null, 'unit_mismatch']);
+  assert.match(mixedRoll.priceHint, /原话未提到该计价单位/);
+  assert.ok(mixedRes.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'));
+  assert.deepEqual([mixedFish.unit, mixedFish.price, mixedFish.priceSource], ['箱', '80.00', 'customer_price']);
+});

@@ -3498,3 +3498,69 @@ test('7.4-fix R7-P0-3 blocks cross-unit preposition quote (按套计价60元) an
   assert.equal(previewTrip(posDraft, true).totalCents, 12000);
   assert.equal(Boolean(posRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
 });
+
+test('7.4-fix R7-P0-4 strips negated edit-target unit phrases (不要改成袋/不要改成3袋/别换成袋/不要调整到袋) while keeping positive edits', async () => {
+  const springRollCatalog = variants([
+    ['R7D1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  for (const [mode, catalogArg, catalogEnabled, expectedPrice, expectedSource] of [
+    ['with-catalog', springRollCatalog, true, '6.00', 'catalog'],
+    ['no-catalog', [], false, null, null],
+  ]) {
+    const blockedDraft = draftWith(item('春卷', {
+      id: `r7-p0-4-${mode}`,
+      specification: catalogEnabled ? '500g' : '',
+      unit: '袋',
+      quantity: '3',
+      price: null,
+      priceSource: null,
+      catalogStatus: 'unit_mismatch',
+      priceHint: '原话未提到该计价单位，请核对单位后再配价',
+    }));
+
+    // 1. 反向拦截：否定改单短语不得识别为目标单位或解除 unit_mismatch
+    for (const source of [
+      '春卷不要改成袋，继续按件算',
+      '春卷不要改成3袋',
+      '春卷别换成袋',
+      '春卷不用改为袋',
+      '春卷不要调整到袋',
+      '春卷不要再按袋算',
+    ]) {
+      const before = structuredClone(blockedDraft);
+      const edited = prepareEdits(
+        before, { operations: [{ action: 'update', target: 1, unit: '袋' }] }, [], source,
+        undefined, false, undefined, catalogEnabled,
+      );
+      assert.ok(edited.draft, `${mode} ${source}: ${JSON.stringify(edited)}`);
+      const res = await applyCatalogToDraft(client, 'account', edited.draft, before, catalogArg, source);
+      const [row] = state(edited.draft);
+      assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource, row.catalogStatus],
+        ['3', '袋', null, null, 'unit_mismatch'], `${mode} 否定改单短语绝不得解除拦截: ${source}`);
+      assert.match(row.priceHint, /原话未提到该计价单位/, `${mode}: ${source}`);
+      assert.ok(res.decisions?.some(dec => dec.ruleId === 'catalog.unit_mismatch_price_cleared'), `${mode}: ${source}`);
+    }
+
+    // 2. 正向对照：「不要辣，春卷改成3袋」「春卷改成袋」「春卷从2件改成3袋」正常解除拦截并配袋价
+    for (const source of [
+      '不要辣，春卷改成3袋',
+      '春卷改成袋',
+      '春卷从2件改成3袋',
+    ]) {
+      const before = structuredClone(blockedDraft);
+      const edited = prepareEdits(
+        before, { operations: [{ action: 'update', target: 1, unit: '袋' }] }, [], source,
+        undefined, false, undefined, catalogEnabled,
+      );
+      assert.ok(edited.draft, `${mode} ${source}: ${JSON.stringify(edited)}`);
+      await applyCatalogToDraft(client, 'account', edited.draft, before, catalogArg, source);
+      const [row] = state(edited.draft);
+      assert.equal(row.unit, '袋', `${mode} ${source}`);
+      assert.equal(row.catalogStatus === 'unit_mismatch', false, `${mode} ${source}: 正向改单应解除拦截`);
+      assert.equal(Boolean(row.priceHint?.includes('原话未提到该计价单位')), false, `${mode} ${source}`);
+      assert.deepEqual([row.price, row.priceSource], [expectedPrice, expectedSource], `${mode} ${source}`);
+    }
+  }
+});

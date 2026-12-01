@@ -683,6 +683,8 @@ function narrowClauseForItem(
   return slices.join(' ');
 }
 
+const editTargetVerbs = '改成|改为|改到|改至|换成|换为|换到|换至|变更为|变更成|变更到|变更至|变为|变成|调整为|调整成|调整到|调整至|调成|调为|调到|调至';
+
 function stripNonQuantityUnitContexts(scope: string, specText: string, unitAlternation: string): string {
   let cleaned = scope;
   const trimmedSpec = specText.trim();
@@ -704,9 +706,13 @@ function stripNonQuantityUnitContexts(scope: string, specText: string, unitAlter
     new RegExp(`(?:[¥￥]\\s*)?\\d+(?:\\.\\d+)?\\s*[/／]\\s*(?:${unitAlternation})(?![a-z])`, 'gi'),
     ' ',
   );
-  // 剔除明确否定单位短语（如 不按袋算、单位不是袋、不用袋、别按袋算），严禁否定表达被识为正向单位确认。
+  // 剔除明确否定单位短语及否定改单短语（如 不按袋算、单位不是袋、不要改成袋、不要改成3袋、别换成箱），严禁否定表达被识为正向单位确认或改单目标单位。
+  const negatedUnitVerbs = `${editTargetVerbs}|按|以|用|算|是`;
   cleaned = cleaned.replace(
-    new RegExp(`(?:单位\\s*)?(?:不要|不用|别|不是|并非|非|不)\\s*(?:再)?\\s*(?:按|以|用|算|是)?\\s*(?:${unitAlternation})(?![a-z])`, 'gi'),
+    new RegExp(
+      `(?:单位\\s*)?(?:不要|不用|别|不是|并非|非|不)\\s*(?:再)?\\s*(?:(?:${negatedUnitVerbs})\\s*(?:(?:数量|单位)\\s*(?:是|为)?)?\\s*(?:(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*)?)?(?:${unitAlternation})(?![a-z])`,
+      'gi',
+    ),
     ' ',
   );
   return cleaned;
@@ -730,13 +736,13 @@ function extractScopeUnits(
     `(?:^|[^\\d.])(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*(${alternation})(?![a-z])`,
     'gi',
   );
-  const editTargetVerbs = '改成|改为|改到|改至|换成|换为|换到|换至|变更为|变更成|变更到|变更至|变为|变成|调整为|调整成|调整到|调整至|调成|调为|调到|调至';
+  const negatedGuard = '(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?)';
   const editPattern = (alternation: string) => new RegExp(
-    `(?:${editTargetVerbs}|(?<!不要|不用|不是|并非|别|不|非)按|单位(?:是|为|${editTargetVerbs})?)\\s*(${alternation})(?![a-z])`,
+    `(?:${negatedGuard}(?:${editTargetVerbs}|按)|单位(?:是|为|${negatedGuard}(?:${editTargetVerbs}))?)\\s*(${alternation})(?![a-z])`,
     'gi',
   );
   const editTargetPattern = (alternation: string) => new RegExp(
-    `(?<!(?:单价|价格|价钱|卖价|售价)\\s*)(?:${editTargetVerbs})\\s*(?:(?:数量|单位)\\s*(?:是|为)?)?\\s*(?:(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*)?(${alternation})(?![a-z])`,
+    `(?<!(?:单价|价格|价钱|卖价|售价|不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?)(?:${editTargetVerbs})\\s*(?:(?:数量|单位)\\s*(?:是|为)?)?\\s*(?:(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*)?(${alternation})(?![a-z])`,
     'gi',
   );
 

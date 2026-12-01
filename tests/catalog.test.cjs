@@ -1119,3 +1119,25 @@ test('7.4-fix R5-P0-4 quotedLinePrices supports approximate modifiers after pric
     [8000],
   );
 });
+
+test('7.4-fix R5-P0-5 quotedLinePrices rejects order total labels (总共需要/一共需要/共需/总共要) while keeping unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+  for (const source of [
+    '甲店春卷2袋，总共需要60元',
+    '甲店春卷2袋，一共需要60元',
+    '甲店春卷2袋，共需60元',
+    '甲店春卷2袋，总共要约60元',
+    '甲店春卷2袋，一共要：大概60元',
+    '甲店春卷2袋，共得60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `整单总价标签不得当作单价放行: ${source}`);
+  }
+
+  for (const source of [
+    '甲店春卷2袋，总共2袋，每袋30元',
+    '甲店春卷2袋，一共2袋，单价30元',
+    '甲店春卷共2袋，每袋30元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价报价应正常放行: ${source}`);
+  }
+});

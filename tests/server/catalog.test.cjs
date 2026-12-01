@@ -2949,3 +2949,46 @@ test('7.4-fix R5-P0-4 blocks cross-unit quotes with approximate modifiers and ke
     assert.equal(Boolean(res.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared')), false, source);
   }
 });
+
+test('7.4-fix R5-P0-5 rejects total-price wording (总共需要/一共需要/共需) on both catalog and no-catalog paths', async () => {
+  const catalog = variants([
+    ['R5E1', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  for (const source of [
+    '甲店春卷2袋，总共需要60元',
+    '甲店春卷2袋，一共需要60元',
+    '甲店春卷2袋，共需60元',
+    '甲店春卷2袋，总共要约60元',
+  ]) {
+    // 有货品库：清空非法单价并回落库内袋价 ¥6.00，预览 ¥12.00（1200 分）
+    const catDraft = draftWith(item('春卷', { id: 'r5-p0-5-cat', unit: '袋', quantity: '2', price: '60' }));
+    const catRes = await applyCatalogToDraft(client, 'account', catDraft, draftWith(), catalog, source);
+    const [catRow] = state(catDraft);
+    assert.deepEqual([catRow.unit, catRow.price, catRow.priceSource, catRow.catalogStatus],
+      ['袋', '6.00', 'catalog', 'active'], `with-catalog: ${source}`);
+    assert.equal(previewTrip(catDraft, true).totalCents, 1200, `with-catalog: ${source}`);
+    assert.ok(catRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'), `with-catalog: ${source}`);
+
+    // 无货品库：清空非法单价留空待补，预览 ¥0.00（0 分）
+    const ncDraft = draftWith(item('春卷', { id: 'r5-p0-5-nc', unit: '袋', quantity: '2', price: '60' }));
+    const ncRes = await applyCatalogToDraft(client, 'account', ncDraft, draftWith(), [], source);
+    const [ncRow] = state(ncDraft);
+    assert.deepEqual([ncRow.unit, ncRow.price, ncRow.priceSource], ['袋', null, null], `no-catalog: ${source}`);
+    assert.equal(previewTrip(ncDraft, true).totalCents, 0, `no-catalog: ${source}`);
+    assert.ok(ncRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'), `no-catalog: ${source}`);
+  }
+
+  // 正向对照：含「总共2袋」+ 显式单价「每袋30元」正常保留 spoken ¥30
+  for (const [label, targetCatalog] of [['with-catalog', catalog], ['no-catalog', []]]) {
+    const posDraft = draftWith(item('春卷', { id: `r5-p0-5-pos-${label}`, unit: '袋', quantity: '2', price: '30' }));
+    const posRes = await applyCatalogToDraft(
+      client, 'account', posDraft, draftWith(), targetCatalog, '甲店春卷2袋，总共2袋，每袋30元',
+    );
+    const [posRow] = state(posDraft);
+    assert.deepEqual([posRow.unit, posRow.price, posRow.priceSource], ['袋', '30', 'spoken'], label);
+    assert.equal(previewTrip(posDraft, true).totalCents, 6000, label);
+    assert.equal(Boolean(posRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared')), false, label);
+  }
+});

@@ -787,7 +787,7 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   );
   const afterMeasure = new RegExp(`^\\s*(?:${measures})`);
   const priceLabel = new RegExp(`(?:单价|价格)${priceLabelEnd}`);
-  const totalLabel = /(?:一共|总共|合计|总计|共计|总价|总金额|共收|共要|总共算|一共算|共)\s*(?:是|为|收|算|付|卖)?\s*:?\s*[¥￥]?\s*$/;
+  const totalLabel = /(?:一共|总共|合计|总计|共计|总价|总金额|共收|共要|共需|总共算|一共算|共)\s*(?:是|为|收|算|付|卖|需要|需|要|得)?\s*[:：]?\s*(?:大约|大概|约)?\s*[¥￥]?\s*$/;
   const unitIsKuai = new Set([line.unit, ...(line.units ?? [])].map(catalogKey).filter(Boolean)).has('块');
   const prices = new Set<number>();
   for (const token of spokenNumbers(source)) {

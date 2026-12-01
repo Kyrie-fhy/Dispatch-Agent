@@ -3747,3 +3747,36 @@ test('7.4-fix R8-P0-2 blocks modal-adverb combined-total quotes on catalog and n
     assert.equal(Boolean(posRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false, label);
   }
 });
+
+test('7.4-fix R8-P0-3 blocks cross-unit 按套结算 and 60块钱一箱 quotes while preserving same-unit quotes', async () => {
+  const springRollCatalog = variants([
+    ['R8C1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 反向拦截：春卷 ¥6/袋，「按套结算60元」和「60块钱一箱」模型吐 2袋 × ¥60 -> 清空非法报价回落 ¥6.00，预览 1200 分
+  for (const [label, source] of [
+    ['settle-set', '甲店春卷500g 2袋，按套结算60元'],
+    ['kuaiqian-box', '甲店春卷500g 2袋，60块钱一箱'],
+  ]) {
+    const negDraft = draftWith(item('春卷', { id: `r8-p0-3-neg-${label}`, specification: '500g', unit: '袋', quantity: '2', price: '60' }));
+    const negRes = await applyCatalogToDraft(client, 'account', negDraft, draftWith(), springRollCatalog, source);
+    const [negRow] = state(negDraft);
+    assert.deepEqual([negRow.unit, negRow.price, negRow.priceSource, negRow.catalogStatus], ['袋', '6.00', 'catalog', 'active'], label);
+    assert.ok(negRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'), label);
+    assert.equal(previewTrip(negDraft, true).totalCents, 1200, label);
+  }
+
+  // 正向对照：同单位礼盒「按套结算60元」与水饺「60块钱一箱」保留 spoken ¥60，预览 12000 分
+  for (const [label, product, unit, source] of [
+    ['gift-set', '礼盒', '套', '甲店礼盒2套，按套结算60元'],
+    ['dumpling-box', '水饺', '箱', '甲店水饺2箱，60块钱一箱'],
+  ]) {
+    const posDraft = draftWith(item(product, { id: `r8-p0-3-pos-${label}`, unit, quantity: '2', price: '60' }));
+    const posRes = await applyCatalogToDraft(client, 'account', posDraft, draftWith(), springRollCatalog, source);
+    const [posRow] = state(posDraft);
+    assert.deepEqual([posRow.unit, posRow.price, posRow.priceSource], [unit, '60', 'spoken'], label);
+    assert.equal(previewTrip(posDraft, true).totalCents, 12000, label);
+    assert.equal(Boolean(posRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false, label);
+  }
+});

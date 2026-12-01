@@ -783,7 +783,7 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   const priceLabelConnector = '\\s*(?:是|算|定|报价|改成|改为|改到|调到|为)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*';
   const priceLabelEnd = `${priceLabelConnector}$`;
   const unitPriceSuffix = '(?:\\s*的?\\s*(?:单价|价格|价钱|价))?';
-  const prepositionUnitSuffix = '(?:\\s*(?:的?\\s*(?:单价|价格|价钱|价)|来?(?:计价|计算|收费|定价|报价|算|卖|收)))?';
+  const prepositionUnitSuffix = '(?:\\s*(?:的?\\s*(?:单价|价格|价钱|价)|来?(?:计价|计算|计费|结算|结账|收费|定价|报价|标价|开价|出价|折算|折合|算|卖|收|结|计)))?';
   const leadingUnit = new RegExp(
     `(?:每\\s*(${measures})${unitPriceSuffix}|(?:(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?)按|(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?|[可所])以)\\s*(?:每\\s*)?(${measures})${prepositionUnitSuffix})${priceLabelEnd}`,
   );
@@ -791,7 +791,7 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     `(?:(?:不是|并非)${priceLabelEnd}|(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?(?:[按以]\\s*(?:每\\s*)?(?:${measures})${prepositionUnitSuffix}|每\\s*(?:${measures})${unitPriceSuffix}|按)${priceLabelEnd})`,
   );
   const trailingUnit = new RegExp(
-    `^\\s*(?:元|块)?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})${unitPriceSuffix}${priceLabelConnector}[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
+    `^\\s*(?:元|块)?钱?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})${unitPriceSuffix}${priceLabelConnector}[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
   );
   const afterMeasure = new RegExp(`^\\s*(?:${measures})`);
   const quoteTail = new RegExp(`^\\s*(?:元|块)?钱?\\s*(?:(?:[/／一1]|每)\\s*(?:${measures}))?\\s*的?\\s*`);

@@ -1424,3 +1424,41 @@ test('7.4-fix R8-P0-2 rejects combined-total phrases with limiting/modal adverbs
     assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价应正常放行: ${source}`);
   }
 });
+
+test('7.4-fix R8-P0-3 recognizes expanded preposition billing verbs and trailing 块钱/元钱 unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  const dumplingBox = { products: ['水饺'], customers: ['甲店'], unit: '箱' };
+
+  // 1. 反向拦截（袋装行）：异单位介词计费动词族与「块钱/元钱 + 异单位」一律拦截
+  for (const source of [
+    '甲店春卷500g 2袋，按套结算60元',
+    '甲店春卷500g 2袋，按套结账60元',
+    '甲店春卷500g 2袋，以箱计费60元',
+    '甲店春卷500g 2袋，按箱折算60元',
+    '甲店春卷500g 2袋，60块钱一箱',
+    '甲店春卷500g 2袋，60块钱/箱',
+    '甲店春卷500g 2袋，60元钱一套',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `异单位计费/块钱报价不得放行给袋装行: ${source}`);
+  }
+
+  // 2. 正向放行（同单位行）
+  for (const [source, row, expected] of [
+    ['甲店礼盒2套，按套结算60元', giftSet, [6000]],
+    ['甲店礼盒2套，60块钱一套', giftSet, [6000]],
+    ['甲店水饺2箱，60块钱一箱', dumplingBox, [6000]],
+    ['甲店水饺2箱，60块钱/箱', dumplingBox, [6000]],
+    ['甲店春卷2袋，6块钱一袋', springRollBag, [600]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), expected, `同单位报价应正常放行: ${source}`);
+  }
+
+  // 3. 否定报价拦截
+  for (const source of [
+    '甲店礼盒2套，不要按套结算60元',
+    '甲店礼盒2套，不按套计费60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), [], `否定计费报价不得放行: ${source}`);
+  }
+});

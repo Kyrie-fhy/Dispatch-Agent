@@ -2319,3 +2319,98 @@ test('7.4-fix R3-P0-4 blocks cross-unit quotes for 套/排/串/罐/听/根/片/k
   const [paiRow] = state(rowDraft);
   assert.deepEqual([paiRow.unit, paiRow.price, paiRow.priceSource], ['排', '50', 'spoken']);
 });
+
+test('7.4-fix R4-P0-1 isolates same-product different-spec clauses on both catalog and no-catalog paths', async () => {
+  const springRollCatalog = variants([
+    ['R4A', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R4A', '2', '冻品', '海欣春卷1kg', '海欣', '春卷', '1kg', '单规格', '袋', '10', '在售', '已核实', ''],
+    ['R4A', '3', '冻品', '海欣春卷1500g', '海欣', '春卷', '1500g', '单规格', '袋', '15', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const makeTwoSpecDraft = (prefix, extra500 = {}, extra1kg = {}) => draftWith(
+    item('春卷', { id: `${prefix}-500g`, brand: '海欣', specification: '500g', unit: '袋', quantity: '1', ...extra500 }),
+    item('春卷', { id: `${prefix}-1kg`, brand: '海欣', specification: '1kg', unit: '袋', quantity: '2', ...extra1kg }),
+  );
+
+  // 1. 逗号分隔与空格分隔（含品名规格间有空格）：500g 行报「1件」、1kg 行报「2袋」，模型两行均吐「袋」
+  for (const [label, source] of [
+    ['comma', '甲店海欣春卷500g 1件，海欣春卷1kg 2袋'],
+    ['comma-spaced', '甲店海欣春卷 500g 1件，海欣春卷 1kg 2袋'],
+    ['space', '甲店海欣春卷500g 1件 海欣春卷1kg 2袋'],
+    ['space-spaced', '甲店海欣春卷 500g 1件 海欣春卷 1kg 2袋'],
+  ]) {
+    const draft = makeTwoSpecDraft(`r4-p0-1-${label}`);
+    const res = await applyCatalogToDraft(client, 'account', draft, draftWith(), springRollCatalog, source);
+    const [row500, row1kg] = state(draft);
+    assert.deepEqual([row500.price, row500.priceSource, row500.catalogStatus], [null, null, 'unit_mismatch'],
+      `${label}: 500g 行绝不能借 1kg 行的「袋」套袋价`);
+    assert.match(row500.priceHint, /原话未提到该计价单位/, label);
+    assert.ok(res.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'), label);
+    assert.deepEqual([row1kg.unit, row1kg.price, row1kg.priceSource, row1kg.catalogStatus, row1kg.priceHint],
+      ['袋', '10.00', 'catalog', 'active', null], `${label}: 1kg 行应正常配袋价 ¥10.00`);
+  }
+
+  // 2. 500g 与 1500g 数值边界：500g 不得误命中 1500g 分句
+  const boundaryDraft = draftWith(
+    item('春卷', { id: 'r4-p0-1-500-b', brand: '海欣', specification: '500g', unit: '袋', quantity: '1' }),
+    item('春卷', { id: 'r4-p0-1-1500-b', brand: '海欣', specification: '1500g', unit: '袋', quantity: '2' }),
+  );
+  await applyCatalogToDraft(
+    client, 'account', boundaryDraft, draftWith(), springRollCatalog, '甲店海欣春卷500g 1件，海欣春卷1500g 2袋',
+  );
+  const [b500, b1500] = state(boundaryDraft);
+  assert.deepEqual([b500.price, b500.catalogStatus], [null, 'unit_mismatch']);
+  assert.match(b500.priceHint, /原话未提到该计价单位/);
+  assert.deepEqual([b1500.unit, b1500.price, b1500.priceSource, b1500.catalogStatus], ['袋', '15.00', 'catalog', 'active']);
+
+  // 3. 无货品库路径：逗号与空格分隔同品名不同规格同样隔离，不借同行单位放行单价
+  for (const [label, source] of [
+    ['nocat-comma', '甲店海欣春卷500g 1件 6元，海欣春卷1kg 2袋'],
+    ['nocat-space', '甲店海欣春卷500g 1件 6元 海欣春卷1kg 2袋'],
+  ]) {
+    const noCatDraft = makeTwoSpecDraft(`r4-p0-1-${label}`, { price: '6' }, { price: null });
+    const noCatRes = await applyCatalogToDraft(client, 'account', noCatDraft, draftWith(), [], source);
+    const [nc500, nc1kg] = state(noCatDraft);
+    assert.deepEqual([nc500.price, nc500.priceSource, nc500.catalogStatus], [null, null, 'unit_mismatch'], label);
+    assert.match(nc500.priceHint, /原话未提到该计价单位/, label);
+    assert.ok(noCatRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'), label);
+    assert.equal(nc1kg.catalogStatus, undefined, label);
+  }
+
+  // 4. 正向对照：「甲店海欣春卷500g 1包，海欣春卷1kg 2袋」，模型两行均吐「袋」-> 500g 按本分句「包」走同义互通配 ¥6.00，1kg 精确配 ¥10.00
+  for (const [label, source] of [
+    ['pos-comma', '甲店海欣春卷500g 1包，海欣春卷1kg 2袋'],
+    ['pos-space', '甲店海欣春卷500g 1包 海欣春卷1kg 2袋'],
+  ]) {
+    const posDraft = makeTwoSpecDraft(`r4-p0-1-${label}`);
+    await applyCatalogToDraft(client, 'account', posDraft, draftWith(), springRollCatalog, source);
+    const [p500, p1kg] = state(posDraft);
+    assert.deepEqual([p500.unit, p500.price, p500.priceSource, p500.catalogStatus, p500.priceHint],
+      ['袋', '6.00', 'catalog', 'active', '原报「包」已按「袋」匹配'], `${label}: 500g 同义匹配袋价`);
+    assert.deepEqual([p1kg.unit, p1kg.price, p1kg.priceSource, p1kg.catalogStatus, p1kg.priceHint],
+      ['袋', '10.00', 'catalog', 'active', null], `${label}: 1kg 精确匹配袋价`);
+  }
+
+  // 5. 同规格逗号续句保底：「小李要安井水饺500g，3箱每箱80元，再要同款3袋每袋20元」绝不回退
+  const sameSpecDraft = {
+    id: 'draft-r4-p0-1-same-spec',
+    revision: 1,
+    customers: [{
+      id: 'c-li',
+      customer: '小李',
+      partyId: null,
+      items: [
+        item('水饺', { id: 'r4-li-box', brand: '安井', specification: '500g', unit: '箱', quantity: '3', price: '80' }),
+        item('水饺', { id: 'r4-li-bag', brand: '安井', specification: '500g', unit: '袋', quantity: '3', price: '20' }),
+      ],
+    }],
+  };
+  await applyCatalogToDraft(
+    client, 'account', sameSpecDraft, { id: 'draft-r4-p0-1-same-spec', revision: 0, customers: [] }, [],
+    '小李要安井水饺500g，3箱每箱80元，再要同款3袋每袋20元',
+  );
+  assert.deepEqual(state(sameSpecDraft).map(row => [row.unit, row.price, row.priceSource]), [
+    ['箱', '80', 'spoken'],
+    ['袋', '20', 'spoken'],
+  ], '同规格续句归属不受规格隔离影响');
+});

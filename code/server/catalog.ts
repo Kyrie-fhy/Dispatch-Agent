@@ -310,6 +310,113 @@ function customerFallbackScopes(
   return selectCustomerScoped(segments).map(segment => segment.text);
 }
 
+type SpecClauseScope = {
+  specQualifiedSelfMentions?: readonly string[];
+  selfSpecTokens?: readonly string[];
+  otherSpecGroups?: readonly (readonly string[])[];
+  hasDifferentSpecPeer?: boolean;
+};
+
+function sameProductForSpec(
+  a: Pick<ItemInput, 'product' | 'brand'>,
+  b: Pick<ItemInput, 'product' | 'brand'>,
+): boolean {
+  const prodA = catalogKey(a.product);
+  const prodB = catalogKey(b.product);
+  if (!prodA || !prodB) return false;
+  if (prodA === prodB) return true;
+  const fullA = catalogKey(a.brand + a.product);
+  const fullB = catalogKey(b.brand + b.product);
+  return fullA === prodB || fullB === prodA || (Boolean(fullA) && fullA === fullB);
+}
+
+function specTokenList(specification: string): string[] {
+  const normalized = normalizeCatalogSpec(specification);
+  if (!normalized) return [];
+  const parsed = parseSpecTokens(normalized);
+  if (parsed.tokens.length) return parsed.tokens;
+  const key = catalogKey(normalized);
+  return key ? [key] : [];
+}
+
+function specTermsOf(specification: string): string[] {
+  const normalized = normalizeCatalogSpec(specification);
+  if (!normalized) return [];
+  const parsed = parseSpecTokens(normalized);
+  return [...new Set([normalized, ...parsed.tokens].map(term => term.trim()).filter(Boolean))];
+}
+
+function buildSpecQualifiedMentions(baseMentions: readonly string[], specTerms: readonly string[]): string[] {
+  if (!baseMentions.length || !specTerms.length) return [];
+  const bases = [...new Set(baseMentions.map(term => term.trim()).filter(Boolean))];
+  const specs = [...new Set(specTerms.map(term => term.trim()).filter(Boolean))];
+  const result: string[] = [];
+  for (const base of bases) {
+    const baseKey = catalogKey(normalizeCatalogSpec(base));
+    for (const spec of specs) {
+      const specKeyVal = catalogKey(normalizeCatalogSpec(spec));
+      if (!specKeyVal) continue;
+      if (baseKey.includes(specKeyVal)) {
+        result.push(base);
+        continue;
+      }
+      result.push(`${base}${spec}`, `${base} ${spec}`, `${spec}${base}`, `${spec} ${base}`);
+    }
+  }
+  return [...new Set(result)];
+}
+
+function matchesSpecTerm(text: string, specTerm: string): boolean {
+  const term = catalogKey(normalizeCatalogSpec(specTerm));
+  if (!term) return false;
+  const normalized = catalogKey(normalizeCatalogSpec(text));
+  if (!normalized) return false;
+  if (/^\d/.test(term)) {
+    const pattern = new RegExp(`(?<![\\d.])${escapeRegExp(term)}${/[a-z]$/i.test(term) ? '(?![a-z])' : ''}`, 'i');
+    return pattern.test(normalized);
+  }
+  return modifierStems(term).some(stem => normalized.includes(stem));
+}
+
+function createSpecMatcher(
+  selfSpecTokens: readonly string[],
+  otherSpecGroups: readonly (readonly string[])[],
+) {
+  const selfTokens = [...new Set(selfSpecTokens.map(token => catalogKey(normalizeCatalogSpec(token))).filter(Boolean))];
+  const selfTokenSet = new Set(selfTokens);
+  const normalizedOtherGroups = otherSpecGroups
+    .map(group => [...new Set(group.map(token => catalogKey(normalizeCatalogSpec(token))).filter(Boolean))])
+    .filter(group => group.length > 0);
+  const otherTokenSet = new Set(normalizedOtherGroups.flat());
+  const selfDistinctTokens = selfTokens.filter(token => !otherTokenSet.has(token));
+
+  const hitsSelfSpec = (text: string): boolean => {
+    if (!selfTokens.length) return false;
+    if (selfTokens.every(token => matchesSpecTerm(text, token))) return true;
+    return selfDistinctTokens.length > 0 && selfDistinctTokens.some(token => matchesSpecTerm(text, token));
+  };
+
+  const hitsOtherSpec = (text: string): boolean => {
+    if (!normalizedOtherGroups.length) return false;
+    return normalizedOtherGroups.some(group => {
+      if (group.every(token => matchesSpecTerm(text, token))) return true;
+      const distinct = group.filter(token => !selfTokenSet.has(token));
+      return distinct.length > 0 && distinct.some(token => matchesSpecTerm(text, token));
+    });
+  };
+
+  const filterBySpec = (clauses: readonly string[]): string[] => {
+    if (!normalizedOtherGroups.length || !clauses.length) return [...clauses];
+    if (selfTokens.length) {
+      const selfHits = clauses.filter(hitsSelfSpec);
+      if (selfHits.length) return selfHits;
+    }
+    return clauses.filter(text => !hitsOtherSpec(text));
+  };
+
+  return { hitsSelfSpec, hitsOtherSpec, filterBySpec };
+}
+
 function matchingProductClauses(
   rawSource: string,
   productMentions: readonly string[],
@@ -317,14 +424,18 @@ function matchingProductClauses(
   qualifiedSelfMentions: readonly string[] = [],
   customerMentions: readonly string[] = [],
   otherCustomerMentions: readonly string[] = [],
+  specScope?: SpecClauseScope,
 ): string[] {
   const selfTerms = [...new Set(productMentions.map(catalogKey).filter(Boolean))];
   const qualifiedTerms = [...new Set(qualifiedSelfMentions.map(catalogKey).filter(Boolean))];
+  const specQualifiedMentions = specScope?.hasDifferentSpecPeer ? (specScope.specQualifiedSelfMentions ?? []) : [];
+  const specQualifiedTerms = [...new Set(specQualifiedMentions.map(catalogKey).filter(Boolean))];
   const otherTerms = [...new Set(otherMentions.map(catalogKey).filter(Boolean))];
   const allKnownTerms = [...new Set([...selfTerms, ...otherTerms])];
   if (!selfTerms.length) return [];
 
   const tokenized = tokenizeSentencesByCustomer(rawSource, customerMentions, otherCustomerMentions, allKnownTerms);
+  const specMatcher = createSpecMatcher(specScope?.selfSpecTokens ?? [], specScope?.otherSpecGroups ?? []);
 
   const collect = (targetTerms: readonly string[]) => {
     const results: { text: string; owner: CustomerOwner }[] = [];
@@ -338,17 +449,24 @@ function matchingProductClauses(
           if (segments[j].explicitOwner !== 'none' && segments[j].owner !== segments[i].owner) break;
           const nextKey = catalogKey(segments[j].text);
           if (allKnownTerms.some(term => nextKey.includes(term))) break;
+          if (specScope?.otherSpecGroups?.length && specMatcher.hitsOtherSpec(segments[j].text)) break;
           group.push(segments[j].text);
         }
         results.push({
-          text: narrowClauseForItem(group.join('，'), productMentions, otherMentions, qualifiedSelfMentions),
+          text: narrowClauseForItem(
+            group.join('，'), productMentions, otherMentions, qualifiedSelfMentions, specQualifiedMentions,
+          ),
           owner: segments[i].owner,
         });
       }
     }
-    return selectCustomerScoped(results).map(entry => entry.text);
+    return specMatcher.filterBySpec(selectCustomerScoped(results).map(entry => entry.text));
   };
 
+  if (specQualifiedTerms.length) {
+    const specHits = collect(specQualifiedTerms);
+    if (specHits.length) return specHits;
+  }
   if (qualifiedTerms.length) {
     const qualifiedHits = collect(qualifiedTerms);
     if (qualifiedHits.length) return qualifiedHits;
@@ -384,12 +502,21 @@ function narrowClauseForItem(
   selfMentions: readonly string[],
   otherMentions: readonly string[],
   qualifiedSelfMentions: readonly string[] = [],
+  specQualifiedSelfMentions: readonly string[] = [],
 ): string {
   if (!otherMentions.length) return clause;
-  const qualifiedSpans = qualifiedSelfMentions.length ? findMentionSpans(clause, qualifiedSelfMentions) : [];
-  const selfSpans = qualifiedSpans.length ? qualifiedSpans : findMentionSpans(clause, selfMentions);
-  if (!selfSpans.length) return clause;
-  const otherSpans = findMentionSpans(clause, otherMentions).filter(other =>
+  const specSpans = specQualifiedSelfMentions.length ? findMentionSpans(clause, specQualifiedSelfMentions) : [];
+  const qualifiedSpans = !specSpans.length && qualifiedSelfMentions.length
+    ? findMentionSpans(clause, qualifiedSelfMentions) : [];
+  const baseSelfSpans = specSpans.length ? specSpans
+    : qualifiedSpans.length ? qualifiedSpans : findMentionSpans(clause, selfMentions);
+  if (!baseSelfSpans.length) return clause;
+  const rawOtherSpans = findMentionSpans(clause, otherMentions);
+  const nonSubsumedSelf = baseSelfSpans.filter(self =>
+    !rawOtherSpans.some(other =>
+      other.start <= self.start && other.end >= self.end && (other.end - other.start) > (self.end - self.start)));
+  const selfSpans = nonSubsumedSelf.length ? nonSubsumedSelf : baseSelfSpans;
+  const otherSpans = rawOtherSpans.filter(other =>
     !selfSpans.some(self => other.start < self.end && self.start < other.end));
   if (!otherSpans.length) return clause;
 
@@ -501,13 +628,18 @@ function extractScopeUnits(scopes: readonly string[], specText: string, unitKey:
 
 function sourceMentionsExplicitUnit(rawSource: string, productMentions: readonly string[], specText: string, singleItem: boolean,
   otherMentions: readonly string[] = [], qualifiedSelfMentions: readonly string[] = [],
-  customerMentions: readonly string[] = [], otherCustomerMentions: readonly string[] = []) {
+  customerMentions: readonly string[] = [], otherCustomerMentions: readonly string[] = [],
+  specScope?: SpecClauseScope) {
   const matched = matchingProductClauses(
-    rawSource, productMentions, otherMentions, qualifiedSelfMentions, customerMentions, otherCustomerMentions,
+    rawSource, productMentions, otherMentions, qualifiedSelfMentions, customerMentions, otherCustomerMentions, specScope,
   );
   const allKnownTerms = [...new Set([...productMentions, ...otherMentions].map(catalogKey).filter(Boolean))];
-  const scopes = matched.length ? matched
-    : singleItem ? customerFallbackScopes(rawSource, customerMentions, otherCustomerMentions, allKnownTerms) : [];
+  const fallbackScopes = singleItem
+    ? createSpecMatcher(specScope?.selfSpecTokens ?? [], specScope?.otherSpecGroups ?? []).filterBySpec(
+      customerFallbackScopes(rawSource, customerMentions, otherCustomerMentions, allKnownTerms),
+    )
+    : [];
+  const scopes = matched.length ? matched : fallbackScopes;
   const escapedSpec = escapeRegExp(specText.trim());
   return scopes.some(scope => {
     if (explicitSalesUnitPattern.test(scope)) return true;
@@ -528,19 +660,22 @@ function evaluateUnitGrounding(
   qualifiedSelfMentions: readonly string[] = [],
   customerMentions: readonly string[] = [],
   otherCustomerMentions: readonly string[] = [],
+  specScope?: SpecClauseScope,
 ) {
   const matchedScopes = matchingProductClauses(
-    rawSource, productMentions, otherMentions, qualifiedSelfMentions, customerMentions, otherCustomerMentions,
+    rawSource, productMentions, otherMentions, qualifiedSelfMentions, customerMentions, otherCustomerMentions, specScope,
   );
   const unitKey = catalogKey(item.unit);
   const matchedUnits = unitKey ? extractScopeUnits(matchedScopes, specText, unitKey) : [];
   const allKnownTerms = [...new Set([...productMentions, ...otherMentions].map(catalogKey).filter(Boolean))];
+  const fallbackScopes = singleItem
+    ? createSpecMatcher(specScope?.selfSpecTokens ?? [], specScope?.otherSpecGroups ?? []).filterBySpec(
+      customerFallbackScopes(rawSource, customerMentions, otherCustomerMentions, allKnownTerms),
+    )
+    : [];
   const scopeUnits = !unitKey ? []
     : matchedUnits.length ? matchedUnits
-      : singleItem ? extractScopeUnits(
-        customerFallbackScopes(rawSource, customerMentions, otherCustomerMentions, allKnownTerms),
-        specText, unitKey,
-      ) : [];
+      : singleItem ? extractScopeUnits(fallbackScopes, specText, unitKey) : [];
   const hasConflictingScopeUnit = scopeUnits.length > 0 && !scopeUnits.some(unit =>
     unit === unitKey || (weightUnitsSet.has(unit) && weightUnitsSet.has(unitKey)) || sameUnitTier(unit, unitKey));
   const priorUnitValid = Boolean(
@@ -572,7 +707,8 @@ function evaluateUnitGrounding(
 function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined, source: string,
   catalog: readonly CatalogVariant[], mention: ReturnType<typeof pinyinMentions>, rawSource: string, singleItem: boolean,
   otherMentions: readonly string[] = [], customerMentions: readonly string[] = [],
-  otherCustomerMentions: readonly string[] = []) {
+  otherCustomerMentions: readonly string[] = [],
+  peerSpecEntries: readonly { product: string; brand: string; specification: string }[] = []) {
   const brand = catalogKey(item.brand);
   const specification = catalogKey(normalizeCatalogSpec(item.specification));
   const productName = catalogKey(item.product);
@@ -644,18 +780,36 @@ function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined
     hasBrand && item.brand && product ? `${item.brand} ${product}` : '',
     spokenBrandProduct ?? '',
   ].filter(Boolean);
+  const effectiveSpec = hasSpec ? nextSpecification : '';
+  const selfSpecKey = catalogKey(normalizeCatalogSpec(effectiveSpec));
+  const selfSpecTokens = specTokenList(effectiveSpec);
+  const selfSpecTerms = specTermsOf(effectiveSpec);
+  const selfIdentity = { product, brand: hasBrand ? item.brand : '' };
+  const differentSpecPeers = peerSpecEntries.filter(peer =>
+    sameProductForSpec(selfIdentity, peer) && catalogKey(normalizeCatalogSpec(peer.specification)) !== selfSpecKey);
+  const hasDifferentSpecPeer = differentSpecPeers.length > 0;
+  const otherSpecGroups = differentSpecPeers.map(peer => specTokenList(peer.specification)).filter(group => group.length > 0);
+  const specQualifiedSelfMentions = hasDifferentSpecPeer && selfSpecTerms.length
+    ? buildSpecQualifiedMentions([...qualifiedSelfMentions, ...productMentions], selfSpecTerms)
+    : [];
+  const specScope: SpecClauseScope = {
+    specQualifiedSelfMentions,
+    selfSpecTokens,
+    otherSpecGroups,
+    hasDifferentSpecPeer,
+  };
   const unitKey = catalogKey(item.unit);
   const { unitGrounded, groundedUnits, effectiveUnit, scopeUnits } = evaluateUnitGrounding(
-    item, previous, rawSource, productMentions, nextSpecification, singleItem, otherMentions, qualifiedSelfMentions,
-    customerMentions, otherCustomerMentions,
+    item, previous, rawSource, productMentions, effectiveSpec, singleItem, otherMentions, qualifiedSelfMentions,
+    customerMentions, otherCustomerMentions, specScope,
   );
   const omittedSpokenUnit = !unitKey && (!(previous?.product.trim()) || item.unit !== previous.unit)
     && sourceMentionsExplicitUnit(
-      rawSource, productMentions, nextSpecification, singleItem, otherMentions, qualifiedSelfMentions,
-      customerMentions, otherCustomerMentions,
+      rawSource, productMentions, effectiveSpec, singleItem, otherMentions, qualifiedSelfMentions,
+      customerMentions, otherCustomerMentions, specScope,
     );
   return {
-    item: { ...item, product, brand: hasBrand ? item.brand : '', specification: hasSpec ? nextSpecification : '', unit: effectiveUnit },
+    item: { ...item, product, brand: hasBrand ? item.brand : '', specification: effectiveSpec, unit: effectiveUnit },
     unitGrounded, groundedUnits, scopeUnits, omittedSpokenUnit, spokenProduct, spokenBrandProduct,
   };
 }
@@ -772,29 +926,45 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       const normalizedKey = catalogKey(rawNormalized);
       const noCatalogMention = pinyinMentions(normalizedKey);
       const singleNoCatalogItem = changed.length === 1;
-      const peerTermsFor = (target: ItemInput) => changed
-        .filter(row => row.item !== target)
-        .flatMap(row => {
-          const prior = previously.get(row.item.id)?.item;
-          const spoken = noCatalogMention(catalogKey(row.item.product));
-          return [
-            row.item.brand && row.item.product ? `${row.item.brand}${row.item.product}` : '',
-            row.item.product, spoken ?? '', prior?.product ?? '',
-          ].filter(Boolean);
-        });
+      const allDraftItems = allTargets.map(row => row.item);
+      const noCatalogBaseTerms = (entry: ItemInput) => {
+        const prior = previously.get(entry.id)?.item;
+        const spoken = noCatalogMention(catalogKey(entry.product));
+        return [
+          entry.brand && entry.product ? `${entry.brand}${entry.product}` : '',
+          entry.brand && entry.product ? `${entry.brand} ${entry.product}` : '',
+          entry.product, spoken ?? '', prior?.product ?? '',
+        ].filter(Boolean);
+      };
+      const peerTermsFor = (target: ItemInput, differentSpecPeers: readonly ItemInput[]) => [
+        ...changed.filter(row => row.item !== target).flatMap(row => noCatalogBaseTerms(row.item)),
+        ...differentSpecPeers.flatMap(peer => buildSpecQualifiedMentions(noCatalogBaseTerms(peer), specTermsOf(peer.specification))),
+      ];
       for (const { customer, item, index } of inspectable) {
         const previousEntry = previously.get(item.id);
         const previous = previousEntry?.item;
         const spokenProd = noCatalogMention(catalogKey(item.product));
         const selfMentions = [item.product, spokenProd ?? '', previous?.product ?? ''].filter(Boolean);
         const qualifiedSelf = item.brand && item.product ? [`${item.brand}${item.product}`, `${item.brand} ${item.product}`] : [];
+        const selfSpecText = normalizeCatalogSpec(item.specification);
+        const selfSpecKey = catalogKey(selfSpecText);
+        const selfSpecTokens = specTokenList(selfSpecText);
+        const selfSpecTerms = specTermsOf(selfSpecText);
+        const differentSpecPeers = allDraftItems.filter(peer =>
+          peer !== item && sameProductForSpec(item, peer) && catalogKey(normalizeCatalogSpec(peer.specification)) !== selfSpecKey);
+        const hasDifferentSpecPeer = differentSpecPeers.length > 0;
+        const otherSpecGroups = differentSpecPeers.map(peer => specTokenList(peer.specification)).filter(group => group.length > 0);
+        const specQualifiedSelf = hasDifferentSpecPeer && selfSpecTerms.length
+          ? buildSpecQualifiedMentions([...qualifiedSelf, ...selfMentions], selfSpecTerms)
+          : [];
         const customerMentions = collectCustomerMentions(customer, previousEntry?.customer, directory);
         const otherCustomerMentions = collectOtherCustomerMentions(
           customer, customerMentions, draft.customers, previously, directory,
         );
         const { unitGrounded, groundedUnits, scopeUnits } = evaluateUnitGrounding(
-          item, previous, rawNormalized, selfMentions, normalizeCatalogSpec(item.specification),
-          singleNoCatalogItem, peerTermsFor(item), qualifiedSelf, customerMentions, otherCustomerMentions,
+          item, previous, rawNormalized, selfMentions, selfSpecText,
+          singleNoCatalogItem, peerTermsFor(item, differentSpecPeers), qualifiedSelf, customerMentions, otherCustomerMentions,
+          { specQualifiedSelfMentions: specQualifiedSelf, selfSpecTokens, otherSpecGroups, hasDifferentSpecPeer },
         );
         if (!textPricedSet.has(item)) {
           if (!unitGrounded && scopeUnits.length > 0) {
@@ -874,7 +1044,9 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
     for (const match of hint?.matchAll(/原报「([^」]+)」已按「([^」]+)」匹配/g) ?? []) units.push(match[1], match[2]);
     return units;
   };
-  const changedMentions = new Map(changed.map(({ item }) => {
+  const allCatalogDraftItems = draft.customers.flatMap(customer =>
+    customer.items.filter(item => item.product.trim() || changedItems.has(item)));
+  const itemMentionInfo = new Map(allCatalogDraftItems.map(item => {
     const previous = previously.get(item.id)?.item;
     const spoken = mention ? mention(catalogKey(item.product)) : undefined;
     const productKey = catalogKey(item.product);
@@ -885,18 +1057,32 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         const found = mention(catalogKey(alias));
         return found ? [alias, found] : [];
       }) : [];
-    const terms = [
+    const baseTerms = [
       item.brand && item.product ? `${item.brand}${item.product}` : '',
       item.brand && item.product ? `${item.brand} ${item.product}` : '',
       item.product, spoken ?? '', previous?.product ?? '', ...aliasTerms,
     ].filter(Boolean);
-    return [item, terms] as const;
+    const specKeyVal = catalogKey(normalizeCatalogSpec(item.specification));
+    const specQualified = buildSpecQualifiedMentions(baseTerms, specTermsOf(item.specification));
+    return [item, { baseTerms, specKeyVal, specQualified }] as const;
   }));
   const targets = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim() || changedItems.has(item)).map(item => {
     const previous = previously.get(item.id);
     const aliases = directory?.aliases.filter(alias => alias.customerId === customer.partyId) ?? [];
+    const selfSpecKey = itemMentionInfo.get(item)?.specKeyVal ?? '';
     const otherMentions = changedItems.has(item)
-      ? changed.filter(row => row.item !== item).flatMap(row => changedMentions.get(row.item) ?? [])
+      ? [
+        ...changed.filter(row => row.item !== item).flatMap(row => itemMentionInfo.get(row.item)?.baseTerms ?? []),
+        ...allCatalogDraftItems
+          .filter(peer => peer !== item && sameProductForSpec(item, peer)
+            && (itemMentionInfo.get(peer)?.specKeyVal ?? '') !== selfSpecKey)
+          .flatMap(peer => itemMentionInfo.get(peer)?.specQualified ?? []),
+      ]
+      : [];
+    const peerSpecEntries = changedItems.has(item)
+      ? allCatalogDraftItems
+        .filter(peer => peer !== item)
+        .map(peer => ({ product: peer.product, brand: peer.brand, specification: peer.specification }))
       : [];
     const customerMentions = changedItems.has(item)
       ? collectCustomerMentions(customer, previous?.customer, directory)
@@ -907,7 +1093,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
     const grounded = normalizedSource !== undefined && rawNormalizedSource !== undefined && mention && changedItems.has(item)
       ? groundedCatalogDetails(
         item, previous?.item, normalizedSource, variants, mention, rawNormalizedSource, singleChangedItem,
-        otherMentions, customerMentions, otherCustomerMentions,
+        otherMentions, customerMentions, otherCustomerMentions, peerSpecEntries,
       )
       : { item, unitGrounded: true, groundedUnits: [] as string[], scopeUnits: [] as string[], omittedSpokenUnit: false, spokenProduct: undefined, spokenBrandProduct: undefined };
     const input = grounded.item;

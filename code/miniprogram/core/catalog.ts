@@ -832,14 +832,20 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const productScore = (row: QuotedPriceLine) => nearest(row.products, segment, localAfter);
     const product = productScore(line);
     if (line.requireProductMention && product === -Infinity) continue;
-    // An incompatible unit cannot move a quote onto a different named product.
+    // An incompatible unit cannot move a quote onto a different named product, closer customer, or closer specification.
     if (candidates.some(row => productScore(row) > product)) continue;
-    const possible = candidates.filter(row => matchesUnit(row) && productScore(row) === product);
+    const sameProduct = candidates.filter(row => productScore(row) === product);
     const scores = (row: QuotedPriceLine) => [
       nearest(row.customers ?? [], before, localAfter),
       nearest(row.specifications ?? [], segment, localAfter),
     ];
     const [customer, spec] = scores(line);
+    if (sameProduct.some(row => {
+      if (row === line) return false;
+      const [otherCustomer, otherSpec] = scores(row);
+      return otherCustomer > customer || (otherCustomer === customer && otherSpec > spec);
+    })) continue;
+    const possible = sameProduct.filter(matchesUnit);
     const competing = possible.some(row => {
       if (row === line) return false;
       const [otherCustomer, otherSpec] = scores(row);

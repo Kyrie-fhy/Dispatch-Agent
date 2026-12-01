@@ -2414,3 +2414,59 @@ test('7.4-fix R4-P0-1 isolates same-product different-spec clauses on both catal
     ['袋', '20', 'spoken'],
   ], '同规格续句归属不受规格隔离影响');
 });
+
+test('7.4-fix R4-P0-2 blocks cross-store price leakage when the quoted store has a wrong unit', async () => {
+  const springRollCatalog = variants([
+    ['R4B', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const multiCustomerDraft = (...entries) => ({
+    id: 'draft-r4-p0-2',
+    revision: 1,
+    customers: entries.map(([id, customer, items]) => ({ id, customer, partyId: null, items })),
+  });
+
+  // 1. 复现场景：库内春卷袋价 ¥6，原话「甲店春卷 1 袋，乙店春卷 1 袋，每袋 60 元」
+  //    模型给甲店填 1 袋 × 60、乙店填 1 件 × null -> 甲店必须清空非法报价回落 ¥6.00，乙店拦截留空 unit_mismatch，预览应收 600 分
+  const leakDraft = multiCustomerDraft(
+    ['c-jia', '甲店', [item('春卷', { id: 'r4-p0-2-jia', unit: '袋', quantity: '1', price: '60' })]],
+    ['c-yi', '乙店', [item('春卷', { id: 'r4-p0-2-yi', unit: '件', quantity: '1', price: null })]],
+  );
+  const leakRes = await applyCatalogToDraft(
+    client, 'account', leakDraft, multiCustomerDraft(), springRollCatalog, '甲店春卷 1 袋，乙店春卷 1 袋，每袋 60 元',
+  );
+  const [leakJia, leakYi] = state(leakDraft);
+  assert.deepEqual([leakJia.unit, leakJia.price, leakJia.priceSource, leakJia.catalogStatus],
+    ['袋', '6.00', 'catalog', 'active'], '甲店必须清空非法串价并回落库内袋价 ¥6.00');
+  assert.ok(leakRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared' && d.target === '甲店 春卷'),
+    '须记录 catalog.ungrounded_text_price_cleared');
+  assert.deepEqual([leakYi.unit, leakYi.price, leakYi.priceSource, leakYi.catalogStatus],
+    ['件', null, null, 'unit_mismatch'], '乙店错单位行必须拦截留空 unit_mismatch');
+  assert.equal(previewTrip(leakDraft, true).totalCents, 600, '预览应收绝不计入 ¥60');
+
+  // 2. 无货品库路径同样阻断跨店串价
+  const noCatLeak = multiCustomerDraft(
+    ['c-jia', '甲店', [item('春卷', { id: 'r4-p0-2-nc-jia', unit: '袋', quantity: '1', price: '60' })]],
+    ['c-yi', '乙店', [item('春卷', { id: 'r4-p0-2-nc-yi', unit: '件', quantity: '1', price: null })]],
+  );
+  const noCatRes = await applyCatalogToDraft(
+    client, 'account', noCatLeak, multiCustomerDraft(), [], '甲店春卷 1 袋，乙店春卷 1 袋，每袋 60 元',
+  );
+  const [ncJia, ncYi] = state(noCatLeak);
+  assert.deepEqual([ncJia.price, ncJia.priceSource], [null, null], '无库甲店绝不得把乙店 ¥60 写成 spoken');
+  assert.ok(noCatRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared' && d.target === '甲店 春卷'));
+  assert.deepEqual([ncYi.price, ncYi.catalogStatus], [null, 'unit_mismatch']);
+
+  // 3. 正向对照：「甲店春卷 1 袋每袋 50 元，乙店春卷 1 袋每袋 60 元」-> 各自保留 spoken ¥50 与 ¥60
+  const posDraft = multiCustomerDraft(
+    ['c-jia', '甲店', [item('春卷', { id: 'r4-p0-2-pos-jia', unit: '袋', quantity: '1', price: '50' })]],
+    ['c-yi', '乙店', [item('春卷', { id: 'r4-p0-2-pos-yi', unit: '袋', quantity: '1', price: '60' })]],
+  );
+  await applyCatalogToDraft(
+    client, 'account', posDraft, multiCustomerDraft(), springRollCatalog, '甲店春卷 1 袋每袋 50 元，乙店春卷 1 袋每袋 60 元',
+  );
+  assert.deepEqual(state(posDraft).map(row => [row.unit, row.price, row.priceSource]), [
+    ['袋', '50', 'spoken'],
+    ['袋', '60', 'spoken'],
+  ], '双店独立报价应各自保留 spoken');
+});

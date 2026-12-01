@@ -1004,3 +1004,33 @@ test('7.4-fix R3-P0-4 quotedLinePrices recognizes independent measures (套/排/
   assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，每kga 30', beefKg), []);
   assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，每kg 30', beefKg), [3000]);
 });
+
+test('7.4-fix R4-P0-2 quotedLinePrices resolves closer customer and spec before unit filtering', () => {
+  // 1. 跨店错单位行不得出局后把乙店报价串给甲店
+  const jia = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+  const yiWrongUnit = { products: ['春卷'], customers: ['乙店'], unit: '件' };
+  const crossStoreSource = '甲店春卷 1 袋，乙店春卷 1 袋，每袋 60 元';
+  assert.deepEqual(quotedLinePrices(crossStoreSource, jia, [jia, yiWrongUnit]), [],
+    '乙店因单位不匹配出局时，其报价绝不得转嫁给甲店');
+  assert.deepEqual(quotedLinePrices(crossStoreSource, yiWrongUnit, [jia, yiWrongUnit]), []);
+
+  // 2. 同店更近规格的错单位行同样阻断串价给更远规格行
+  const spec500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const spec1kgWrongUnit = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '件' };
+  const crossSpecSource = '甲店春卷500g 1 袋，春卷1kg 1 袋，每袋 60 元';
+  assert.deepEqual(quotedLinePrices(crossSpecSource, spec500, [spec500, spec1kgWrongUnit]), [],
+    '1kg 行单位不匹配时，其报价绝不得转嫁给 500g 行');
+
+  // 3. 正向保底：同客户同品名同规格双单位行各自命中各自报价
+  const boxRow = { products: ['水饺'], customers: ['小李'], specifications: ['500g', '安井'], unit: '箱' };
+  const bagRow = { products: ['水饺'], customers: ['小李'], specifications: ['500g', '安井'], unit: '袋' };
+  const dualUnitSource = '小李要安井水饺500g，3箱每箱80元，再要同款3袋每袋20元';
+  assert.deepEqual(quotedLinePrices(dualUnitSource, boxRow, [boxRow, bagRow]), [8000]);
+  assert.deepEqual(quotedLinePrices(dualUnitSource, bagRow, [boxRow, bagRow]), [2000]);
+
+  // 4. 正向保底：两店各自报独立单价时各自命中
+  const yiBag = { products: ['春卷'], customers: ['乙店'], unit: '袋' };
+  const bothQuoted = '甲店春卷 1 袋每袋 50 元，乙店春卷 1 袋每袋 60 元';
+  assert.deepEqual(quotedLinePrices(bothQuoted, jia, [jia, yiBag]), [5000]);
+  assert.deepEqual(quotedLinePrices(bothQuoted, yiBag, [jia, yiBag]), [6000]);
+});

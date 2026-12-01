@@ -938,24 +938,11 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         textPricedSet.has(item) || (nullablePrice(item.price) === null && Boolean(item.product.trim() && item.unit.trim())));
       if (!inspectable.length) return { lines, changes };
       const directory = sourceText ? await readDirectory(client, accountId) : undefined;
-      const allTargets = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim()).map(item => {
-        const previous = previously.get(item.id);
-        const aliases = directory?.aliases.filter(alias => alias.customerId === customer.partyId) ?? [];
-        return { item, quote: {
-          products: [item.product, previous?.item.product ?? ''],
-          customers: [customer.customer, previous?.customer ?? '', ...aliases.map(alias => alias.alias)],
-          specifications: [item.specification, item.brand],
-          unit: item.unit,
-          requireProductMention: !previous?.item.product.trim(),
-        } };
-      }));
-      const quotes = allTargets.map(row => row.quote);
-      const quoteByItem = new Map(allTargets.map(row => [row.item, row.quote]));
       const rawNormalized = normalizeCatalogSpec(sourceText);
       const normalizedKey = catalogKey(rawNormalized);
       const noCatalogMention = pinyinMentions(normalizedKey);
       const singleNoCatalogItem = changed.length === 1;
-      const allDraftItems = allTargets.map(row => row.item);
+      const allDraftItems = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim()));
       const noCatalogBaseTerms = (entry: ItemInput) => {
         const prior = previously.get(entry.id)?.item;
         const spoken = noCatalogMention(catalogKey(entry.product));
@@ -969,7 +956,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         ...changed.filter(row => row.item !== target).flatMap(row => noCatalogBaseTerms(row.item)),
         ...differentSpecPeers.flatMap(peer => buildSpecQualifiedMentions(noCatalogBaseTerms(peer), specTermsOf(peer.specification))),
       ];
-      for (const { customer, item, index } of inspectable) {
+      const groundingByItem = new Map(inspectable.map(({ customer, item }) => {
         const previousEntry = previously.get(item.id);
         const previous = previousEntry?.item;
         const spokenProd = noCatalogMention(catalogKey(item.product));
@@ -990,11 +977,33 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         const otherCustomerMentions = collectOtherCustomerMentions(
           customer, customerMentions, draft.customers, previously, directory,
         );
-        const { unitGrounded, groundedUnits, scopeUnits } = evaluateUnitGrounding(
+        return [item, evaluateUnitGrounding(
           item, previous, rawNormalized, selfMentions, selfSpecText,
           singleNoCatalogItem, peerTermsFor(item, differentSpecPeers), qualifiedSelf, customerMentions, otherCustomerMentions,
           { specQualifiedSelfMentions: specQualifiedSelf, selfSpecTokens, otherSpecGroups, hasDifferentSpecPeer },
-        );
+        )] as const;
+      }));
+      const allTargets = draft.customers.flatMap(customer => customer.items.filter(item => item.product.trim()).map(item => {
+        const previous = previously.get(item.id);
+        const aliases = directory?.aliases.filter(alias => alias.customerId === customer.partyId) ?? [];
+        const grounding = groundingByItem.get(item);
+        const quoteUnits = grounding?.unitGrounded && grounding.groundedUnits.length
+          ? [...new Set([item.unit, ...grounding.groundedUnits].filter(Boolean))]
+          : [];
+        return { item, quote: {
+          products: [item.product, previous?.item.product ?? ''],
+          customers: [customer.customer, previous?.customer ?? '', ...aliases.map(alias => alias.alias)],
+          specifications: [item.specification, item.brand],
+          unit: item.unit,
+          ...(quoteUnits.length ? { units: quoteUnits } : {}),
+          requireProductMention: !previous?.item.product.trim(),
+        } };
+      }));
+      const quotes = allTargets.map(row => row.quote);
+      const quoteByItem = new Map(allTargets.map(row => [row.item, row.quote]));
+      for (const { customer, item, index } of inspectable) {
+        const previous = previously.get(item.id)?.item;
+        const { unitGrounded, scopeUnits } = groundingByItem.get(item)!;
         if (!textPricedSet.has(item)) {
           if (!unitGrounded && (scopeUnits.length > 0 || Boolean(previous && isUngroundedUnitMismatch(previous)))) {
             customer.items[index] = {
@@ -1021,10 +1030,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         const freshTextPrice = isFreshTextPrice(item);
         const incomingPrice = nullablePrice(item.price)!;
         if (!freshTextPrice && unitGrounded) continue;
-        const baseQuote = quoteByItem.get(item);
-        const quote = baseQuote && unitGrounded && groundedUnits.length
-          ? { ...baseQuote, units: [...new Set([baseQuote.unit, ...groundedUnits].filter(Boolean))] }
-          : baseQuote;
+        const quote = quoteByItem.get(item);
         const quoted = quote && unitGrounded ? quotedLinePrices(sourceText, quote, quotes) : [];
         const purePriceReply = Boolean(unitGrounded && previous && nullablePrice(previous.price) === null
           && changed.length === 1 && !itemIdentityChanged(item, previous) && isPurePriceReply(sourceText, incomingPrice));

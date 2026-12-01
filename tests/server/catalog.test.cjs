@@ -2631,3 +2631,61 @@ test('7.4-fix R4-P0-5 blocks colon-delimited cross-unit quotes while preserving 
     }
   }
 });
+
+test('7.4-fix R4-P0-6 keeps new spoken price on same-tier no-catalog edit without self-competition', async () => {
+  const client = { query: async () => ({ rows: [] }) };
+  const baseLine = () => item('春卷', {
+    id: 'r4-p0-6-roll', brand: '', specification: '', unit: '袋', quantity: '2', price: '6', priceSource: 'spoken',
+  });
+
+  // 1. 无货品库路径：已有「甲店春卷 2 袋 × ¥6」，同层改单（包/盒）并报新价 ¥8，模型更新 quantity='3', price='8' 且保留 unit='袋'
+  //    -> 必须保存 3 袋 × ¥8 (spoken)，previewTrip 应收 2400 分，绝不得自竞争回退 ¥6
+  for (const source of [
+    '甲店春卷改成 3 包，单价 8 元',
+    '甲店春卷改成 3 包，8 元',
+    '甲店春卷改成 3 盒，单价 8 元',
+  ]) {
+    const before = draftWith(baseLine());
+    const edited = prepareEdits(
+      before, { operations: [{ action: 'update', target: 1, quantity: '3', price: '8' }] }, [], source,
+      undefined, true, undefined, false,
+    );
+    assert.ok(edited.draft, `${source}: ${JSON.stringify(edited)}`);
+    const res = await applyCatalogToDraft(client, 'account', edited.draft, before, [], source);
+    const [row] = state(edited.draft);
+    assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource], ['3', '袋', '8', 'spoken'],
+      `无货品库同层改单必须保存新报价 ¥8: ${source}`);
+    assert.equal(previewTrip(edited.draft, true).totalCents, 2400, `预览应收应为 2400 分: ${source}`);
+    assert.equal(Boolean(res.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared')), false, source);
+  }
+
+  // 2. 跨店防串价保底：无货品库同回合甲店改「3 包」报「单价 8 元」、乙店也有春卷未报价
+  //    -> 甲店保存 ¥8 (spoken)，乙店即使被模型误填 ¥8 仍不借用甲店报价
+  const multiBefore = {
+    id: 'draft-r4-p0-6-multi',
+    revision: 1,
+    customers: [
+      { id: 'c-jia', customer: '甲店', partyId: null, items: [baseLine()] },
+    ],
+  };
+  const multiAfter = {
+    id: 'draft-r4-p0-6-multi',
+    revision: 2,
+    customers: [
+      { id: 'c-jia', customer: '甲店', partyId: null, items: [
+        { ...baseLine(), quantity: '3', price: '8', priceSource: null },
+      ] },
+      { id: 'c-yi', customer: '乙店', partyId: null, items: [
+        item('春卷', { id: 'r4-p0-6-yi', brand: '', specification: '', unit: '袋', quantity: '2', price: '8', priceSource: null }),
+      ] },
+    ],
+  };
+  const multiRes = await applyCatalogToDraft(
+    client, 'account', multiAfter, multiBefore, [], '甲店春卷改成 3 包，单价 8 元，乙店春卷 2 袋',
+  );
+  const [jiaRow, yiRow] = state(multiAfter);
+  assert.deepEqual([jiaRow.quantity, jiaRow.unit, jiaRow.price, jiaRow.priceSource], ['3', '袋', '8', 'spoken']);
+  assert.deepEqual([yiRow.quantity, yiRow.unit, yiRow.price, yiRow.priceSource], ['2', '袋', null, null],
+    '乙店未报价时绝不得借用甲店的 ¥8');
+  assert.ok(multiRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared' && d.target === '乙店 春卷'));
+});

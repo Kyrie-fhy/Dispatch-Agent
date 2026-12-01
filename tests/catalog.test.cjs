@@ -1,8 +1,9 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
-  catalogCsvColumns, customerPriceKey, disambiguateCatalogMatch, exportCatalogCsv, extractCatalogAliases, hasQuotedLinePrice, matchCatalogChoice, matchCatalogItem, parseCatalogCsv,
-  parseSpecTokens, quotedLinePrices, resolveCatalogAutoPrice,
+  bulkUnits, catalogCsvColumns, customerPriceKey, disambiguateCatalogMatch, exportCatalogCsv, extractCatalogAliases, hasQuotedLinePrice,
+  matchCatalogChoice, matchCatalogItem, parseCatalogCsv, parseSpecTokens, pieceUnits, quotedLinePrices, resolveCatalogAutoPrice,
+  sameUnitTier, unitTier,
 } = require('../code/dist/core/catalog');
 const { lookupDeliveredPrice, lookupHistoricalPrice, collectHistoricalSales } = require('../code/dist/core/memory');
 const { toPinyinTokens, toFuzzyPinyinTokens, pinyinSimilarity } = require('../code/dist/core/pinyin');
@@ -152,7 +153,9 @@ test('catalog leaves missing units, cross-unit prices, ambiguous products, disco
   assert.equal(ambiguous.status, 'ambiguous');
   assert.deepEqual(ambiguous.candidates.map(row => row.status), ['active', 'active', 'discontinued']);
   assert.equal(priceFor(input, rows).price, null);
-  const mismatched = priceFor(line({ brand: '禾味', unit: '袋' }), rows);
+  const pieceMatched = priceFor(line({ brand: '禾味', unit: '袋' }), rows);
+  assert.deepEqual([pieceMatched.unit, pieceMatched.price, pieceMatched.priceHint], ['盒', '0.80', '原报「袋」已按「盒」匹配']);
+  const mismatched = priceFor(line({ brand: '禾味', unit: '板' }), rows);
   assert.equal(mismatched.price, null);
   assert.equal(mismatched.priceHint, '库内仅记 箱 ¥15.00 / 盒 ¥0.80');
   const discontinued = priceFor(line({ brand: '回味' }), rows);
@@ -244,7 +247,9 @@ test('automatic pricing prefers the saved customer price and applies it to exter
   }
   const historyForExternal = [{ ...sale, productName: external.product, brand: external.brand, spec: external.specification }];
   assert.equal(priceFor(external, rows, 'one', historyForExternal).price, null);
-  for (const input of [{ ...external, specification: '2kg' }, { ...external, unit: '件' }, { ...external, unit: '' }]) {
+  const externalBulk = priceFor({ ...external, unit: '件' }, rows, 'one', [], [externalPrice]);
+  assert.deepEqual([externalBulk.price, externalBulk.priceSource], ['4.00', 'customer_price']);
+  for (const input of [{ ...external, specification: '2kg' }, { ...external, unit: '袋' }, { ...external, unit: '' }]) {
     assert.equal(priceFor(input, rows, 'one', [], [externalPrice]).price, null);
   }
   assert.equal(priceFor(external, rows, 'two', [], [externalPrice]).price, null);
@@ -268,9 +273,9 @@ test('picked products with absent or different units keep their alignment and ne
   const draft = line();
   assert.equal(matchCatalogItem(draft, rows).status, 'ambiguous');
   for (const [variant, status, hint] of [
-    [rows[1], 'unit_mismatch', '库内仅记 盒 ¥3.00'],
+    [rows[1], 'unit_mismatch', '原报整件「箱」 · 库内仅记 盒 ¥3.00'],
     [rows[2], 'unit_mismatch', '库内仅记 ¥2.50（未标箱价）'],
-    [rows[3], 'discontinued', '已下架，请核实库存。 库内仅记 盒 ¥5.00'],
+    [rows[3], 'discontinued', '已下架，请核实库存。 原报整件「箱」 · 库内仅记 盒 ¥5.00'],
   ]) {
     const selected = resolveCatalogAutoPrice(draft, matchCatalogChoice(draft, variant));
     assert.deepEqual([selected.product, selected.brand, selected.specification, selected.unit],
@@ -349,7 +354,9 @@ test('catalog homophones share exact pricing guards and near matches only sugges
   assert.deepEqual([aligned.product, aligned.brand, aligned.specification, aligned.price, aligned.priceSource, aligned.catalogStatus],
     ['芝心虾球', '亚渔', '160g', '190.00', 'catalog', 'active']);
   assert.equal(matchCatalogItem(shrimp, rows).matchMethod, 'homophone');
-  assert.equal(priceFor({ ...shrimp, unit: '袋' }, rows).price, null);
+  const shrimpPiece = priceFor({ ...shrimp, unit: '袋' }, rows);
+  assert.deepEqual([shrimpPiece.unit, shrimpPiece.price, shrimpPiece.priceHint], ['盒', '10.00', '原报「袋」已按「盒」匹配']);
+  assert.equal(priceFor({ ...shrimp, unit: '板' }, rows).price, null);
   assert.equal(matchCatalogItem({ ...shrimp, specification: '161g' }, rows).status, 'unmatched');
   assert.equal(matchCatalogItem({ ...shrimp, catalogProductId: '013' }, rows).status, 'unmatched');
   assert.equal(matchCatalogItem({ ...shrimp, catalogVariantId: '013/2' }, rows).status, 'unmatched');
@@ -439,10 +446,10 @@ test('unique high-confidence names price only compatible units and preserve expl
       assert.deepEqual([explicit.price, explicit.priceSource, explicit.priceHint], ['95', priceSource, hint]);
     }
   }
-  for (const unit of ['', '袋']) {
+  for (const [unit, hint] of [['', '库内仅记 箱 ¥88.00'], ['袋', '原报散件「袋」 · 库内仅记 箱 ¥88.00']]) {
     const priced = priceFor(line({ product, unit }), rows);
     assert.deepEqual([priced.unit, priced.catalogStatus, priced.price, priced.priceHint],
-      [unit, 'unit_mismatch', null, '库内仅记 箱 ¥88.00']);
+      [unit, 'unit_mismatch', null, hint]);
   }
   for (const fields of [{ product: '烧卖' }, { product: '蟹味棒', specification: '锁鲜装' }]) {
     assert.equal(matchCatalogItem(line({ brand: '甲牌', unit: '袋', ...fields }), rows).status, 'ambiguous');
@@ -756,4 +763,139 @@ test('the complete brand-qualified mention owns a quote ahead of a product-name 
     assert.equal(hasQuotedLinePrice(text, 1200, later, [earlier, later]), true);
     assert.equal(hasQuotedLinePrice(text, 1200, earlier, [earlier, later]), false);
   }
+});
+
+test('7.4-2 enforces bulk, piece and exact unit tiers without cross-tier auto-pricing', () => {
+  assert.deepEqual([...bulkUnits], ['箱', '件']);
+  assert.deepEqual([...pieceUnits], ['袋', '包', '盒', '个']);
+  for (const unit of ['箱', '件']) assert.equal(unitTier(unit), 'bulk', unit);
+  for (const unit of ['袋', '包', '盒', '个']) assert.equal(unitTier(unit), 'piece', unit);
+  for (const unit of ['板', '卷', '斤', '公斤', 'kg', '提', '排', '组', '套', '桶', '']) {
+    assert.equal(unitTier(unit), 'exact', unit);
+  }
+  assert.equal(sameUnitTier('件', '箱'), true);
+  assert.equal(sameUnitTier('包', '袋'), true);
+  assert.equal(sameUnitTier('个', '盒'), true);
+  assert.equal(sameUnitTier('件', '袋'), false);
+  assert.equal(sameUnitTier('个', '板'), false);
+  assert.equal(sameUnitTier('板', '板'), true);
+  assert.equal(sameUnitTier('板', '卷'), false);
+
+  const rows = variants([
+    record({ code: 'U1', original: '', brand: '安井', product: '鱼豆腐', packaging: '240g', unit: '袋', price: '10' }),
+    record({ code: 'U2', original: '', brand: '三全', product: '灌汤水饺', packaging: '500g', unit: '包', price: '12' }),
+    record({ code: 'U3', original: '', brand: '海欣', product: '虾滑', packaging: '1kg', unit: '箱', price: '180' }),
+    record({ code: 'U4', original: '', brand: '农家', product: '活珠子', packaging: '30个/板', unit: '板', price: '37' }),
+    record({ code: 'U5', original: '', brand: '大庄园', product: '羊肉卷', packaging: '2.5kg/卷', unit: '卷', price: '140' }),
+    record({ code: 'U6', original: '', brand: '双规', product: '千页豆腐', packaging: '500g', unit: '袋', price: '8' }),
+    record({ code: 'U6', variant: '2', original: '', brand: '双规', product: '千页豆腐', packaging: '500g', unit: '盒', price: '9' }),
+    record({ code: 'U7', original: '', brand: '北禾', product: '整件鱼饼', packaging: '5kg', unit: '件', price: '110' }),
+  ]);
+
+  // 1. 整件层双向互通：1件→箱、1箱→箱、1箱→件
+  const boxFromPiece = priceFor(line({ product: '虾滑', unit: '件', quantity: '1' }), rows);
+  assert.deepEqual([boxFromPiece.unit, boxFromPiece.price, boxFromPiece.priceHint],
+    ['箱', '180.00', '原报「件」已按「箱」匹配']);
+  const exactBox = priceFor(line({ product: '虾滑', unit: '箱', quantity: '1' }), rows);
+  assert.deepEqual([exactBox.unit, exactBox.price, exactBox.priceHint], ['箱', '180.00', null]);
+  const jianFromBox = priceFor(line({ product: '整件鱼饼', unit: '箱', quantity: '1' }), rows);
+  assert.deepEqual([jianFromBox.unit, jianFromBox.price, jianFromBox.priceHint],
+    ['件', '110.00', '原报「箱」已按「件」匹配']);
+
+  // 2. 散件层唯一互通：库内仅记袋时 1包/1个/1盒 命中袋；库内仅记包时 1袋/1个 命中包
+  for (const reported of ['包', '个', '盒']) {
+    const priced = priceFor(line({ product: '鱼豆腐', unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([priced.unit, priced.price, priced.priceSource, priced.priceHint],
+      ['袋', '10.00', 'catalog', `原报「${reported}」已按「袋」匹配`], reported);
+  }
+  for (const reported of ['袋', '个', '盒']) {
+    const priced = priceFor(line({ product: '灌汤水饺', unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([priced.unit, priced.price, priced.priceSource, priced.priceHint],
+      ['包', '12.00', 'catalog', `原报「${reported}」已按「包」匹配`], reported);
+  }
+
+  // 3. 散件多规格防呆：同时在售袋与盒时，报 1个 / 1包 绝不自动配价
+  for (const reported of ['个', '包']) {
+    const blocked = priceFor(line({ product: '千页豆腐', unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([blocked.unit, blocked.catalogStatus, blocked.price], [reported, 'unit_mismatch', null], reported);
+    assert.equal(blocked.priceHint, '库内仅记 袋 ¥8.00 / 盒 ¥9.00');
+  }
+
+  // 4. 独立计量层防呆：活珠子（板）、羊肉卷（卷）、计重/集合单位绝不泛化
+  for (const [product, reported] of [
+    ['活珠子', '个'], ['活珠子', '袋'], ['羊肉卷', '个'], ['羊肉卷', '袋'],
+    ['鱼豆腐', '斤'], ['鱼豆腐', 'kg'], ['鱼豆腐', '提'], ['鱼豆腐', '排'], ['鱼豆腐', '组'], ['鱼豆腐', '套'],
+    ['虾滑', '斤'], ['虾滑', '板'],
+  ]) {
+    const blocked = priceFor(line({ product, unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([blocked.unit, blocked.catalogStatus, blocked.price], [reported, 'unit_mismatch', null],
+      `${product} / ${reported}`);
+  }
+  assert.equal(priceFor(line({ product: '活珠子', unit: '板', quantity: '1' }), rows).price, '37.00');
+  assert.equal(priceFor(line({ product: '羊肉卷', unit: '卷', quantity: '1' }), rows).price, '140.00');
+
+  // 5. 跨层防呆：整件报散件库、散件报整件库必须留空并给出清晰跨层提示
+  for (const reported of ['件', '箱']) {
+    const blocked = priceFor(line({ product: '鱼豆腐', unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([blocked.unit, blocked.catalogStatus, blocked.price, blocked.priceHint],
+      [reported, 'unit_mismatch', null, `原报整件「${reported}」 · 库内仅记 袋 ¥10.00`], reported);
+  }
+  for (const reported of ['袋', '包', '盒', '个']) {
+    const blocked = priceFor(line({ product: '虾滑', unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([blocked.unit, blocked.catalogStatus, blocked.price, blocked.priceHint],
+      [reported, 'unit_mismatch', null, `原报散件「${reported}」 · 库内仅记 箱 ¥180.00`], reported);
+  }
+
+  // 6. 熟客记忆消歧：同散件层互通，跨层绝不套价
+  const multiSausage = variants([
+    record({ code: 'M1', original: '', brand: '安井', product: '开花肠', packaging: '2.5kg', unit: '袋', price: '60' }),
+    record({ code: 'M2', original: '', brand: '海欣', product: '开花肠', packaging: '1kg', unit: '袋', price: '51' }),
+  ]);
+  const regularBag = {
+    id: 'reg-bag', customerId: 'cust-1', catalogVariantId: multiSausage[0].variantId,
+    ...customerPriceKey(multiSausage[0]), priceCents: 5500, updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const bagOrder = line({ product: '开花肠', unit: '包', quantity: '2' });
+  const rawAmbiguous = matchCatalogItem(bagOrder, multiSausage);
+  assert.equal(rawAmbiguous.status, 'ambiguous');
+  const resolvedPiece = disambiguateCatalogMatch(bagOrder, rawAmbiguous, 'cust-1', [], [regularBag]);
+  assert.deepEqual([resolvedPiece.status, resolvedPiece.variant?.variantId, resolvedPiece.unitSynonym],
+    ['active', multiSausage[0].variantId, { from: '包', to: '袋' }]);
+  const pricedPiece = resolveCatalogAutoPrice(bagOrder, resolvedPiece, 'cust-1', [], [regularBag]);
+  assert.deepEqual([pricedPiece.unit, pricedPiece.price, pricedPiece.priceSource, pricedPiece.priceHint],
+    ['袋', '55.00', 'customer_price', '原报「包」已按「袋」匹配 · 按熟客常买款匹配']);
+  const crossTierOrder = line({ product: '开花肠', unit: '件', quantity: '1' });
+  const crossAmbiguous = matchCatalogItem(crossTierOrder, multiSausage);
+  assert.equal(disambiguateCatalogMatch(crossTierOrder, crossAmbiguous, 'cust-1', [], [regularBag]), crossAmbiguous);
+
+  // 7. 库外熟客价：件存箱中、箱存件中；库外散件不跨字面强合、绝不跨层
+  const extLine = line({ product: '自制丸子', brand: '', specification: '2kg', unit: '件' });
+  const extByJian = {
+    id: 'ext-jian', customerId: 'cust-1', catalogVariantId: null,
+    ...customerPriceKey(extLine), priceCents: 9600, updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const extBoxHit = priceFor({ ...extLine, unit: '箱' }, rows, 'cust-1', [], [extByJian]);
+  assert.deepEqual([extBoxHit.price, extBoxHit.priceSource], ['96.00', 'customer_price']);
+  assert.equal(priceFor({ ...extLine, unit: '袋' }, rows, 'cust-1', [], [extByJian]).price, null);
+  const extByBag = {
+    id: 'ext-bag', customerId: 'cust-1', catalogVariantId: null,
+    ...customerPriceKey({ ...extLine, unit: '袋' }), priceCents: 1800, updatedAt: '2026-01-01T00:00:00Z',
+  };
+  assert.equal(priceFor({ ...extLine, unit: '盒' }, rows, 'cust-1', [], [extByBag]).price, null);
+  assert.equal(priceFor({ ...extLine, unit: '箱' }, rows, 'cust-1', [], [extByBag]).price, null);
+
+  // 8. 历史已送达成交价：bulk 层 件 ↔ 箱 互通，绝不跨层
+  const deliveredJian = [{
+    customerId: 'cust-1', tripId: 't1', sheetId: 's1', issuedAt: '2026-01-01T00:00:00Z', linePosition: 0,
+    catalogVariantId: rows[2].variantId, productName: rows[2].product, brand: rows[2].brand,
+    spec: rows[2].specification, unit: '件', receivedQuantity: 1, deliveryCompleted: true, unitPriceCents: 17200,
+  }];
+  assert.equal(lookupDeliveredPrice(deliveredJian, 'cust-1', {
+    catalogVariantId: rows[2].variantId, productName: rows[2].product, brand: rows[2].brand,
+    spec: rows[2].specification, unit: '箱',
+  }).unitPriceCents, 17200);
+  assert.equal(lookupDeliveredPrice(deliveredJian, 'cust-1', {
+    catalogVariantId: rows[2].variantId, productName: rows[2].product, brand: rows[2].brand,
+    spec: rows[2].specification, unit: '袋',
+  }).status, 'no_match');
 });

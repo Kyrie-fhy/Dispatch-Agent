@@ -7051,3 +7051,45 @@ test('7.3-fix R2-P0-1 clears stale unsaved drawer price and regular flag when un
   assert.equal(savedOther.price, '35');
   assert.equal(pricePosts.length, 0, 'R2-P0-1: 绝不把旧袋价当箱价写入熟客价');
 });
+
+test('7.4-2 marks 件 as bulk in cold-storage picking and formats cross-tier mismatch hints with reference prices', () => {
+  const { formalTripView } = require('../code/dist/pages/workspace/trip-view');
+  const { catalogHintText, catalogReferencePrices } = require('../code/dist/pages/order-view');
+
+  const draft = order();
+  draft.customers[0].items = [
+    { id: 'u-box', product: '虾滑', brand: '', specification: '', unit: '箱', quantity: '2', price: '180' },
+    { id: 'u-jian', product: '鱼豆腐', brand: '', specification: '', unit: '件', quantity: '1', price: '88' },
+    { id: 'u-bag', product: '丸子', brand: '', specification: '', unit: '袋', quantity: '3', price: '12' },
+    { id: 'u-board', product: '活珠子', brand: '', specification: '30个/板', unit: '板', quantity: '2', price: '37' },
+  ];
+  const summary = previewTrip(draft, true);
+  const formal = {
+    trip: {
+      id: draft.id, origin: 's2',
+      versions: [{ ...summary, version: 1, savedAt: '2026-12-01T00:00:00Z' }],
+      statuses: statusesFor(summary.customers, 'pending'), statusRevision: 0,
+    },
+    picking: pickingList(summary.customers), deliveryEdits: {}, sheets: [],
+  };
+  const view = formalTripView(formal);
+  assert.equal(view.pickingRows.find(row => row.unit === '箱').isBox, true);
+  assert.equal(view.pickingRows.find(row => row.unit === '件').isBox, true, '冷库取货单中「件」须归入整件绿色标识');
+  assert.equal(view.pickingRows.find(row => row.unit === '袋').isBox, false);
+  assert.equal(view.pickingRows.find(row => row.unit === '板').isBox, false);
+
+  assert.equal(catalogHintText('原报整件「件」 · 库内仅记 袋 ¥6.00', false), '原报整件「件」，库里只有 袋 ¥6');
+  assert.equal(catalogHintText('原报散件「袋」 · 库内仅记 箱 ¥88.00', false), '原报散件「袋」，库里只有 箱 ¥88');
+  assert.equal(catalogHintText('已下架，请核实库存。 原报整件「件」 · 库内仅记 袋 ¥4.50', true),
+    '原报整件「件」，库里只有 袋 ¥4.50');
+  assert.equal(catalogHintText('原报整件「件」 · 库内仅记 袋 ¥6.00 · 图片疑似标价 ¥49（未自动填入，请核对）', false),
+    '原报整件「件」，库里只有 袋 ¥6 · 图片疑似标价 ¥49（未自动填入，请核对）');
+
+  assert.deepEqual(catalogReferencePrices('原报整件「件」 · 库内仅记 袋 ¥6.00'), [{ value: '6', label: '用 ¥6' }]);
+  assert.deepEqual(catalogReferencePrices('原报整件「件」 · 库内仅记 袋 ¥6.00 / 盒 ¥8.50'), [
+    { value: '6', label: '用 ¥6（袋）' },
+    { value: '8.5', label: '用 ¥8.5（盒）' },
+  ]);
+  assert.deepEqual(catalogReferencePrices('原报整件「件」 · 库内仅记 袋 ¥6.00 · 图片疑似标价 ¥49（未自动填入，请核对）'),
+    [{ value: '6', label: '用 ¥6' }]);
+});

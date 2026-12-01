@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import {
-  catalogKey, disambiguateCatalogMatch, matchCatalogChoice, matchCatalogItem, modifierStems, normalizeCatalogSpec,
-  parseCatalogCsv, parseSpecTokens, quotedLinePrices, resolveCatalogAutoPrice, type CatalogMatch, type CatalogRow, type CatalogVariant,
+  bulkUnits, catalogKey, disambiguateCatalogMatch, matchCatalogChoice, matchCatalogItem, modifierStems, normalizeCatalogSpec,
+  parseCatalogCsv, parseSpecTokens, pieceUnits, quotedLinePrices, resolveCatalogAutoPrice, unitTier,
+  type CatalogMatch, type CatalogRow, type CatalogVariant,
 } from '../miniprogram/core/catalog';
 import { money, nullablePrice, yuanToCents, type ItemInput } from '../miniprogram/core/orders';
 import { toPinyinTokens } from '../miniprogram/core/pinyin';
@@ -116,6 +117,23 @@ function pinyinMentions(source: string) {
 const explicitSalesUnitPattern = /(?:^|[^\d.])(?:\d+|[一二两三四五六七八九十百千万半]+)\s*(?:箱|件|袋|包|盒|板|卷|斤|条|个|瓶|桶|提|排|串|罐|听|支|根|块|片|份|组|套)/;
 const explicitWeightUnitPattern = /(?:^|[^\d.])(?:\d+|[一二两三四五六七八九十百千万半]+)\s*(?:公斤|kg)(?![a-z])/i;
 
+function sameTierSourceUnits(source: string, unitKey: string): string[] {
+  const tier = unitTier(unitKey);
+  if (tier === 'exact') return [];
+  const peers = [...(tier === 'bulk' ? bulkUnits : pieceUnits)].filter(peer => peer !== unitKey);
+  if (!peers.length) return [];
+  if (peers.includes(source)) return [source];
+  const matched = new Set<string>();
+  const pattern = new RegExp(
+    `(?:[\\d一二两俩三仨四五六七八九十百千万半几每][整大中小散]?|[/／]|改成|改为|换成|换为|按|单位)([${peers.join('')}])(?![/／][箱件袋包盒板卷])`,
+    'g',
+  );
+  for (const hit of source.matchAll(pattern)) {
+    if (hit[1]) matched.add(hit[1]);
+  }
+  return [...matched];
+}
+
 function sourceMentionsExplicitUnit(rawSource: string, productMentions: readonly string[], specText: string, singleItem: boolean) {
   const clauses = rawSource.split(/[，,。；;\n！？!?]+/).map(part => part.trim()).filter(Boolean);
   const terms = productMentions.map(catalogKey).filter(Boolean);
@@ -189,13 +207,14 @@ function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined
         : groundedSpec.join('·');
   const hasSpec = !specification || item.specification === previous?.specification || Boolean(nextSpecification);
   const unitKey = catalogKey(item.unit);
-  const unitGrounded = !unitKey || item.unit === previous?.unit || source.includes(unitKey);
+  const groundedUnits = unitKey ? sameTierSourceUnits(source, unitKey) : [];
+  const unitGrounded = !unitKey || item.unit === previous?.unit || source.includes(unitKey) || groundedUnits.length > 0;
   const spokenProduct = mention(catalogKey(product));
   const omittedSpokenUnit = !unitKey && (!(previous?.product.trim()) || item.unit !== previous.unit)
     && sourceMentionsExplicitUnit(rawSource, [product, spokenProduct ?? ''], nextSpecification, singleItem);
   return {
     item: { ...item, product, brand: hasBrand ? item.brand : '', specification: hasSpec ? nextSpecification : '' },
-    unitGrounded, omittedSpokenUnit, spokenProduct,
+    unitGrounded, groundedUnits, omittedSpokenUnit, spokenProduct,
     spokenBrandProduct: hasBrand && brand && product && !productName.startsWith(brand) ? mention(brand + catalogKey(product)) : undefined,
   };
 }
@@ -307,7 +326,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
     const aliases = directory?.aliases.filter(alias => alias.customerId === customer.partyId) ?? [];
     const grounded = normalizedSource !== undefined && rawNormalizedSource !== undefined && mention && changedItems.has(item)
       ? groundedCatalogDetails(item, previous?.item, normalizedSource, variants, mention, rawNormalizedSource, singleChangedItem)
-      : { item, unitGrounded: true, omittedSpokenUnit: false, spokenProduct: undefined, spokenBrandProduct: undefined };
+      : { item, unitGrounded: true, groundedUnits: [] as string[], omittedSpokenUnit: false, spokenProduct: undefined, spokenBrandProduct: undefined };
     const input = grounded.item;
     const strippedDetail = changedItems.has(item) && (input.product !== item.product
       || input.brand !== item.brand || input.specification !== item.specification);
@@ -320,9 +339,10 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         hint: '原话未提到该计价单位，请核对单位后再配价' }
       : rawMatch;
     const matchedVariants = 'variant' in match ? [match.variant] : match.candidates;
-    // 已归一到「箱」的明细下一轮仍可能按原报单位「件」改价，旧 priceHint 里的归一记录也算原话单位。
+    // 同层单位归一后，原话里按原报单位或库内等价单位报的价都算这一行，绝不放行跨层报价。
     const quoteUnits = [...new Set([
-      ...('unitSynonym' in match && match.unitSynonym ? [input.unit, match.unitSynonym.to] : []),
+      ...('unitSynonym' in match && match.unitSynonym ? [input.unit, match.unitSynonym.from, match.unitSynonym.to] : []),
+      ...(grounded.unitGrounded ? grounded.groundedUnits : []),
       ...unitSynonymUnits(item.priceHint), ...unitSynonymUnits(previous?.item.priceHint),
     ].map(unit => unit.trim()).filter(Boolean))];
     return { item, input, strippedDetail, match, unitGrounded: grounded.unitGrounded,

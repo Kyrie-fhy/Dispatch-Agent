@@ -36,6 +36,27 @@ export function catalogKey(value: string | null | undefined): string {
   return normalizeMemoryText(value?.normalize('NFKC')).replace(/\s+/g, '').replace(/[‐‑–—－]/g, '-');
 }
 
+export type UnitTier = 'bulk' | 'piece' | 'exact';
+
+export const bulkUnits = new Set(['箱', '件']);
+export const pieceUnits = new Set(['袋', '包', '盒', '个']);
+
+export function unitTier(unit: string | null | undefined): UnitTier {
+  const key = catalogKey(unit);
+  if (bulkUnits.has(key)) return 'bulk';
+  if (pieceUnits.has(key)) return 'piece';
+  return 'exact';
+}
+
+export function sameUnitTier(left: string | null | undefined, right: string | null | undefined): boolean {
+  const a = catalogKey(left);
+  const b = catalogKey(right);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const tier = unitTier(a);
+  return tier !== 'exact' && tier === unitTier(b);
+}
+
 export function normalizeCatalogSpec(value: string): string {
   return value.trim().normalize('NFKC').replace(/\s*\(\s*(?:原写|原标|原记|详情页标)[^()]*\)/g, '').trim()
     .replace(/(\d)\s*(千克|公斤|克|kg|g|ml|l)(?![a-z])/gi,
@@ -355,7 +376,16 @@ function unitMismatch(item: MatchFields, candidates: CatalogVariant[]): Extract<
   const prices = [...new Set(candidates.map(variant => variant.unit
     ? `${variant.unit} ¥${money(variant.priceCents)}`
     : `¥${money(variant.priceCents)}（未标${unit ? unit + '价' : '计价单位'}）`))];
-  return { status: 'unit_mismatch', candidates, hint: `库内仅记 ${prices.join(' / ')}` };
+  const base = `库内仅记 ${prices.join(' / ')}`;
+  const reportedTier = unitTier(unit);
+  const candidateTiers = new Set(candidates.map(variant => variant.unit ? unitTier(variant.unit) : null));
+  if (unit && reportedTier === 'bulk' && candidateTiers.size === 1 && candidateTiers.has('piece')) {
+    return { status: 'unit_mismatch', candidates, hint: `原报整件「${unit}」 · ${base}` };
+  }
+  if (unit && reportedTier === 'piece' && candidateTiers.size === 1 && candidateTiers.has('bulk')) {
+    return { status: 'unit_mismatch', candidates, hint: `原报散件「${unit}」 · ${base}` };
+  }
+  return { status: 'unit_mismatch', candidates, hint: base };
 }
 
 export function matchCatalogChoice(item: MatchFields, variant: CatalogVariant): CatalogMatch {
@@ -364,14 +394,12 @@ export function matchCatalogChoice(item: MatchFields, variant: CatalogVariant): 
   return matchSynonymUnit(unit, [variant]) ?? { ...unitMismatch(item, [variant]), selectedVariant: variant };
 }
 
-const unitSynonyms: ReadonlyMap<string, string> = new Map([['件', '箱']]);
-
 function matchSynonymUnit(unit: string, candidates: readonly CatalogVariant[]): CatalogMatch | undefined {
-  const synonym = unitSynonyms.get(unit);
-  if (!synonym) return;
-  const mapped = candidates.filter(variant => variant.unit === synonym);
-  if (mapped.length === 1 && mapped[0].status === 'active') {
-    return { status: 'active', variant: mapped[0], unitSynonym: { from: unit, to: synonym } };
+  const tier = unitTier(unit);
+  if (tier === 'exact') return;
+  const mapped = candidates.filter(variant => variant.unit !== null && unitTier(variant.unit) === tier);
+  if (mapped.length === 1 && mapped[0].status === 'active' && mapped[0].unit !== null) {
+    return { status: 'active', variant: mapped[0], unitSynonym: { from: unit, to: mapped[0].unit } };
   }
 }
 
@@ -512,6 +540,7 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
     return score >= (qualified ? 0.55 : 0.72) ? [{ variant, score, highConfidenceHit }] : [];
   }).sort((a, b) => b.score - a.score || Number(b.variant.status === 'active') - Number(a.variant.status === 'active')
     || Number(b.variant.unit === unit) - Number(a.variant.unit === unit)
+    || Number(sameUnitTier(b.variant.unit, unit)) - Number(sameUnitTier(a.variant.unit, unit))
     || byCatalogOrder(a.variant, b.variant));
   if (!ranked.length) return unmatched;
   const active = ranked.filter(({ variant }) => variant.status === 'active');
@@ -575,18 +604,27 @@ function lookupCustomerPrice(customerPrices: readonly CustomerPriceRecord[], cus
   target: Parameters<typeof customerPriceKey>[0], variantId: string | null) {
   if (!customerId) return;
   const key = customerPriceKey(target);
+  const targetBulk = unitTier(key.normalizedUnit) === 'bulk';
   if (variantId) {
     // A catalog variant may keep its ID while the back office changes its selling unit or spec.
     // The saved price only applies when the current unit and spec still match the snapshot.
-    const exact = customerPrices.find(record => record.customerId === customerId && record.catalogVariantId === variantId
-      && record.normalizedUnit === key.normalizedUnit && record.normalizedSpec === key.normalizedSpec);
+    const byVariant = customerPrices.filter(record => record.customerId === customerId && record.catalogVariantId === variantId
+      && record.normalizedSpec === key.normalizedSpec);
+    const exact = byVariant.find(record => record.normalizedUnit === key.normalizedUnit);
     if (exact) return exact;
+    if (targetBulk) {
+      const bulk = byVariant.find(record => unitTier(record.normalizedUnit) === 'bulk');
+      if (bulk) return bulk;
+    }
   }
   if (!key.normalizedUnit) return;
   // 四字段回退只允许借用未绑定任何规格的库外/无绑定熟客价，绝不跨规格 ID 盗用。
-  return customerPrices.find(record => record.customerId === customerId && record.catalogVariantId === null
+  const external = customerPrices.filter(record => record.customerId === customerId && record.catalogVariantId === null
     && record.normalizedProduct === key.normalizedProduct && record.normalizedBrand === key.normalizedBrand
-    && record.normalizedSpec === key.normalizedSpec && record.normalizedUnit === key.normalizedUnit);
+    && record.normalizedSpec === key.normalizedSpec);
+  const exact = external.find(record => record.normalizedUnit === key.normalizedUnit);
+  if (exact) return exact;
+  if (targetBulk) return external.find(record => unitTier(record.normalizedUnit) === 'bulk');
 }
 
 export function disambiguateCatalogMatch(item: MatchFields, match: CatalogMatch, customerId: string | null | undefined,
@@ -601,16 +639,14 @@ export function disambiguateCatalogMatch(item: MatchFields, match: CatalogMatch,
     const { hardDetails } = variantKeys(variant);
     return hardSpecs.every(token => hardDetails.has(token));
   });
-  let unitSynonym: { from: string; to: string } | undefined;
   if (unit) {
     const exact = pool.filter(variant => variant.unit === unit);
     if (exact.length) {
       pool = exact;
     } else {
-      const synonym = unitSynonyms.get(unit);
-      if (!synonym) return match;
-      pool = pool.filter(variant => variant.unit === synonym);
-      unitSynonym = { from: unit, to: synonym };
+      const tier = unitTier(unit);
+      if (tier === 'exact') return match;
+      pool = pool.filter(variant => unitTier(variant.unit) === tier);
     }
   }
   if (!pool.length) return match;
@@ -627,6 +663,7 @@ export function disambiguateCatalogMatch(item: MatchFields, match: CatalogMatch,
     const query = toFuzzyPinyinTokens(specKey(item.product));
     if (![...variantKeys(variant).names].some(name => sameProductEnding(query, toFuzzyPinyinTokens(name)))) return match;
   }
+  const unitSynonym = unit && variant.unit !== unit ? { from: unit, to: variant.unit } : undefined;
   return {
     status: 'active', variant,
     ...(unitSynonym ? { unitSynonym } : {}),

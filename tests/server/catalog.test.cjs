@@ -625,8 +625,8 @@ test('catalog choice aligns missing and cross-unit candidates while retaining th
     const byCode = (productCode, variantCode = '1') => variants.find(row => row.productCode === productCode && row.variantCode === variantCode);
     for (const [index, variant, status, price, hint] of [
       [0, byCode('Q2'), 'unit_mismatch', null, '库内仅记 ¥2.50（未标盒价）'],
-      [1, byCode('Q1'), 'unit_mismatch', null, '库内仅记 盒 ¥0.80'],
-      [2, byCode('Q3'), 'discontinued', '8', '已下架，请核实库存。 库内仅记 袋 ¥4.50'],
+      [1, byCode('Q1'), 'unit_mismatch', null, '原报整件「箱」 · 库内仅记 盒 ¥0.80'],
+      [2, byCode('Q3'), 'discontinued', '8', '已下架，请核实库存。 原报整件「箱」 · 库内仅记 袋 ¥4.50'],
     ]) {
       const customer = customers[index];
       const originalItem = customer.items[0];
@@ -925,7 +925,9 @@ test('catalog uses memory only when the reported unit is grounded or omitted', a
     ['袋', '甲店开花肠2袋', '袋', '52.00'],
     ['', '甲店开花肠2', '袋', '52.00'],
     ['', '甲店开花肠2箱', '', null],
-    ['袋', '甲店开花肠2个', '袋', null],
+    ['袋', '甲店开花肠2个', '袋', '52.00'],
+    ['袋', '甲店开花肠2箱', '袋', null],
+    ['袋', '甲店开花肠2板', '袋', null],
     ['箱', '甲店开花肠2箱', '箱', null],
   ]) {
     const draft = draftWith(item('开花肠', { unit }));
@@ -1726,3 +1728,69 @@ test('7.3-fix R2-P0-3 re-validates price on no-catalog agent unit change even wh
       await api.stop();
     }
   });
+
+test('7.4-2 grounds same-tier units, blocks cross-tier hallucinations, and preserves same-tier spoken quotes', async () => {
+  const catalog = variants([
+    ['F1', '1', '冻品', '安井鱼豆腐240g', '安井', '鱼豆腐', '240g', '单规格', '箱', '88', '在售', '已核实', ''],
+    ['F2', '1', '冻品', '海欣鱼豆腐200g', '海欣', '鱼豆腐', '200g', '单规格', '袋', '10', '在售', '已核实', ''],
+    ['F3', '1', '冻品', '安井小笼包500g', '安井', '小笼包', '500g', '单规格', '袋', '14', '在售', '已核实', ''],
+    ['F4', '1', '冻品', '农家活珠子', '农家', '活珠子', '30个/板', '单规格', '板', '37', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const run = async (source, lineItem, before = draftWith()) => {
+    const draft = draftWith(lineItem);
+    const result = await applyCatalogToDraft(client, 'account', draft, before, catalog, source);
+    return { row: state(draft)[0], result };
+  };
+
+  // 1. 原话说「安井鱼豆腐 1 件」，模型输出 unit: "箱" -> 同属整件层，unitGrounded 通过并正常配箱价
+  const jianToBox = await run('甲店安井鱼豆腐 1 件', item('鱼豆腐', { brand: '安井', unit: '箱', quantity: '1' }));
+  assert.deepEqual([jianToBox.row.unit, jianToBox.row.price, jianToBox.row.priceSource, jianToBox.row.catalogStatus],
+    ['箱', '88.00', 'catalog', 'active']);
+
+  // 2. 原话说「安井鱼豆腐 1 袋」，模型臆造 unit: "箱" -> 跨层严格拦截并清空单价
+  const bagToBox = await run('甲店安井鱼豆腐 1 袋', item('鱼豆腐', { brand: '安井', unit: '箱', quantity: '1' }));
+  assert.deepEqual([bagToBox.row.unit, bagToBox.row.price, bagToBox.row.catalogStatus],
+    ['箱', null, 'unit_mismatch']);
+  assert.match(bagToBox.row.priceHint, /原话未提到该计价单位/);
+  assert.ok(bagToBox.result.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'));
+
+  // 3. 原话说「安井小笼包 1 箱」，模型臆造 unit: "袋" -> 不得被品名中「包」字欺骗，必须拦截清空
+  const baoziCross = await run('甲店安井小笼包 1 箱', item('小笼包', { brand: '安井', unit: '袋', quantity: '1' }));
+  assert.deepEqual([baoziCross.row.unit, baoziCross.row.price, baoziCross.row.catalogStatus],
+    ['袋', null, 'unit_mismatch']);
+
+  // 4. 原话说「活珠子 1 个」，模型臆造 unit: "板" -> 独立计量层绝不放行，必须拦截清空
+  const eggCross = await run('甲店活珠子 1 个', item('活珠子', { unit: '板', quantity: '1' }));
+  assert.deepEqual([eggCross.row.unit, eggCross.row.price, eggCross.row.catalogStatus],
+    ['板', null, 'unit_mismatch']);
+
+  // 5. 原话说「海欣鱼豆腐 1 包 12 元」命中库内「袋」：无论模型输出「包」还是「袋」，都保留原话价 ¥12
+  for (const modelUnit of ['包', '袋']) {
+    const quoted = await run('甲店海欣鱼豆腐 1 包，每包 12 元',
+      item('鱼豆腐', { brand: '海欣', unit: modelUnit, quantity: '1', price: '12' }));
+    assert.deepEqual([quoted.row.unit, quoted.row.price, quoted.row.priceSource, quoted.row.catalogStatus],
+      ['袋', '12', 'spoken', 'active'], `modelUnit=${modelUnit}`);
+  }
+  const simpleQuoted = await run('甲店海欣鱼豆腐 1 包 12 元',
+    item('鱼豆腐', { brand: '海欣', unit: '包', quantity: '1', price: '12' }));
+  assert.deepEqual([simpleQuoted.row.unit, simpleQuoted.row.price, simpleQuoted.row.priceSource, simpleQuoted.row.priceHint],
+    ['袋', '12', 'spoken', '原报「包」已按「袋」匹配']);
+
+  // 6. 已按「包 → 袋」归一的行，下一轮按「每包 13 元」改价仍保留原话价
+  const nextTurnBefore = draftWith(simpleQuoted.row);
+  const nextTurnEdit = { ...simpleQuoted.row, price: '13', priceSource: undefined };
+  const repriced = await run('甲店海欣鱼豆腐改成每包 13 元', nextTurnEdit, nextTurnBefore);
+  assert.deepEqual([repriced.row.unit, repriced.row.price, repriced.row.priceSource], ['袋', '13', 'spoken']);
+
+  // 7. 原话说「安井鱼豆腐 1 件，每件 120 元」，模型输出 unit: "箱", price: "120" -> 保留原话价 ¥120
+  const bulkQuoted = await run('甲店安井鱼豆腐 1 件，每件 120 元',
+    item('鱼豆腐', { brand: '安井', unit: '箱', quantity: '1', price: '120' }));
+  assert.deepEqual([bulkQuoted.row.unit, bulkQuoted.row.price, bulkQuoted.row.priceSource], ['箱', '120', 'spoken']);
+
+  // 8. 跨层报价红线：原话说「安井鱼豆腐 1 件，每袋 12 元」，绝不能把每袋 ¥12 当成箱价放行
+  const crossQuoted = await run('甲店安井鱼豆腐 1 件，每袋 12 元',
+    item('鱼豆腐', { brand: '安井', unit: '箱', quantity: '1', price: '12' }));
+  assert.deepEqual([crossQuoted.row.unit, crossQuoted.row.price, crossQuoted.row.priceSource], ['箱', '88.00', 'catalog']);
+  assert.ok(crossQuoted.result.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'));
+});

@@ -3721,3 +3721,29 @@ test('7.4-fix R8-P0-1 binds leading quote without 的 to following dumpling and 
   assert.ok(bothRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'));
   assert.equal(previewTrip(bothQuoted, true).totalCents, 12600);
 });
+
+test('7.4-fix R8-P0-2 blocks modal-adverb combined-total quotes on catalog and no-catalog paths while keeping explicit unit quote', async () => {
+  const springRollCatalog = variants([
+    ['R8B1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  for (const [label, catalogArg, expectedPrice, expectedSource, expectedCents] of [
+    ['with-catalog', springRollCatalog, '6.00', 'catalog', 1200],
+    ['no-catalog', [], null, null, 0],
+  ]) {
+    const negDraft = draftWith(item('春卷', { id: `r8-p0-2-neg-${label}`, specification: '500g', unit: '袋', quantity: '2', price: '60' }));
+    const negRes = await applyCatalogToDraft(client, 'account', negDraft, draftWith(), catalogArg, '甲店春卷500g 2袋，2袋一共就60元');
+    const [negRow] = state(negDraft);
+    assert.deepEqual([negRow.price, negRow.priceSource], [expectedPrice, expectedSource], label);
+    assert.ok(negRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'), label);
+    assert.equal(previewTrip(negDraft, true).totalCents, expectedCents, label);
+
+    const posDraft = draftWith(item('春卷', { id: `r8-p0-2-pos-${label}`, specification: '500g', unit: '袋', quantity: '2', price: '30' }));
+    const posRes = await applyCatalogToDraft(client, 'account', posDraft, draftWith(), catalogArg, '甲店春卷500g 2袋，2袋一共就30元/袋');
+    const [posRow] = state(posDraft);
+    assert.deepEqual([posRow.price, posRow.priceSource], ['30', 'spoken'], label);
+    assert.equal(previewTrip(posDraft, true).totalCents, 6000, label);
+    assert.equal(Boolean(posRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false, label);
+  }
+});

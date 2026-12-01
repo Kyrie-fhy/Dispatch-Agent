@@ -1398,3 +1398,29 @@ test('7.4-fix R8-P0-1 strips quote tail and truncates conjunctions so leading qu
     assert.deepEqual(quotedLinePrices(source, dumpling, [springRoll500, dumpling]), [], source);
   }
 });
+
+test('7.4-fix R8-P0-2 rejects combined-total phrases with limiting/modal adverbs while keeping explicit unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+
+  // 1. 反向拦截：含限定/语气副词及「给」的整笔合价一律不得当作单价
+  for (const source of [
+    '甲店春卷500g 2袋，2袋一共就60元',
+    '甲店春卷2袋，2袋总共才60元',
+    '甲店春卷2袋，2袋合起来只收60元',
+    '甲店春卷2袋，2袋加起来也就60元',
+    '甲店春卷2袋，2袋合计不过60元',
+    '甲店春卷2袋，总共2袋就60元',
+    '甲店春卷2袋，一共给60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `含副词合价短语不得当作单价: ${source}`);
+  }
+
+  // 2. 正向放行：显式单位或单价标签不被合价规则误杀
+  for (const source of [
+    '甲店春卷2袋，2袋一共就30元/袋',
+    '甲店春卷2袋，2袋一共，每袋30元',
+    '甲店春卷2袋，2袋一共，单价30元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价应正常放行: ${source}`);
+  }
+});

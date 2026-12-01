@@ -1939,3 +1939,113 @@ test('7.4-fix Round-2 regressions: space-separated items, no-catalog cross-tier 
     ['袋', '6', 'spoken', 'active']);
   assert.equal(kuaiRow.priceHint, '原报「包」已按「袋」匹配');
 });
+
+test('7.4-fix R3-P0-1 isolates same-product unit grounding across customers for comma, space, unnamed, no-catalog, and preserves same-customer continuations', async () => {
+  const springRollCatalog = variants([
+    ['R3A', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const multiCustomerDraft = (...entries) => ({
+    id: 'draft',
+    revision: 1,
+    customers: entries.map(([id, customer, items, partyId = null]) => ({ id, customer, partyId, items })),
+  });
+
+  // 1. 逗号分隔跨店：「甲店春卷 1 件，乙店春卷 2 袋」，模型两行均吐「袋」-> 甲店拦截留空，乙店正常配 ¥6.00
+  const commaDraft = multiCustomerDraft(
+    ['c-jia', '甲店', [item('春卷', { id: 'r3-comma-jia', unit: '袋', quantity: '1' })]],
+    ['c-yi', '乙店', [item('春卷', { id: 'r3-comma-yi', unit: '袋', quantity: '2' })]],
+  );
+  const commaResult = await applyCatalogToDraft(
+    client, 'account', commaDraft, multiCustomerDraft(), springRollCatalog, '甲店春卷 1 件，乙店春卷 2 袋',
+  );
+  const [commaJia, commaYi] = state(commaDraft);
+  assert.deepEqual([commaJia.price, commaJia.priceSource, commaJia.catalogStatus], [null, null, 'unit_mismatch'],
+    '逗号分隔跨店：甲店春卷绝不能借乙店的「袋」套袋价');
+  assert.match(commaJia.priceHint, /原话未提到该计价单位/);
+  assert.ok(commaResult.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared' && d.target === '甲店 春卷'));
+  assert.deepEqual([commaYi.unit, commaYi.price, commaYi.priceSource, commaYi.catalogStatus, commaYi.priceHint],
+    ['袋', '6.00', 'catalog', 'active', null], '逗号分隔跨店：乙店春卷正常精确配袋价 ¥6.00');
+
+  // 2. 空格分隔跨店：「甲店春卷 1 件 乙店春卷 2 袋」，模型两行均吐「袋」-> 甲店拦截留空，乙店正常配 ¥6.00
+  const spaceDraft = multiCustomerDraft(
+    ['c-jia', '甲店', [item('春卷', { id: 'r3-space-jia', unit: '袋', quantity: '1' })]],
+    ['c-yi', '乙店', [item('春卷', { id: 'r3-space-yi', unit: '袋', quantity: '2' })]],
+  );
+  await applyCatalogToDraft(
+    client, 'account', spaceDraft, multiCustomerDraft(), springRollCatalog, '甲店春卷 1 件 乙店春卷 2 袋',
+  );
+  const [spaceJia, spaceYi] = state(spaceDraft);
+  assert.deepEqual([spaceJia.price, spaceJia.priceSource, spaceJia.catalogStatus], [null, null, 'unit_mismatch'],
+    '空格分隔跨店：甲店春卷绝不能借乙店的「袋」套袋价');
+  assert.match(spaceJia.priceHint, /原话未提到该计价单位/);
+  assert.deepEqual([spaceYi.unit, spaceYi.price, spaceYi.priceSource, spaceYi.catalogStatus, spaceYi.priceHint],
+    ['袋', '6.00', 'catalog', 'active', null], '空格分隔跨店：乙店春卷正常精确配袋价 ¥6.00');
+
+  // 3. 正向对照：「甲店春卷 1 包，乙店春卷 2 袋」，模型两行均吐「袋」-> 甲店按本分句「包」走同义互通配 ¥6.00，乙店精确配 ¥6.00
+  const synonymDraft = multiCustomerDraft(
+    ['c-jia', '甲店', [item('春卷', { id: 'r3-syn-jia', unit: '袋', quantity: '1' })]],
+    ['c-yi', '乙店', [item('春卷', { id: 'r3-syn-yi', unit: '袋', quantity: '2' })]],
+  );
+  await applyCatalogToDraft(
+    client, 'account', synonymDraft, multiCustomerDraft(), springRollCatalog, '甲店春卷 1 包，乙店春卷 2 袋',
+  );
+  const [synJia, synYi] = state(synonymDraft);
+  assert.deepEqual([synJia.unit, synJia.price, synJia.priceSource, synJia.catalogStatus, synJia.priceHint],
+    ['袋', '6.00', 'catalog', 'active', '原报「包」已按「袋」匹配'],
+    '正向对照：甲店按本分句「包」走同义互通配袋价并保留同义提示');
+  assert.deepEqual([synYi.unit, synYi.price, synYi.priceSource, synYi.catalogStatus, synYi.priceHint],
+    ['袋', '6.00', 'catalog', 'active', null],
+    '正向对照：乙店按本分句「袋」精确配袋价');
+
+  // 4. 换行跨店与未命名首店跨店：均须排除归属乙店的分句，甲店/未命名首店拦截留空，乙店正常配价
+  for (const [label, firstCustomer, source] of [
+    ['multiline', '甲店', '甲店：\n春卷 1 件\n乙店：\n春卷 2 袋'],
+    ['unnamed-comma', '', '春卷 1 件，乙店春卷 2 袋'],
+    ['unnamed-space', '', '春卷 1 件 乙店春卷 2 袋'],
+  ]) {
+    const edgeDraft = multiCustomerDraft(
+      ['c-1', firstCustomer, [item('春卷', { id: `r3-${label}-1`, unit: '袋', quantity: '1' })]],
+      ['c-2', '乙店', [item('春卷', { id: `r3-${label}-2`, unit: '袋', quantity: '2' })]],
+    );
+    await applyCatalogToDraft(client, 'account', edgeDraft, multiCustomerDraft(), springRollCatalog, source);
+    const [firstRow, secondRow] = state(edgeDraft);
+    assert.deepEqual([firstRow.price, firstRow.priceSource, firstRow.catalogStatus], [null, null, 'unit_mismatch'], label);
+    assert.match(firstRow.priceHint, /原话未提到该计价单位/, label);
+    assert.deepEqual([secondRow.unit, secondRow.price, secondRow.priceSource, secondRow.catalogStatus],
+      ['袋', '6.00', 'catalog', 'active'], label);
+  }
+
+  // 5. 无货品库路径跨店隔离：「甲店春卷 1 件 6 元，乙店春卷 2 袋」，甲店吐「袋」带单价 6 -> 拦截清空并标 unit_mismatch
+  const noCatalogCross = multiCustomerDraft(
+    ['c-jia', '甲店', [item('春卷', { id: 'r3-nocat-jia', unit: '袋', quantity: '1', price: '6' })]],
+    ['c-yi', '乙店', [item('春卷', { id: 'r3-nocat-yi', unit: '袋', quantity: '2', price: null })]],
+  );
+  const noCatalogRes = await applyCatalogToDraft(
+    client, 'account', noCatalogCross, multiCustomerDraft(), [], '甲店春卷 1 件 6 元，乙店春卷 2 袋',
+  );
+  const [noCatJia] = state(noCatalogCross);
+  assert.deepEqual([noCatJia.price, noCatJia.priceSource, noCatJia.catalogStatus], [null, null, 'unit_mismatch']);
+  assert.match(noCatJia.priceHint, /原话未提到该计价单位/);
+  assert.ok(noCatalogRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'));
+
+  // 6. 同一客户内多条逗号续句保底（不误伤 s6-text-cases 模式）
+  const multiClauseDraft = multiCustomerDraft(
+    ['c-li', '小李', [
+      item('水饺', { id: 'r3-li-box', brand: '安井', specification: '500g', unit: '箱', quantity: '3', price: '80' }),
+      item('水饺', { id: 'r3-li-bag', brand: '安井', specification: '500g', unit: '袋', quantity: '3', price: '20' }),
+    ]],
+    ['c-zhao', '赵记', [
+      item('水饺', { id: 'r3-zhao-box', brand: '三全', specification: '500g', unit: '箱', quantity: '1', price: '75' }),
+    ]],
+  );
+  await applyCatalogToDraft(
+    client, 'account', multiClauseDraft, multiCustomerDraft(), [],
+    '小李要安井水饺500g，3箱每箱80元，再要同款3袋每袋20元。赵记另要三全水饺500g一箱，每箱75元。',
+  );
+  assert.deepEqual(state(multiClauseDraft).map(row => [row.unit, row.price, row.priceSource]), [
+    ['箱', '80', 'spoken'],
+    ['袋', '20', 'spoken'],
+    ['箱', '75', 'spoken'],
+  ], '同客户逗号续句归属不受影响');
+});

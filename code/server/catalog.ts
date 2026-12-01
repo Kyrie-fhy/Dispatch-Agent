@@ -132,37 +132,221 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+type CustomerOwner = 'self' | 'other' | 'both' | 'none';
+type CustomerSpan = { start: number; end: number; owner: 'self' | 'other' };
+type CustomerGroup = { start: number; end: number; owner: 'self' | 'other' | 'both' };
+type ScopedSegment = {
+  text: string;
+  owner: CustomerOwner;
+  explicitOwner: CustomerOwner;
+  hasContent: boolean;
+};
+
+function mergeCustomerOwner(a: CustomerOwner, b: CustomerOwner): CustomerOwner {
+  if (a === 'none') return b;
+  if (b === 'none' || a === b) return a;
+  return 'both';
+}
+
+function hasOrderContent(segment: string, allKnownProductTerms: readonly string[]): boolean {
+  if (explicitSalesUnitPattern.test(segment) || explicitWeightUnitPattern.test(segment)) return true;
+  if (!allKnownProductTerms.length) return false;
+  const key = catalogKey(segment);
+  return allKnownProductTerms.some(term => key.includes(term));
+}
+
+function findCustomerSpans(
+  text: string,
+  customerMentions: readonly string[],
+  otherCustomerMentions: readonly string[],
+): CustomerSpan[] {
+  if (!customerMentions.length && !otherCustomerMentions.length) return [];
+  const lower = text.normalize('NFKC').toLowerCase();
+  const expand = (terms: readonly string[]) => [...new Set(
+    terms.flatMap(term => {
+      const norm = term.normalize('NFKC').trim().toLowerCase();
+      if (!norm) return [];
+      const compact = norm.replace(/\s+/g, '');
+      return compact && compact !== norm ? [norm, compact] : [norm];
+    }),
+  )];
+  const selfTerms = expand(customerMentions);
+  const selfSet = new Set(selfTerms);
+  const otherTerms = expand(otherCustomerMentions).filter(term => !selfSet.has(term));
+  const raw: CustomerSpan[] = [];
+  const scan = (terms: readonly string[], owner: 'self' | 'other') => {
+    for (const term of terms) {
+      let from = 0;
+      while (from < lower.length) {
+        const at = lower.indexOf(term, from);
+        if (at < 0) break;
+        raw.push({ start: at, end: at + term.length, owner });
+        from = at + term.length;
+      }
+    }
+  };
+  scan(selfTerms, 'self');
+  scan(otherTerms, 'other');
+  if (!raw.length) return [];
+  raw.sort((a, b) => a.start - b.start || (b.end - b.start) - (a.end - a.start) || (a.owner === 'self' ? -1 : 1));
+  const kept: CustomerSpan[] = [];
+  for (const span of raw) {
+    if (kept.some(prev => span.start < prev.end && prev.start < span.end)) continue;
+    kept.push(span);
+  }
+  return kept;
+}
+
+function splitClauseByCustomers(
+  clause: string,
+  customerMentions: readonly string[],
+  otherCustomerMentions: readonly string[],
+  allKnownProductTerms: readonly string[],
+): ScopedSegment[] {
+  const normalizedClause = clause.normalize('NFKC');
+  const spans = findCustomerSpans(normalizedClause, customerMentions, otherCustomerMentions);
+  if (!spans.length) {
+    return [{
+      text: normalizedClause,
+      owner: 'none',
+      explicitOwner: 'none',
+      hasContent: hasOrderContent(normalizedClause, allKnownProductTerms),
+    }];
+  }
+
+  // 相邻客户之间没有任何货品或数量表述时（如「甲店和乙店各要春卷 2 袋」），合并为共同归属。
+  const groups: CustomerGroup[] = [];
+  for (const span of spans) {
+    const prev = groups[groups.length - 1];
+    if (prev && !hasOrderContent(normalizedClause.slice(prev.end, span.start), allKnownProductTerms)) {
+      prev.end = span.end;
+      prev.owner = mergeCustomerOwner(prev.owner, span.owner) as CustomerGroup['owner'];
+    } else {
+      groups.push({ start: span.start, end: span.end, owner: span.owner });
+    }
+  }
+
+  const first = groups[0];
+  const last = groups[groups.length - 1];
+  const beforeFirst = normalizedClause.slice(0, first.start);
+  const afterLast = normalizedClause.slice(last.end);
+  const beforeFirstHasContent = hasOrderContent(beforeFirst, allKnownProductTerms);
+  const afterLastHasContent = hasOrderContent(afterLast, allKnownProductTerms);
+
+  if (beforeFirstHasContent && !afterLastHasContent) {
+    return groups.map((group, index) => {
+      const start = index === 0 ? 0 : groups[index - 1].end;
+      const end = index === groups.length - 1 ? normalizedClause.length : group.end;
+      const text = normalizedClause.slice(start, end);
+      return {
+        text,
+        owner: group.owner,
+        explicitOwner: group.owner,
+        hasContent: hasOrderContent(text, allKnownProductTerms),
+      };
+    });
+  }
+
+  const segments: ScopedSegment[] = [];
+  if (beforeFirstHasContent) {
+    segments.push({ text: beforeFirst, owner: 'none', explicitOwner: 'none', hasContent: true });
+  }
+  for (let i = 0; i < groups.length; i++) {
+    const start = i === 0 && !beforeFirstHasContent ? 0 : groups[i].start;
+    const end = i === groups.length - 1 ? normalizedClause.length : groups[i + 1].start;
+    const text = normalizedClause.slice(start, end);
+    segments.push({
+      text,
+      owner: groups[i].owner,
+      explicitOwner: groups[i].owner,
+      hasContent: hasOrderContent(text, allKnownProductTerms),
+    });
+  }
+  return segments;
+}
+
+function tokenizeSentencesByCustomer(
+  rawSource: string,
+  customerMentions: readonly string[],
+  otherCustomerMentions: readonly string[],
+  allKnownProductTerms: readonly string[],
+): ScopedSegment[][] {
+  const sentences = rawSource.split(/[。；;\n！？!?]+/).map(part => part.trim()).filter(Boolean);
+  let activeOwner: CustomerOwner = 'none';
+  return sentences.map(sentence => {
+    let pendingBare = false;
+    const rawClauses = sentence.split(/[，,、]+/).map(part => part.trim()).filter(Boolean);
+    const flat = rawClauses.flatMap(clause =>
+      splitClauseByCustomers(clause, customerMentions, otherCustomerMentions, allKnownProductTerms));
+    return flat.map(segment => {
+      let owner: CustomerOwner;
+      if (segment.explicitOwner !== 'none') {
+        owner = pendingBare ? mergeCustomerOwner(activeOwner, segment.explicitOwner) : segment.explicitOwner;
+        activeOwner = owner;
+        pendingBare = !segment.hasContent;
+      } else {
+        owner = activeOwner;
+        if (segment.hasContent) pendingBare = false;
+      }
+      return { ...segment, owner };
+    });
+  });
+}
+
+function selectCustomerScoped<T extends { owner: CustomerOwner }>(items: readonly T[]): T[] {
+  const own = items.filter(item => item.owner === 'self' || item.owner === 'both');
+  if (own.length) return own;
+  return items.filter(item => item.owner !== 'other');
+}
+
+function customerFallbackScopes(
+  rawSource: string,
+  customerMentions: readonly string[],
+  otherCustomerMentions: readonly string[],
+  allKnownProductTerms: readonly string[],
+): string[] {
+  if (!otherCustomerMentions.length) return [rawSource];
+  const segments = tokenizeSentencesByCustomer(rawSource, customerMentions, otherCustomerMentions, allKnownProductTerms).flat();
+  return selectCustomerScoped(segments).map(segment => segment.text);
+}
+
 function matchingProductClauses(
   rawSource: string,
   productMentions: readonly string[],
   otherMentions: readonly string[] = [],
   qualifiedSelfMentions: readonly string[] = [],
+  customerMentions: readonly string[] = [],
+  otherCustomerMentions: readonly string[] = [],
 ): string[] {
-  const sentences = rawSource.split(/[。；;\n！？!?]+/).map(part => part.trim()).filter(Boolean);
   const selfTerms = [...new Set(productMentions.map(catalogKey).filter(Boolean))];
   const qualifiedTerms = [...new Set(qualifiedSelfMentions.map(catalogKey).filter(Boolean))];
   const otherTerms = [...new Set(otherMentions.map(catalogKey).filter(Boolean))];
   const allKnownTerms = [...new Set([...selfTerms, ...otherTerms])];
   if (!selfTerms.length) return [];
 
+  const tokenized = tokenizeSentencesByCustomer(rawSource, customerMentions, otherCustomerMentions, allKnownTerms);
+
   const collect = (targetTerms: readonly string[]) => {
-    const results: string[] = [];
-    for (const sentence of sentences) {
-      const clauses = sentence.split(/[，,、]+/).map(part => part.trim()).filter(Boolean);
-      for (let i = 0; i < clauses.length; i++) {
-        const key = catalogKey(clauses[i]);
+    const results: { text: string; owner: CustomerOwner }[] = [];
+    for (const segments of tokenized) {
+      for (let i = 0; i < segments.length; i++) {
+        const key = catalogKey(segments[i].text);
         if (!targetTerms.some(term => key.includes(term))) continue;
-        // 同一句内紧随其后、未提及任何货品名的逗号续句（如「，3箱每箱80元，再要同款3袋每袋20元」）归属本货品作用域。
-        const group = [clauses[i]];
-        for (let j = i + 1; j < clauses.length; j++) {
-          const nextKey = catalogKey(clauses[j]);
+        // 同一句内紧随其后、未提及任何货品名且未切换客户的逗号续句（如「，3箱每箱80元，再要同款3袋每袋20元」）归属本货品作用域。
+        const group = [segments[i].text];
+        for (let j = i + 1; j < segments.length; j++) {
+          if (segments[j].explicitOwner !== 'none' && segments[j].owner !== segments[i].owner) break;
+          const nextKey = catalogKey(segments[j].text);
           if (allKnownTerms.some(term => nextKey.includes(term))) break;
-          group.push(clauses[j]);
+          group.push(segments[j].text);
         }
-        results.push(narrowClauseForItem(group.join('，'), productMentions, otherMentions, qualifiedSelfMentions));
+        results.push({
+          text: narrowClauseForItem(group.join('，'), productMentions, otherMentions, qualifiedSelfMentions),
+          owner: segments[i].owner,
+        });
       }
     }
-    return results;
+    return selectCustomerScoped(results).map(entry => entry.text);
   };
 
   if (qualifiedTerms.length) {
@@ -316,9 +500,14 @@ function extractScopeUnits(scopes: readonly string[], specText: string, unitKey:
 }
 
 function sourceMentionsExplicitUnit(rawSource: string, productMentions: readonly string[], specText: string, singleItem: boolean,
-  otherMentions: readonly string[] = [], qualifiedSelfMentions: readonly string[] = []) {
-  const matched = matchingProductClauses(rawSource, productMentions, otherMentions, qualifiedSelfMentions);
-  const scopes = matched.length ? matched : singleItem ? [rawSource] : [];
+  otherMentions: readonly string[] = [], qualifiedSelfMentions: readonly string[] = [],
+  customerMentions: readonly string[] = [], otherCustomerMentions: readonly string[] = []) {
+  const matched = matchingProductClauses(
+    rawSource, productMentions, otherMentions, qualifiedSelfMentions, customerMentions, otherCustomerMentions,
+  );
+  const allKnownTerms = [...new Set([...productMentions, ...otherMentions].map(catalogKey).filter(Boolean))];
+  const scopes = matched.length ? matched
+    : singleItem ? customerFallbackScopes(rawSource, customerMentions, otherCustomerMentions, allKnownTerms) : [];
   const escapedSpec = escapeRegExp(specText.trim());
   return scopes.some(scope => {
     if (explicitSalesUnitPattern.test(scope)) return true;
@@ -337,14 +526,22 @@ function evaluateUnitGrounding(
   singleItem: boolean,
   otherMentions: readonly string[] = [],
   qualifiedSelfMentions: readonly string[] = [],
+  customerMentions: readonly string[] = [],
+  otherCustomerMentions: readonly string[] = [],
 ) {
-  const matchedScopes = matchingProductClauses(rawSource, productMentions, otherMentions, qualifiedSelfMentions);
+  const matchedScopes = matchingProductClauses(
+    rawSource, productMentions, otherMentions, qualifiedSelfMentions, customerMentions, otherCustomerMentions,
+  );
   const unitKey = catalogKey(item.unit);
   const priorUnitValid = Boolean(previous && item.unit === previous.unit && !isUngroundedUnitMismatch(previous));
   const matchedUnits = unitKey ? extractScopeUnits(matchedScopes, specText, unitKey) : [];
+  const allKnownTerms = [...new Set([...productMentions, ...otherMentions].map(catalogKey).filter(Boolean))];
   const scopeUnits = !unitKey ? []
     : matchedUnits.length ? matchedUnits
-      : singleItem ? extractScopeUnits([rawSource], specText, unitKey) : [];
+      : singleItem ? extractScopeUnits(
+        customerFallbackScopes(rawSource, customerMentions, otherCustomerMentions, allKnownTerms),
+        specText, unitKey,
+      ) : [];
   const literalUnitGrounded = !unitKey || priorUnitValid || scopeUnits.some(unit =>
     unit === unitKey || (weightUnitsSet.has(unit) && weightUnitsSet.has(unitKey)));
   const crossTierUnits = !unitKey || literalUnitGrounded
@@ -370,7 +567,8 @@ function evaluateUnitGrounding(
 
 function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined, source: string,
   catalog: readonly CatalogVariant[], mention: ReturnType<typeof pinyinMentions>, rawSource: string, singleItem: boolean,
-  otherMentions: readonly string[] = []) {
+  otherMentions: readonly string[] = [], customerMentions: readonly string[] = [],
+  otherCustomerMentions: readonly string[] = []) {
   const brand = catalogKey(item.brand);
   const specification = catalogKey(normalizeCatalogSpec(item.specification));
   const productName = catalogKey(item.product);
@@ -445,9 +643,13 @@ function groundedCatalogDetails(item: ItemInput, previous: ItemInput | undefined
   const unitKey = catalogKey(item.unit);
   const { unitGrounded, groundedUnits, effectiveUnit } = evaluateUnitGrounding(
     item, previous, rawSource, productMentions, nextSpecification, singleItem, otherMentions, qualifiedSelfMentions,
+    customerMentions, otherCustomerMentions,
   );
   const omittedSpokenUnit = !unitKey && (!(previous?.product.trim()) || item.unit !== previous.unit)
-    && sourceMentionsExplicitUnit(rawSource, productMentions, nextSpecification, singleItem, otherMentions, qualifiedSelfMentions);
+    && sourceMentionsExplicitUnit(
+      rawSource, productMentions, nextSpecification, singleItem, otherMentions, qualifiedSelfMentions,
+      customerMentions, otherCustomerMentions,
+    );
   return {
     item: { ...item, product, brand: hasBrand ? item.brand : '', specification: hasSpec ? nextSpecification : '', unit: effectiveUnit },
     unitGrounded, groundedUnits, omittedSpokenUnit, spokenProduct, spokenBrandProduct,
@@ -465,6 +667,49 @@ function isPurePriceReply(sourceText: string | undefined, price: string): boolea
   const rest = (normalized.slice(0, numbers[0].start) + normalized.slice(numbers[0].end))
     .replace(/[\s,，。.;；!！?？:：¥￥元块]/g, '');
   return rest.length === 0;
+}
+
+function isSameDraftCustomer(a: CustomerDraft, b: CustomerDraft): boolean {
+  return a === b || a.id === b.id
+    || Boolean(a.partyId && b.partyId && a.partyId === b.partyId)
+    || Boolean(!a.partyId && !b.partyId && catalogKey(a.customer) && catalogKey(a.customer) === catalogKey(b.customer));
+}
+
+function collectCustomerMentions(
+  customer: CustomerDraft,
+  previousCustomer: string | undefined,
+  directory: Awaited<ReturnType<typeof readDirectory>> | undefined,
+): string[] {
+  const partyName = customer.partyId
+    ? directory?.customers.find(entry => entry.id === customer.partyId)?.name ?? ''
+    : '';
+  const aliases = customer.partyId
+    ? directory?.aliases.filter(alias => alias.customerId === customer.partyId).map(alias => alias.alias) ?? []
+    : [];
+  return [...new Set([customer.customer, previousCustomer ?? '', partyName, ...aliases]
+    .map(term => term.trim()).filter(Boolean))];
+}
+
+function collectOtherCustomerMentions(
+  customer: CustomerDraft,
+  selfMentions: readonly string[],
+  draftCustomers: readonly CustomerDraft[],
+  previously: ReadonlyMap<string, { readonly customer: string }>,
+  directory: Awaited<ReturnType<typeof readDirectory>> | undefined,
+): string[] {
+  const selfKeys = new Set(selfMentions.map(catalogKey).filter(Boolean));
+  return [...new Set(
+    draftCustomers
+      .filter(other => !isSameDraftCustomer(customer, other))
+      .flatMap(other => {
+        const previousNames = other.items.map(line => previously.get(line.id)?.customer ?? '');
+        return [
+          ...collectCustomerMentions(other, undefined, directory),
+          ...previousNames.map(term => term.trim()).filter(Boolean),
+        ];
+      })
+      .filter(term => !selfKeys.has(catalogKey(term))),
+  )];
 }
 
 export async function applyCatalogToDraft(client: PoolClient, accountId: string, draft: TripDraft, before: TripDraft,
@@ -528,13 +773,18 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
         });
       for (const { customer, item, index } of freshTextPriced) {
         const incomingPrice = nullablePrice(item.price)!;
-        const previous = previously.get(item.id)?.item;
+        const previousEntry = previously.get(item.id);
+        const previous = previousEntry?.item;
         const spokenProd = noCatalogMention(catalogKey(item.product));
         const selfMentions = [item.product, spokenProd ?? '', previous?.product ?? ''].filter(Boolean);
         const qualifiedSelf = item.brand && item.product ? [`${item.brand}${item.product}`, `${item.brand} ${item.product}`] : [];
+        const customerMentions = collectCustomerMentions(customer, previousEntry?.customer, directory);
+        const otherCustomerMentions = collectOtherCustomerMentions(
+          customer, customerMentions, draft.customers, previously, directory,
+        );
         const { unitGrounded, groundedUnits } = evaluateUnitGrounding(
           item, previous, rawNormalized, selfMentions, normalizeCatalogSpec(item.specification),
-          singleNoCatalogItem, peerTermsFor(item), qualifiedSelf,
+          singleNoCatalogItem, peerTermsFor(item), qualifiedSelf, customerMentions, otherCustomerMentions,
         );
         const baseQuote = quoteByItem.get(item);
         const quote = baseQuote && unitGrounded && groundedUnits.length
@@ -607,8 +857,17 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
     const otherMentions = changedItems.has(item)
       ? changed.filter(row => row.item !== item).flatMap(row => changedMentions.get(row.item) ?? [])
       : [];
+    const customerMentions = changedItems.has(item)
+      ? collectCustomerMentions(customer, previous?.customer, directory)
+      : [];
+    const otherCustomerMentions = changedItems.has(item)
+      ? collectOtherCustomerMentions(customer, customerMentions, draft.customers, previously, directory)
+      : [];
     const grounded = normalizedSource !== undefined && rawNormalizedSource !== undefined && mention && changedItems.has(item)
-      ? groundedCatalogDetails(item, previous?.item, normalizedSource, variants, mention, rawNormalizedSource, singleChangedItem, otherMentions)
+      ? groundedCatalogDetails(
+        item, previous?.item, normalizedSource, variants, mention, rawNormalizedSource, singleChangedItem,
+        otherMentions, customerMentions, otherCustomerMentions,
+      )
       : { item, unitGrounded: true, groundedUnits: [] as string[], omittedSpokenUnit: false, spokenProduct: undefined, spokenBrandProduct: undefined };
     const input = grounded.item;
     const strippedDetail = changedItems.has(item) && (input.product !== item.product

@@ -2021,3 +2021,78 @@ test('7.4-fix R7-P1-1 AgentRuntime omits unit confirmation receipt in mixed turn
   });
   assert.equal(preview3.totalCents, 5800);
 });
+
+test('7.4-fix R8-P0-4 AgentRuntime keeps unit_mismatch blocked on negated 把3件改成3袋 follow-up', { timeout: 30_000 }, async t => {
+  const stores = await isolatedDatabase(t);
+  const accountId = await login(stores, 'a');
+  const catalogStore = new CatalogStore(stores.db);
+  await catalogStore.importCsv('dev:a', exportCatalogCsv([
+    {
+      productCode: 'R8D1', variantCode: '1', category: '冻品', product: '春卷', brand: '',
+      packaging: '500g', flavorOrGrade: null, specification: '500g', unit: '袋',
+      priceCents: 600, status: 'active', aliases: [],
+    },
+  ]));
+
+  const agentModel = async messages => {
+    if (messages.at(-1)?.role === 'tool') {
+      return { role: 'assistant', content: '已核对春卷单位。', tool_calls: [] };
+    }
+    const payload = JSON.parse(messages.at(-1).content);
+    const userMsg = String(payload.text || '');
+    const operations = userMsg.includes('不要把')
+      ? [{ action: 'update', target: 1, unit: '袋' }]
+      : [{ action: 'add', customer: '甲店', product: '春卷', brand: '', specification: '500g', quantity: '3', unit: '袋' }];
+    return {
+      role: 'assistant',
+      content: null,
+      tool_calls: [{
+        id: `tc-r8-p0-4-${randomUUID()}`,
+        type: 'function',
+        function: {
+          name: 'edit_draft',
+          arguments: JSON.stringify({ operations }),
+        },
+      }],
+    };
+  };
+  const intentModel = async () => ({ draft: true, preview: false, query: false, answering: false });
+  const runtime = new AgentRuntime(stores.pool, stores.trips, new TextOrders(stores.pool), agentModel, intentModel);
+  const submitAndWait = async text => {
+    const current = (await stores.trips.workspace(accountId)).draft;
+    const { turnId } = await runtime.submit(accountId, readTurnInput({
+      draftId: current.id, revision: current.revision, requestId: randomUUID(), text,
+    }), async () => {});
+    let turn;
+    for (let i = 0; i < 200; i++) {
+      turn = (await runtime.store.conversation(accountId)).turns.find(candidate => candidate.id === turnId);
+      if (turn && turn.status !== 'running') break;
+      await pause(25);
+    }
+    const draft = (await stores.trips.workspace(accountId)).draft;
+    return { draft, turn };
+  };
+
+  // 1. 首轮：「甲店春卷500g 3件」，模型吐 3 袋 -> 拦截 unit_mismatch、price: null
+  const turn1 = await submitAndWait('甲店春卷500g 3件');
+  const c1 = turn1.draft.customers.find(entry => entry.customer === '甲店');
+  const r1 = c1.items.find(item => item.product === '春卷');
+  assert.deepEqual([r1.quantity, r1.unit, r1.price, r1.catalogStatus], ['3', '袋', null, 'unit_mismatch']);
+  const revAfterTurn1 = turn1.draft.revision;
+
+  // 2. 次轮：「春卷不要把3件改成3袋，继续按件算」，模型重传 unit: '袋'
+  //    -> 保持 unit_mismatch、price: null、修订号不变、预览 0 分、绝不输出「确认单位：袋」
+  const turn2 = await submitAndWait('春卷不要把3件改成3袋，继续按件算');
+  assert.equal(turn2.turn.status, 'completed');
+  assert.equal(turn2.draft.revision, revAfterTurn1, '被否定改单目标拦截且无实质改动时修订号不变');
+  const c2 = turn2.draft.customers.find(entry => entry.id === c1.id);
+  const r2 = c2.items.find(item => item.id === r1.id);
+  assert.deepEqual([r2.quantity, r2.unit, r2.price, r2.priceSource, r2.catalogStatus],
+    ['3', '袋', null, null, 'unit_mismatch']);
+  assert.match(r2.priceHint, /原话未提到该计价单位/);
+  assert.equal(JSON.stringify(turn2.turn.events).includes('确认单位：袋'), false, '绝不输出确认单位：袋');
+  const preview2 = await stores.trips.preview(accountId, {
+    draftId: turn2.draft.id, revision: turn2.draft.revision, requestId: randomUUID(),
+  });
+  assert.equal(preview2.totalCents, 0);
+});

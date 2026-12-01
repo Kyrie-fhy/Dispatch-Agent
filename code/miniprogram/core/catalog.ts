@@ -782,7 +782,13 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   const priceLabelConnector = '\\s*(?:是|算|定|报价|改成|改为|改到|调到|为)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*';
   const priceLabelEnd = `${priceLabelConnector}$`;
   const unitPriceSuffix = '(?:\\s*的?\\s*(?:单价|价格|价钱|价))?';
-  const leadingUnit = new RegExp(`每\\s*(${measures})${unitPriceSuffix}${priceLabelEnd}`);
+  const prepositionUnitSuffix = '(?:\\s*(?:的?\\s*(?:单价|价格|价钱|价)|来?(?:计价|计算|收费|定价|报价|算|卖|收)))?';
+  const leadingUnit = new RegExp(
+    `(?:每\\s*(${measures})${unitPriceSuffix}|(?:(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?)按|(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?|[可所])以)\\s*(?:每\\s*)?(${measures})${prepositionUnitSuffix})${priceLabelEnd}`,
+  );
+  const negatedQuote = new RegExp(
+    `(?:(?:不是|并非)${priceLabelEnd}|(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?(?:[按以]\\s*(?:每\\s*)?(?:${measures})${prepositionUnitSuffix}|每\\s*(?:${measures})${unitPriceSuffix}|按)${priceLabelEnd})`,
+  );
   const trailingUnit = new RegExp(
     `^\\s*(?:元|块)?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})${unitPriceSuffix}${priceLabelConnector}[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
   );
@@ -815,7 +821,8 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     if (!Number.isSafeInteger(cents) || cents <= 0) continue;
     const before = source.slice(0, token.start);
     const local = before.split(boundary).pop() ?? '';
-    const preUnit = local.match(leadingUnit)?.[1];
+    const leadingMatch = local.match(leadingUnit);
+    const preUnit = leadingMatch?.[1] ?? leadingMatch?.[2];
     const perUnit = after.match(trailingUnit)?.[1];
     const hasPriceLabel = priceLabel.test(local);
     if (!preUnit && !perUnit && !hasPriceLabel && (totalLabel.test(local) || totalWithQuantityLabel.test(local))) continue;
@@ -827,7 +834,7 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const currencyWord = /元/.test(quoted) || (/块/.test(quoted) && !unitIsKuai);
     const marked = currencyWord || /[¥￥]\s*$/.test(local) || preUnit || hasPriceLabel;
     if (!marked && !perUnit) continue;
-    if (/(?:不是|不要按|别按)\s*[¥￥]?\s*$/.test(local)) continue;
+    if (negatedQuote.test(local)) continue;
 
     const segment = local || (before.slice(0, -1).split(boundary).pop() ?? '');
     const localAfter = after.split(boundary)[0];

@@ -1300,3 +1300,42 @@ test('7.4-fix R7-P0-2 rejects colloquial combined-total phrases while keeping ex
     assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价应正常放行: ${source}`);
   }
 });
+
+test('7.4-fix R7-P0-3 recognizes preposition leading unit pricing (按/以+单位+计价/算/收费) and blocks negated quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  const dumplingBox = { products: ['荠菜饺'], customers: ['甲店'], unit: '盒' };
+
+  // 1. 反向拦截（异单位行）：按/以 + 异单位 + 计价/算/收费/报价 不得穿透袋装行
+  for (const source of [
+    '甲店春卷500g 2袋，按套计价60元',
+    '甲店春卷500g 2袋，按套算60元',
+    '甲店春卷500g 2袋，按箱计价：60元',
+    '甲店春卷500g 2袋，以件收费约60元',
+    '甲店春卷500g 2袋，按每套报价60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `异单位介词计价不得放行给袋装行: ${source}`);
+  }
+
+  // 2. 正向放行（同单位行）与既有「按六块」不误伤
+  for (const [source, row, expected] of [
+    ['甲店礼盒2套，按套计价60元', giftSet, [6000]],
+    ['甲店礼盒2套，按套算60元', giftSet, [6000]],
+    ['甲店礼盒2套，以套收费约60元', giftSet, [6000]],
+    ['甲店礼盒2套，按每套报价60元', giftSet, [6000]],
+    ['甲店春卷2袋，按袋计价8元', springRollBag, [800]],
+    ['甲店荠菜饺2盒按六块', dumplingBox, [600]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), expected, `同单位介词计价应正常放行: ${source}`);
+  }
+
+  // 3. 否定报价拦截：不要按套计价 / 不按套算 / 别以套收费 一律拦截
+  for (const source of [
+    '甲店礼盒2套，不要按套计价60元',
+    '甲店礼盒2套，不按套算60元',
+    '甲店礼盒2套，别以套收费60元',
+    '甲店礼盒2套，不要按60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), [], `否定报价不得放行: ${source}`);
+  }
+});

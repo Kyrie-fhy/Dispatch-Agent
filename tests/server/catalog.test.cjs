@@ -3475,3 +3475,26 @@ test('7.4-fix R7-P0-2 blocks colloquial combined-total quotes on both catalog an
     assert.equal(Boolean(posRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false, label);
   }
 });
+
+test('7.4-fix R7-P0-3 blocks cross-unit preposition quote (按套计价60元) and keeps same-unit gift quote', async () => {
+  const springRollCatalog = variants([
+    ['R7C1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 反向拦截：春卷 ¥6/袋，「甲店春卷500g 2袋，按套计价60元」模型吐 2袋 × ¥60 -> 清空非法报价并回落 ¥6.00，预览 1200 分
+  const negDraft = draftWith(item('春卷', { id: 'r7-p0-3-neg', specification: '500g', unit: '袋', quantity: '2', price: '60' }));
+  const negRes = await applyCatalogToDraft(client, 'account', negDraft, draftWith(), springRollCatalog, '甲店春卷500g 2袋，按套计价60元');
+  const [negRow] = state(negDraft);
+  assert.deepEqual([negRow.unit, negRow.price, negRow.priceSource, negRow.catalogStatus], ['袋', '6.00', 'catalog', 'active']);
+  assert.ok(negRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'));
+  assert.equal(previewTrip(negDraft, true).totalCents, 1200);
+
+  // 正向对照：同单位礼盒「甲店礼盒2套，按套计价60元」-> 保留 spoken ¥60，预览 12000 分
+  const posDraft = draftWith(item('礼盒', { id: 'r7-p0-3-pos', unit: '套', quantity: '2', price: '60' }));
+  const posRes = await applyCatalogToDraft(client, 'account', posDraft, draftWith(), springRollCatalog, '甲店礼盒2套，按套计价60元');
+  const [posRow] = state(posDraft);
+  assert.deepEqual([posRow.unit, posRow.price, posRow.priceSource], ['套', '60', 'spoken']);
+  assert.equal(previewTrip(posDraft, true).totalCents, 12000);
+  assert.equal(Boolean(posRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
+});

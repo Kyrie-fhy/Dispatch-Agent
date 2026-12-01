@@ -7439,3 +7439,106 @@ test('7.4-4 collapses both legacy and new generic update replies in agent and hi
   assert.equal(history.data.tripTurns[1].reply, '', '历史页同步折叠新回合「订单本已更新。」');
   assert.equal(history.data.tripTurns[2].reply, '订单本没有变化。', '非泛化更新摘要保留正常显示');
 });
+
+test('7.4-fix R1-P1 refuses to blindly pick first duplicate same-name party on customer_already_exists in both price edit sheet and quick drawer', async t => {
+  const makeDraft = () => {
+    const draft = order();
+    draft.customers = [{
+      id: 'c-dup', customer: '宏伟', partyId: null,
+      items: [
+        { id: 'l-edit', product: '水饺', brand: '', specification: '', unit: '箱', quantity: '1', price: '190.00', priceSource: 'catalog' },
+        { id: 'l-pending', product: '鱼豆腐', brand: '', specification: '', unit: '件', quantity: '2', price: null, priceSource: null },
+      ],
+    }];
+    return draft;
+  };
+  let current = makeDraft();
+  let serverCustomers = [{ id: 'p-hw-1', name: '宏伟' }, { id: 'p-hw-2', name: ' 宏伟 ' }];
+  const choiceCalls = [];
+  const priceCalls = [];
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(current);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({
+        draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [], aliases: [], mentions: [], prices: [], catalogPrices: [],
+      });
+      return true;
+    }
+    if (request.path === '/customers' && request.method === 'POST') {
+      request.ok({ error: 'customer_already_exists', message: '客户名称已存在' }, 409);
+      return true;
+    }
+    if (request.path === '/customers' && request.method === 'GET') {
+      request.ok({ customers: serverCustomers });
+      return true;
+    }
+    if (request.path === `/drafts/${current.id}` && request.method === 'PUT') {
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    if (request.path === '/agent/customer-choice') {
+      choiceCalls.push(request.data);
+      current = {
+        ...current, revision: current.revision + 1,
+        customers: current.customers.map(c => c.id === request.data.draftCustomerId ? { ...c, partyId: request.data.customerId } : c),
+      };
+      setDraft(current);
+      request.ok({ revision: current.revision, remembered: false, priceUpdates: [] });
+      return true;
+    }
+    if (request.path === '/agent/customer-price' || /^\/customers\/[^/]+\/prices$/.test(request.path)) {
+      priceCalls.push({ path: request.path, data: request.data });
+      request.ok({ revision: current.revision + 1, price: { id: 'rp-1' } });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+
+  // 1a. 存在 2 个同名熟客时，改单价弹窗绝不盲选第一条，展示手动关联提示
+  page.openPriceEditSheet(tap({ line: 'l-edit', customer: 'c-dup' }));
+  page.editPriceModalInput({ detail: { value: '175' } });
+  await page.savePriceEditSheet();
+  assert.deepEqual(choiceCalls, [], '存在多个同名熟客时改单价弹窗不得盲绑第一条');
+  assert.deepEqual(priceCalls, [], '存在多个同名熟客时改单价弹窗不得写入熟客价');
+  assert.match(page.data.priceEditSheet.error, /存在多个同名熟客.*关联熟客/);
+  page.closePriceEditSheet();
+
+  // 1b. 存在 2 个同名熟客时，待填价速填条同样不盲选第一条，保持未绑定并提示手动关联
+  page.openPriceDrawer(tap({ line: 'l-pending' }));
+  page.selectPriceDrawerRow(tap({ line: 'l-pending' }));
+  page.editPriceDrawerPrice({ ...tap({ line: 'l-pending' }), detail: { value: '168' } });
+  await page.savePriceDrawer();
+  assert.deepEqual(choiceCalls, [], '存在多个同名熟客时速填条不得盲绑第一条');
+  assert.deepEqual(priceCalls, [], '存在多个同名熟客时速填条不得写入熟客价');
+  assert.equal(current.customers[0].partyId, null);
+  assert.match(page.data.priceDrawerError, /存在多个同名熟客.*关联熟客/);
+
+  // 2. 仅有 1 个同名熟客时，改单价弹窗与速填条均正常自动绑定
+  serverCustomers = [{ id: 'p-hw-only', name: '宏伟' }];
+  page.openPriceEditSheet(tap({ line: 'l-edit', customer: 'c-dup' }));
+  page.editPriceModalInput({ detail: { value: '172' } });
+  await page.savePriceEditSheet();
+  assert.equal(choiceCalls.length, 1);
+  assert.equal(choiceCalls[0].customerId, 'p-hw-only');
+  assert.equal(priceCalls.length, 1);
+  assert.equal(priceCalls[0].path, '/agent/customer-price');
+
+  // 速填条在仅有 1 个同名熟客（未关联草稿）下也能正常自动绑定并记住熟客价
+  current = makeDraft();
+  setDraft(current);
+  await page.onShow();
+  page.openPriceDrawer(tap({ line: 'l-pending' }));
+  page.selectPriceDrawerRow(tap({ line: 'l-pending' }));
+  page.editPriceDrawerPrice({ ...tap({ line: 'l-pending' }), detail: { value: '166' } });
+  await page.savePriceDrawer();
+  assert.equal(choiceCalls.length, 2);
+  assert.equal(choiceCalls[1].customerId, 'p-hw-only');
+  assert.equal(priceCalls.at(-1).path, '/customers/p-hw-only/prices');
+});

@@ -128,6 +128,29 @@ function sameName(left: string, right: string): boolean {
   return clean(left) === clean(right);
 }
 
+const AMBIGUOUS_SAME_NAME_MESSAGE = '存在多个同名熟客，请先在门店抬头点「关联熟客」手动指定';
+
+async function resolveOrCreatePartyId(
+  directory: { customers: { id: string; name: string }[]; aliases: CustomerAlias[] },
+  customerName: string,
+  token: string,
+): Promise<string> {
+  const resolved = resolveCustomerMention(directory, customerName);
+  if (resolved.status === 'resolved') return resolved.customerId;
+  try {
+    const created = await workspaceRequest<{ customer: { id: string; name: string } }>('POST', '/customers',
+      token, { requestId: newId(), name: customerName });
+    return created.customer.id;
+  } catch (error) {
+    if (!(error instanceof WorkspaceError) || error.code !== 'customer_already_exists') throw error;
+    const list = await workspaceRequest<{ customers: { id: string; name: string }[] }>('GET', '/customers', token);
+    const matches = list.customers.filter(customer => sameName(customer.name, customerName));
+    if (matches.length === 1) return matches[0].id;
+    if (matches.length > 1) throw new Error(AMBIGUOUS_SAME_NAME_MESSAGE);
+    throw error;
+  }
+}
+
 function normalizeSimilarCustomerName(value: string): string {
   return value.replace(/[,，.。()（）\s]/g, '').toLowerCase();
 }
@@ -1675,26 +1698,11 @@ Page({
     return this.run(async () => {
       try {
         if (createAndRemember) {
-          let customerId: string;
-          const resolved = resolveCustomerMention(
+          const customerId = await resolveOrCreatePartyId(
             { customers: this.memory?.customers ?? [], aliases: this.memory?.aliases ?? [] },
             sheet.customerName,
+            token,
           );
-          if (resolved.status === 'resolved') {
-            customerId = resolved.customerId;
-          } else {
-            try {
-              const created = await workspaceRequest<{ customer: { id: string; name: string } }>('POST', '/customers',
-                token, { requestId: newId(), name: sheet.customerName });
-              customerId = created.customer.id;
-            } catch (error) {
-              if (!(error instanceof WorkspaceError) || error.code !== 'customer_already_exists') throw error;
-              const list = await workspaceRequest<{ customers: { id: string; name: string }[] }>('GET', '/customers', token);
-              const existing = list.customers.find(customer => sameName(customer.name, sheet.customerName));
-              if (!existing) throw error;
-              customerId = existing.id;
-            }
-          }
           const choice = await this.request<ChoiceResult>('/agent/customer-choice', {
             draftId: draft.id, revision: sheet.openedRevision, draftCustomerId: sheet.draftCustomerId,
             choice: 'existing', customerId, remember: false });
@@ -3007,26 +3015,11 @@ Page({
           }
           const token = agentSession.token;
           if (!token) return null;
-          let customerId: string;
-          const resolved = resolveCustomerMention(
+          const customerId = await resolveOrCreatePartyId(
             { customers: this.memory?.customers ?? [], aliases: this.memory?.aliases ?? [] },
             row.customerName,
+            token,
           );
-          if (resolved.status === 'resolved') {
-            customerId = resolved.customerId;
-          } else {
-            try {
-              const created = await workspaceRequest<{ customer: { id: string; name: string } }>('POST', '/customers',
-                token, { requestId: newId(), name: row.customerName });
-              customerId = created.customer.id;
-            } catch (error) {
-              if (!(error instanceof WorkspaceError) || error.code !== 'customer_already_exists') throw error;
-              const list = await workspaceRequest<{ customers: { id: string; name: string }[] }>('GET', '/customers', token);
-              const existing = list.customers.find(customer => sameName(customer.name, row.customerName));
-              if (!existing) throw error;
-              customerId = existing.id;
-            }
-          }
           if (currentDraft && currentCustomer && typeof currentCustomer.partyId !== 'string') {
             await this.request<ChoiceResult>('/agent/customer-choice', {
               draftId: currentDraft.id, revision: currentDraft.revision, draftCustomerId: row.draftCustomerId,
@@ -3038,12 +3031,14 @@ Page({
           resolvedParties.set(row.draftCustomerId, customerId);
           return customerId;
         };
+        let ambiguousMessage = '';
         for (const row of rememberRows) {
           let partyId: string | null = null;
           try {
             partyId = await ensurePartyId(row);
           } catch (error) {
             if (error instanceof WorkspaceError && (error.status === 401 || (error.status === 403 && error.code === 'account_disabled'))) throw error;
+            if (errorMessage(error) === AMBIGUOUS_SAME_NAME_MESSAGE) ambiguousMessage = AMBIGUOUS_SAME_NAME_MESSAGE;
             failedCustomers.add(row.draftCustomerId);
             failed += 1;
             continue;
@@ -3080,7 +3075,9 @@ Page({
             quickPriceActionLabel: '下一项' });
         }
         if (failed > 0) {
-          this.setData({ priceDrawerError: `单价已保存到本单，但有 ${failed} 项熟客价记住失败` });
+          this.setData({ priceDrawerError: ambiguousMessage
+            ? `单价已保存到本单，但有 ${failed} 项熟客价未记住：${ambiguousMessage}`
+            : `单价已保存到本单，但有 ${failed} 项熟客价记住失败` });
           this.notify(`熟客价有 ${failed} 项没记住`);
         } else if (remembered > 0) {
           if (typeof wx.showToast === 'function') wx.showToast({ title: `已保存并记住 ${remembered} 项熟客价`, icon: 'success' });

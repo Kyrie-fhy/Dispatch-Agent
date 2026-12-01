@@ -37,6 +37,23 @@ function missingTrip(): HttpError {
   return new HttpError(404, 'trip_not_found', '未找到正式送货单');
 }
 
+function checkDuplicateUnboundCustomers(
+  customers: readonly { customer: string }[],
+  choices: readonly (Party | null)[],
+): void {
+  const unboundNames = new Set<string>();
+  for (let index = 0; index < customers.length; index++) {
+    if (choices[index] !== null) continue;
+    const name = customers[index].customer.trim();
+    const key = normalizeMemoryText(name);
+    if (!key) continue;
+    if (unboundNames.has(key)) {
+      throw new HttpError(400, 'invalid_draft', `本趟有两张同名未关联客户（${name}），请先合并到同一门店或区分店名后再预览`);
+    }
+    unboundNames.add(key);
+  }
+}
+
 export class TripStore {
   constructor(private readonly pool: Pool) {}
 
@@ -116,6 +133,7 @@ export class TripStore {
         const message = error instanceof Error ? error.message : '请检查本趟订单内容';
         throw new HttpError(400, 'invalid_draft', message);
       }
+      checkDuplicateUnboundCustomers(summary.customers, choices);
       const preview = { previewId: randomUUID(), draftId, revision, ...summary, choices };
       await client.query(`
         INSERT INTO dispatch.trip_previews (account_id, id, draft_id, draft_revision, preview)
@@ -158,6 +176,7 @@ export class TripStore {
 
   private async createTrip(client: PoolClient, accountId: string, preview: TripPreview): Promise<void> {
     const { draftId, previewId, customers, totalCents } = preview;
+    checkDuplicateUnboundCustomers(customers, preview.choices);
     const statuses = statusesFor(customers, 'pending');
     await client.query(`
       INSERT INTO dispatch.trips (account_id, id, source_preview_id, statuses)

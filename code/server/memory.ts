@@ -11,7 +11,7 @@ import { checkDraft } from './agent/store';
 import { clearCatalogIdentity, itemIdentityChanged, readSaveDraft } from './draft-input';
 import { HttpError } from './http-error';
 import { readCommand, readId, readPreviewInput, uuidPattern, validSheetKey } from './request-input';
-import { catalogPriceUpdate, loadCatalog, suggestCatalogChoices, summarizeCatalog, type CatalogPriceUpdate } from './catalog';
+import { catalogPriceUpdate, isUngroundedUnitMismatch, loadCatalog, suggestCatalogChoices, summarizeCatalog, type CatalogPriceUpdate } from './catalog';
 import { catalogKey, customerPriceKey, disambiguateCatalogMatch, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { sameOrSimilarProduct } from './text-orders';
 import { mergePendingConflicts, mergeSourceMaterialIds, type CustomerDraft } from '../miniprogram/core/trips';
@@ -606,8 +606,9 @@ export class MemoryStore {
         const customerPrices = choice === 'existing' ? await readCustomerPrices(client, accountId, [input.customerId!]) : [];
         pricedCustomer.items = pricedCustomer.items.map(item => {
           let updated = item;
-          if (choice === 'existing' && (item.priceSource === 'catalog' || item.priceSource === 'customer_history'
-            || item.priceSource === 'customer_price' || (!item.price && !item.priceSource))) {
+          if (choice === 'existing' && !isUngroundedUnitMismatch(item)
+            && (item.priceSource === 'catalog' || item.priceSource === 'customer_history'
+              || item.priceSource === 'customer_price' || (!item.price && !item.priceSource))) {
             const match = disambiguateCatalogMatch(item, matchCatalogItem(item, catalog), input.customerId, sales, customerPrices);
             const next = resolveCatalogAutoPrice(item, match, input.customerId, sales, customerPrices);
             if (item.catalogVariantId || next.priceSource === 'customer_price'

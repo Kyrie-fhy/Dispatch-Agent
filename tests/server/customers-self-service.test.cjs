@@ -412,3 +412,35 @@ test('7.4-3 end-to-end two-round retest automatically recognizes Hongwei(3) and 
       await api.stop();
     }
   });
+
+test('7.4-fix R1-P1 rejects duplicate unbound same-name customers in one trip preview without creating duplicate parties',
+  { timeout: 60_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    const api = await start(db);
+    try {
+      const token = await login(api, 'a');
+      const post = (path, fields) => api.request(path, { method: 'POST', token, body: command(fields) });
+      const initial = await read(api, token);
+      const draft = await saveCustomers(api, token, initial, [
+        { id: 'dup-1', customer: '宏伟', partyId: null, items: [item('水饺', '80', { unit: '箱' })] },
+        { id: 'dup-2', customer: ' 宏伟 ', partyId: null, items: [item('鱼丸', '90', { unit: '箱' })] },
+      ]);
+      const rejected = expect(await post('/v1/trips/preview', { draftId: draft.id, revision: draft.revision }), 400, 'invalid_draft');
+      assert.match(rejected.message, /两张同名未关联客户/);
+      assert.deepEqual(expect(await api.request(customersPath, { token }), 200).customers, []);
+
+      // 区分店名或合并为单店后可正常出单，且不会产生重名脏档案
+      const merged = await saveCustomers(api, token, draft, [
+        { id: 'dup-1', customer: '宏伟', partyId: null, items: [
+          item('水饺', '80', { unit: '箱' }),
+          item('鱼丸', '90', { unit: '箱' }),
+        ] },
+      ]);
+      const { preview } = expect(await post('/v1/trips/preview', { draftId: merged.id, revision: merged.revision }), 200);
+      expect(await post('/v1/trips/confirm', { previewId: preview.previewId }), 200);
+      const listed = expect(await api.request(customersPath, { token }), 200).customers;
+      assert.equal(listed.filter(c => c.name === '宏伟').length, 1);
+    } finally {
+      await api.stop();
+    }
+  });

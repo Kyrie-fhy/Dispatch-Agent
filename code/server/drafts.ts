@@ -5,7 +5,7 @@ import { resolveCustomerMention } from '../miniprogram/core/memory';
 import { nullablePrice } from '../miniprogram/core/orders';
 import { clipSourceTextExcerpt, CustomerDraft, emptyTrip, mergePendingConflicts, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
-import { loadCatalog } from './catalog';
+import { isUngroundedUnitMismatch, loadCatalog } from './catalog';
 import { setAccount, transaction } from './database';
 import { itemIdentityChanged, reconcileManualItem, SaveDraftInput } from './draft-input';
 import { businessSession, disabledAccount, lockAccountActivity, missingDraft, readAccount, readParties, readWorkspace, workspaceDraft, writeAccount } from './account-workspace';
@@ -255,6 +255,7 @@ export class DraftStore {
           return [{ customer, index, autoLinked: false }];
         }
         if (autoLinkedIds.has(customer.id) && item.product.trim()
+          && !isUngroundedUnitMismatch(item)
           && (item.priceSource === 'catalog' || item.priceSource === 'customer_history'
             || item.priceSource === 'customer_price'
             || (nullablePrice(item.price) === null && !item.priceSource))) {

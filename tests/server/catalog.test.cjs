@@ -1794,3 +1794,86 @@ test('7.4-2 grounds same-tier units, blocks cross-tier hallucinations, and prese
   assert.deepEqual([crossQuoted.row.unit, crossQuoted.row.price, crossQuoted.row.priceSource], ['箱', '88.00', 'catalog']);
   assert.ok(crossQuoted.result.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'));
 });
+
+test('7.4-fix R1-P0-1 scopes same-tier unit grounding to product clause and blocks quote-unit impersonation', async () => {
+  const catalog = variants([
+    ['S1', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['S2', '1', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '袋', '10', '在售', '已核实', ''],
+    ['S2', '2', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '箱', '88', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 1. 复现 A（跨行借单位）：「甲店春卷 1 件，鱼丸 2 包」，模型把春卷错吐为 1 袋 -> 春卷必须留空并标 unit_mismatch
+  const crossLineDraft = draftWith(
+    item('春卷', { id: 'l-roll', unit: '袋', quantity: '1' }),
+    item('鱼丸', { id: 'l-ball', unit: '包', quantity: '2' }),
+  );
+  await applyCatalogToDraft(client, 'account', crossLineDraft, draftWith(), catalog, '甲店春卷 1 件，鱼丸 2 包');
+  const [rollA, ballA] = state(crossLineDraft);
+  assert.deepEqual([rollA.price, rollA.priceSource, rollA.catalogStatus], [null, null, 'unit_mismatch'],
+    '春卷绝不能借鱼丸的「包」套袋价 ¥6');
+  assert.match(rollA.priceHint, /原话未提到该计价单位/);
+  assert.deepEqual([ballA.unit, ballA.price, ballA.priceSource, ballA.catalogStatus], ['袋', '10.00', 'catalog', 'active']);
+
+  // 2. 复现 B（报价单位冒充数量单位）：「甲店春卷 1 件，每包 6 元」/ 无逗号 / 「6元/包」/ 「每袋 6 元」均须留空待补
+  for (const source of [
+    '甲店春卷 1 件，每包 6 元',
+    '甲店春卷 1 件 每包 6 元',
+    '甲店春卷 1 件 6 元/包',
+    '甲店春卷 1 件，每袋 6 元',
+  ]) {
+    const quoteDraft = draftWith(item('春卷', { unit: '袋', quantity: '1', price: '6' }));
+    await applyCatalogToDraft(client, 'account', quoteDraft, draftWith(), catalog, source);
+    const [row] = state(quoteDraft);
+    assert.deepEqual([row.price, row.priceSource, row.catalogStatus], [null, null, 'unit_mismatch'], source);
+    assert.match(row.priceHint, /原话未提到该计价单位/, source);
+  }
+
+  // 3. 正向保留：单货品「甲店春卷 1 包」模型输出 1 袋 -> 唯一散件规格自动配袋价 ¥6
+  const singlePositive = draftWith(item('春卷', { unit: '袋', quantity: '1' }));
+  await applyCatalogToDraft(client, 'account', singlePositive, draftWith(), catalog, '甲店春卷 1 包');
+  const [rollPos] = state(singlePositive);
+  assert.deepEqual([rollPos.unit, rollPos.price, rollPos.priceSource, rollPos.catalogStatus],
+    ['袋', '6.00', 'catalog', 'active']);
+  assert.equal(rollPos.priceHint, '原报「包」已按「袋」匹配');
+
+  // 4. 正向保留：多货品「甲店春卷 1 包，鱼丸 2 箱」各自在本分句核验通过，不误伤
+  const multiPositive = draftWith(
+    item('春卷', { id: 'm-roll', unit: '袋', quantity: '1' }),
+    item('鱼丸', { id: 'm-ball', unit: '箱', quantity: '2' }),
+  );
+  await applyCatalogToDraft(client, 'account', multiPositive, draftWith(), catalog, '甲店春卷 1 包，鱼丸 2 箱');
+  const [mRoll, mBall] = state(multiPositive);
+  assert.deepEqual([mRoll.unit, mRoll.price, mRoll.priceSource, mRoll.catalogStatus], ['袋', '6.00', 'catalog', 'active']);
+  assert.deepEqual([mBall.unit, mBall.price, mBall.priceSource, mBall.catalogStatus], ['箱', '88.00', 'catalog', 'active']);
+});
+
+test('7.4-fix R1-P0-2 routes early-normalized model units through matchSynonymUnit using spoken unit', async () => {
+  const catalog = variants([
+    ['D1', '1', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['D1', '2', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '盒', '12', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 1. 库内同时存在「袋 ¥6」与「盒 ¥12」两条在售散件规格；原话报「1 个」，模型提前吐「1 袋」-> 必须拦截留空
+  const multiPiece = draftWith(item('鱼丸', { unit: '袋', quantity: '1' }));
+  await applyCatalogToDraft(client, 'account', multiPiece, draftWith(), catalog, '甲店鱼丸 1 个');
+  const [blocked] = state(multiPiece);
+  assert.deepEqual([blocked.unit, blocked.price, blocked.priceSource, blocked.catalogStatus],
+    ['个', null, null, 'unit_mismatch']);
+  assert.match(blocked.priceHint, /库内仅记/);
+
+  // 2. 分句出现多个不同同层原报单位且不含模型单位时，同样不得放行精确匹配
+  const multiSpoken = draftWith(item('鱼丸', { unit: '袋', quantity: '1' }));
+  await applyCatalogToDraft(client, 'account', multiSpoken, draftWith(), catalog, '甲店鱼丸 1 个 1 盒');
+  const [ambigSpoken] = state(multiSpoken);
+  assert.deepEqual([ambigSpoken.price, ambigSpoken.priceSource, ambigSpoken.catalogStatus], [null, null, 'unit_mismatch']);
+  assert.match(ambigSpoken.priceHint, /原话未提到该计价单位/);
+
+  // 3. 正向对照：原话明确说「甲店鱼丸 1 袋」且模型输出「1 袋」-> 正常精确命中 ¥6
+  const exactPiece = draftWith(item('鱼丸', { unit: '袋', quantity: '1' }));
+  await applyCatalogToDraft(client, 'account', exactPiece, draftWith(), catalog, '甲店鱼丸 1 袋');
+  const [matched] = state(exactPiece);
+  assert.deepEqual([matched.unit, matched.price, matched.priceSource, matched.catalogStatus],
+    ['袋', '6.00', 'catalog', 'active']);
+});

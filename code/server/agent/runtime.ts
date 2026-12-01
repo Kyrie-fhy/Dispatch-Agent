@@ -815,6 +815,10 @@ export class AgentRuntime {
     const reply = await this.complete(run, agentPrompt, { text: input.text, numbers, customers, pendingPrices: draft.pendingPrices,
       ...(run.justImportedFromImages.length ? { justImportedFromImages: run.justImportedFromImages } : {}),
       previous: run.previous ? { text: run.previous.payload.sourceText ?? run.previous.text, questions: run.previous.payload.questions } : null }, draftTools);
+    const mergedOperations: unknown[] = [];
+    const editQuestions: Question[] = [];
+    const askUserCalls: Question[][] = [];
+    let hasEditDraft = false;
     for (const call of reply.tool_calls ?? []) {
       const name = call?.function?.name;
       if (!draftTools.some(tool => tool === name) || typeof call.id !== 'string') invalidTool();
@@ -822,16 +826,24 @@ export class AgentRuntime {
       try { args = JSON.parse(call.function.arguments); } catch { invalidTool(); }
       if (!isObject(args)) invalidTool();
       if (name === 'edit_draft') {
-        await this.applyEdit(run, args.operations);
-        if (Array.isArray(args.questions) && args.questions.length) run.questions.push(...readQuestions(args));
+        if (!Array.isArray(args.operations) || !args.operations.length) invalidTool();
+        hasEditDraft = true;
+        mergedOperations.push(...args.operations);
+        if (Array.isArray(args.questions) && args.questions.length) editQuestions.push(...readQuestions(args));
       } else {
-        this.reserveTool(run);
-        const questions = readQuestions(args);
-        run.questions.push(...questions);
-        await this.store.append(key, 'tool', { name: 'ask_user', promptVersion: agentPromptVersion,
-          arguments: { questions: summarizeQuestions(questions) },
-          result: { outcome: 'questions', questionCount: questions.length } });
+        askUserCalls.push(readQuestions(args));
       }
+    }
+    if (hasEditDraft) {
+      await this.applyEdit(run, mergedOperations);
+      if (editQuestions.length) run.questions.push(...editQuestions);
+    }
+    for (const questions of askUserCalls) {
+      this.reserveTool(run);
+      run.questions.push(...questions);
+      await this.store.append(key, 'tool', { name: 'ask_user', promptVersion: agentPromptVersion,
+        arguments: { questions: summarizeQuestions(questions) },
+        result: { outcome: 'questions', questionCount: questions.length } });
     }
     if (!reply.tool_calls?.length) {
       run.questions.push({ customer: '', text: '请说清楚客户、货品和要录入或修改的内容。', options: [] });

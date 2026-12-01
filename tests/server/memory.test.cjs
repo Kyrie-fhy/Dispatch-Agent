@@ -1639,3 +1639,131 @@ test('7.4-fix R5-P1-1 AgentRuntime unlocks unit_mismatch on same-unit confirmati
   assert.equal(r3.catalogStatus === 'unit_mismatch', false);
   assert.equal(Boolean(r3.priceHint?.includes('原话未提到该计价单位')), false);
 });
+
+test('7.4-fix R6-P0-1 merges multiple edit_draft calls in one turn atomically for cross-spec quote pricing', { timeout: 30_000 }, async t => {
+  const stores = await isolatedDatabase(t);
+  const accountId = await login(stores, 'a');
+  const catalogStore = new CatalogStore(stores.db);
+  await catalogStore.importCsv('dev:a', exportCatalogCsv([
+    {
+      productCode: 'R6P1', variantCode: '1', category: '冻品', product: '春卷', brand: '',
+      packaging: '500g', flavorOrGrade: null, specification: '500g', unit: '袋',
+      priceCents: 600, status: 'active', aliases: [],
+    },
+    {
+      productCode: 'R6P1', variantCode: '2', category: '冻品', product: '春卷', brand: '',
+      packaging: '1kg', flavorOrGrade: null, specification: '1kg', unit: '袋',
+      priceCents: 1000, status: 'active', aliases: [],
+    },
+  ]));
+
+  const intentModel = async () => ({ draft: true, preview: false, query: false, answering: false });
+  const runTurn = async (text, toolCalls) => {
+    const agentModel = async messages => {
+      if (messages.at(-1)?.role === 'tool') {
+        return { role: 'assistant', content: '已整理本趟订单。', tool_calls: [] };
+      }
+      return { role: 'assistant', content: null, tool_calls: toolCalls };
+    };
+    const runtime = new AgentRuntime(stores.pool, stores.trips, new TextOrders(stores.pool), agentModel, intentModel);
+    const current = (await stores.trips.workspace(accountId)).draft;
+    const { turnId } = await runtime.submit(accountId, readTurnInput({
+      draftId: current.id, revision: current.revision, requestId: randomUUID(), text,
+    }), async () => {});
+    let turn;
+    for (let i = 0; i < 200; i++) {
+      turn = (await runtime.store.conversation(accountId)).turns.find(candidate => candidate.id === turnId);
+      if (turn && turn.status !== 'running') break;
+      await pause(25);
+    }
+    const draft = (await stores.trips.workspace(accountId)).draft;
+    return { draft, turn };
+  };
+
+  // 1. 反向拦截：单回合拆成两次 edit_draft，首次加 500g 误填 60，次次加 1kg 填 60 -> 合并后 500g 清空非法报价回落 ¥6，1kg 保留 spoken ¥60，预览 ¥126.00
+  const neg = await runTurn('甲店春卷500g 1袋，春卷1公斤 2袋，每袋60元', [
+    {
+      id: `tc-r6-p0-1-a-${randomUUID()}`,
+      type: 'function',
+      function: {
+        name: 'edit_draft',
+        arguments: JSON.stringify({
+          operations: [{ action: 'add', customer: '甲店', product: '春卷', brand: '', specification: '500g', quantity: '1', unit: '袋', price: '60' }],
+        }),
+      },
+    },
+    {
+      id: `tc-r6-p0-1-b-${randomUUID()}`,
+      type: 'function',
+      function: {
+        name: 'edit_draft',
+        arguments: JSON.stringify({
+          operations: [{ action: 'add', customer: '甲店', product: '春卷', brand: '', specification: '1kg', quantity: '2', unit: '袋', price: '60' }],
+        }),
+      },
+    },
+  ]);
+  assert.equal(neg.turn.status, 'completed');
+  const negCustomer = neg.draft.customers.find(entry => entry.customer === '甲店');
+  assert.ok(negCustomer, '应写入甲店');
+  const neg500 = negCustomer.items.find(item => item.specification === '500g');
+  const neg1kg = negCustomer.items.find(item => item.specification === '1kg');
+  assert.deepEqual([neg500.price, neg500.priceSource], ['6.00', 'catalog']);
+  assert.deepEqual([neg1kg.price, neg1kg.priceSource], ['60', 'spoken']);
+  const negPreview = await stores.trips.preview(accountId, {
+    draftId: neg.draft.id, revision: neg.draft.revision, requestId: randomUUID(),
+  });
+  assert.equal(negPreview.totalCents, 12600);
+
+  // 清空草稿，验证正向对照 + 同回合 edit_draft + ask_user 组合不丢追问
+  await stores.drafts.clear(accountId, neg.draft.id, { ...command(), revision: neg.draft.revision });
+
+  const pos = await runTurn('甲店春卷500g 1袋每袋8元，春卷1公斤 2袋每袋60元', [
+    {
+      id: `tc-r6-p0-1-c-${randomUUID()}`,
+      type: 'function',
+      function: {
+        name: 'edit_draft',
+        arguments: JSON.stringify({
+          operations: [{ action: 'add', customer: '甲店', product: '春卷', brand: '', specification: '500g', quantity: '1', unit: '袋', price: '8' }],
+        }),
+      },
+    },
+    {
+      id: `tc-r6-p0-1-d-${randomUUID()}`,
+      type: 'function',
+      function: {
+        name: 'edit_draft',
+        arguments: JSON.stringify({
+          operations: [{ action: 'add', customer: '甲店', product: '春卷', brand: '', specification: '1kg', quantity: '2', unit: '袋', price: '60' }],
+          questions: [{ customer: '甲店', text: '还需要加其他冷链品吗？', options: [] }],
+        }),
+      },
+    },
+    {
+      id: `tc-r6-p0-1-e-${randomUUID()}`,
+      type: 'function',
+      function: {
+        name: 'ask_user',
+        arguments: JSON.stringify({
+          questions: [{ customer: '甲店', text: '送货时间是明天上午吗？', options: [] }],
+        }),
+      },
+    },
+  ]);
+  assert.equal(pos.turn.status, 'completed');
+  const posCustomer = pos.draft.customers.find(entry => entry.customer === '甲店');
+  const pos500 = posCustomer.items.find(item => item.specification === '500g');
+  const pos1kg = posCustomer.items.find(item => item.specification === '1kg');
+  assert.deepEqual([pos500.price, pos500.priceSource], ['8', 'spoken']);
+  assert.deepEqual([pos1kg.price, pos1kg.priceSource], ['60', 'spoken']);
+  const posPreview = await stores.trips.preview(accountId, {
+    draftId: pos.draft.id, revision: pos.draft.revision, requestId: randomUUID(),
+  });
+  assert.equal(posPreview.totalCents, 12800);
+  const questionEvent = pos.turn.events.find(entry => entry.kind === 'questions');
+  assert.ok(questionEvent, '应输出追问事件');
+  const questionTexts = questionEvent.payload.questions.map(q => q.text);
+  assert.ok(questionTexts.includes('还需要加其他冷链品吗？'), 'edit_draft 附带追问不应丢失');
+  assert.ok(questionTexts.includes('送货时间是明天上午吗？'), 'ask_user 追问不应丢失');
+});

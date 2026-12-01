@@ -576,7 +576,12 @@ function stripNonQuantityUnitContexts(scope: string, specText: string, unitAlter
   return cleaned;
 }
 
-function extractScopeUnits(scopes: readonly string[], specText: string, unitKey: string): string[] {
+function extractScopeUnits(
+  scopes: readonly string[],
+  specText: string,
+  unitKey: string,
+  hasPrevious = false,
+): string[] {
   if (!scopes.length) return [];
   const customUnit = unitKey && !salesUnitsList.includes(unitKey as typeof salesUnitsList[number]) && !weightUnitsSet.has(unitKey)
     ? [unitKey] : [];
@@ -590,16 +595,30 @@ function extractScopeUnits(scopes: readonly string[], specText: string, unitKey:
     'gi',
   );
   const editPattern = (alternation: string) => new RegExp(
-    `(?:改成|改为|换成|换为|(?<!不要|别)按|单位(?:是|为|改成|改为|换成|换为)?)\\s*(${alternation})(?![a-z])`,
+    `(?:改成|改为|换成|换为|变更为|调整为|调成|(?<!不要|别)按|单位(?:是|为|改成|改为|换成|换为|变更为|调整为|调成)?)\\s*(${alternation})(?![a-z])`,
+    'gi',
+  );
+  const editTargetPattern = (alternation: string) => new RegExp(
+    `(?<!单价|价格|价钱|卖价|售价)(?:改成|改为|换成|换为|变更为|调整为|调成)\\s*(?:(?:数量|单位)\\s*(?:是|为)?)?\\s*(?:(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*)?(${alternation})(?![a-z])`,
     'gi',
   );
 
   const salesFound = new Set<string>();
   const weightFound = new Set<string>();
+  const targetSalesFound = new Set<string>();
+  const targetWeightFound = new Set<string>();
   const standaloneSales = new Set(salesTokens.map(catalogKey));
 
   for (const scope of scopes) {
     const cleaned = stripNonQuantityUnitContexts(scope, specText, allAlternation);
+    if (hasPrevious) {
+      for (const hit of cleaned.matchAll(editTargetPattern(salesAlternation))) {
+        if (hit[1]) targetSalesFound.add(catalogKey(hit[1]));
+      }
+      for (const hit of cleaned.matchAll(editTargetPattern(weightAlternation))) {
+        if (hit[1]) targetWeightFound.add(catalogKey(hit[1]));
+      }
+    }
     const key = catalogKey(cleaned);
     if (standaloneSales.has(key)) salesFound.add(key);
     else if (weightUnitsSet.has(key)) weightFound.add(key);
@@ -615,6 +634,15 @@ function extractScopeUnits(scopes: readonly string[], specText: string, unitKey:
     for (const hit of cleaned.matchAll(editPattern(weightAlternation))) {
       if (hit[1]) weightFound.add(catalogKey(hit[1]));
     }
+  }
+
+  // 改单同时提到旧单位与新单位（如「从 2 袋改成 1 件」「把 2 袋换成 1 件」）时，只以改单目标单位为准，严禁用被替换的旧单位放行跨层新报价。
+  if (hasPrevious && (targetSalesFound.size || targetWeightFound.size)) {
+    if (unitKey !== '块' && targetSalesFound.has('块') && targetSalesFound.size > 1) {
+      targetSalesFound.delete('块');
+    }
+    if (targetSalesFound.size && !weightUnitsSet.has(unitKey)) return [...targetSalesFound];
+    return [...new Set([...targetSalesFound, ...targetWeightFound])];
   }
 
   // 当分句已有其他售卖单位（如「1 包 6 块」「2 箱 80 块」）且当前计价单位非「块」时，把「块」识别为口语金额词而非计数单位。
@@ -666,7 +694,8 @@ function evaluateUnitGrounding(
     rawSource, productMentions, otherMentions, qualifiedSelfMentions, customerMentions, otherCustomerMentions, specScope,
   );
   const unitKey = catalogKey(item.unit);
-  const matchedUnits = unitKey ? extractScopeUnits(matchedScopes, specText, unitKey) : [];
+  const hasPrevious = Boolean(previous);
+  const matchedUnits = unitKey ? extractScopeUnits(matchedScopes, specText, unitKey, hasPrevious) : [];
   const allKnownTerms = [...new Set([...productMentions, ...otherMentions].map(catalogKey).filter(Boolean))];
   const fallbackScopes = singleItem
     ? createSpecMatcher(specScope?.selfSpecTokens ?? [], specScope?.otherSpecGroups ?? []).filterBySpec(
@@ -675,7 +704,7 @@ function evaluateUnitGrounding(
     : [];
   const scopeUnits = !unitKey ? []
     : matchedUnits.length ? matchedUnits
-      : singleItem ? extractScopeUnits(fallbackScopes, specText, unitKey) : [];
+      : singleItem ? extractScopeUnits(fallbackScopes, specText, unitKey, hasPrevious) : [];
   const hasConflictingScopeUnit = scopeUnits.length > 0 && !scopeUnits.some(unit =>
     unit === unitKey || (weightUnitsSet.has(unit) && weightUnitsSet.has(unitKey)) || sameUnitTier(unit, unitKey));
   const priorUnitValid = Boolean(

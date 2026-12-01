@@ -2470,3 +2470,71 @@ test('7.4-fix R4-P0-2 blocks cross-store price leakage when the quoted store has
     ['袋', '60', 'spoken'],
   ], '双店独立报价应各自保留 spoken');
 });
+
+test('7.4-fix R4-P0-3 prioritizes edit target unit over replaced old unit on both catalog and no-catalog paths', async () => {
+  const springRollCatalog = variants([
+    ['R4C', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const baseLine = (extra = {}) => item('春卷', {
+    id: 'r4-p0-3-roll', brand: '海欣', specification: '500g', unit: '袋', quantity: '2', price: '6',
+    priceSource: 'spoken', ...extra,
+  });
+
+  // 1. 负向拦截（有货品库 & 无货品库）：同时说出旧单位与跨层新单位，模型漏传 unit（仍为袋）-> 必须清空单价并标 unit_mismatch
+  for (const [mode, catalogArg, catalogEnabled] of [
+    ['with-catalog', springRollCatalog, true],
+    ['no-catalog', [], false],
+  ]) {
+    for (const [source, op] of [
+      ['甲店春卷从 2 袋改成 1 件，单价 60 元', { action: 'update', target: 1, quantity: '1', price: '60' }],
+      ['把甲店春卷 2 袋换成 1 件，单价 60 元', { action: 'update', target: 1, quantity: '1', price: '60' }],
+      ['甲店春卷从 2 袋改为两箱，单价 60 元', { action: 'update', target: 1, quantity: '2', price: '60' }],
+      ['甲店春卷从 2 袋改成 1 件', { action: 'update', target: 1, quantity: '1' }],
+    ]) {
+      const before = draftWith(baseLine({
+        brand: catalogEnabled ? '海欣' : '',
+        specification: catalogEnabled ? '500g' : '',
+        ...(catalogEnabled ? {
+          catalogProductId: springRollCatalog[0].productId,
+          catalogVariantId: springRollCatalog[0].variantId,
+          catalogStatus: 'active',
+        } : {}),
+      }));
+      const edited = prepareEdits(before, { operations: [op] }, [], source, undefined, false, undefined, catalogEnabled);
+      assert.ok(edited.draft, `${mode} ${source}: ${JSON.stringify(edited)}`);
+      const res = await applyCatalogToDraft(client, 'account', edited.draft, before, catalogArg, source);
+      const [row] = state(edited.draft);
+      assert.deepEqual([row.unit, row.price, row.priceSource, row.catalogStatus], ['袋', null, null, 'unit_mismatch'],
+        `${mode} 改单旧单位绝不能放行跨层新单价或旧价: ${source}`);
+      assert.match(row.priceHint, /原话未提到该计价单位/, `${mode}: ${source}`);
+      assert.ok(res.decisions?.some(d =>
+        d.ruleId === 'catalog.ungrounded_text_price_cleared' || d.ruleId === 'catalog.unit_mismatch_price_cleared'),
+      `${mode}: ${source}`);
+    }
+  }
+
+  // 2. 正向对照（有货品库 & 无货品库）：同单位改单、同层散件改单、只改数量未提新单位、以及模型正确传 unit='件' 均正常保存 spoken 单价
+  for (const [mode, catalogArg, catalogEnabled] of [
+    ['with-catalog', springRollCatalog, true],
+    ['no-catalog', [], false],
+  ]) {
+    for (const [source, op, expected] of [
+      ['甲店春卷从 2 袋改成 3 袋，单价 8 元', { action: 'update', target: 1, quantity: '3', price: '8' }, ['3', '袋', '8', 'spoken']],
+      ['甲店春卷从 2 袋改成 3 包，每包 8 元', { action: 'update', target: 1, quantity: '3', price: '8' }, ['3', '袋', '8', 'spoken']],
+      ['甲店春卷从 2 袋改成 3，单价 8 元', { action: 'update', target: 1, quantity: '3', price: '8' }, ['3', '袋', '8', 'spoken']],
+      ['甲店春卷从 2 袋改成 3，单价改成 8 块', { action: 'update', target: 1, quantity: '3', price: '8' }, ['3', '袋', '8', 'spoken']],
+      ['甲店春卷从 2 袋改成 1 件，单价 60 元', { action: 'update', target: 1, quantity: '1', unit: '件', price: '60' }, ['1', '件', '60', 'spoken']],
+    ]) {
+      const before = draftWith(baseLine({
+        brand: catalogEnabled ? '海欣' : '',
+        specification: catalogEnabled ? '500g' : '',
+      }));
+      const edited = prepareEdits(before, { operations: [op] }, [], source, undefined, false, undefined, catalogEnabled);
+      assert.ok(edited.draft, `${mode} ${source}: ${JSON.stringify(edited)}`);
+      await applyCatalogToDraft(client, 'account', edited.draft, before, catalogArg, source);
+      const [row] = state(edited.draft);
+      assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource], expected, `${mode}: ${source}`);
+    }
+  }
+});

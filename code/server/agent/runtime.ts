@@ -498,7 +498,7 @@ export class AgentRuntime {
       }
       for (const questions of imageQuestions) run.questions.push(...questions);
       const images = outcomes.filter((image): image is { id: string; imageIndex: number; recognized: RecognizedImage } => image !== undefined);
-      let allImagesSkipped = false;
+      const skippedImageIndices: number[] = [];
       if (input.materialIds.length) {
         await begin('merge');
         const imageConflicts: ProductConflict[] = [];
@@ -533,8 +533,7 @@ export class AgentRuntime {
                 run.lines.push(result.skippedHint);
               }
             } else if ('allSkipped' in result && result.allSkipped) {
-              run.lines.push('图片内容本趟都已记过，未重复录入');
-              allImagesSkipped = true;
+              skippedImageIndices.push(image.imageIndex);
             } else if ('skippedHint' in result && typeof result.skippedHint === 'string' && result.skippedHint) {
               run.lines.push(result.skippedHint);
             }
@@ -546,6 +545,14 @@ export class AgentRuntime {
         failedImages.sort((a, b) => a.imageIndex - b.imageIndex);
         if (materialCount >= 2 && failedImages.length === materialCount && !intent.draft) {
           throw failedImages[0].error;
+        }
+        if (skippedImageIndices.length > 0) {
+          skippedImageIndices.sort((a, b) => a - b);
+          if (failedImages.length === 0 && !run.lines.length && skippedImageIndices.length === materialCount) {
+            run.lines.push('图片内容本趟都已记过，未重复录入');
+          } else {
+            run.lines.push(`第 ${skippedImageIndices.join('、')} 张图内容本趟已记过，未重复录入`);
+          }
         }
         run.questions.push(...imageConflictQuestions(imageConflicts));
         const failedQuestion = failedImageQuestion(failedImages);
@@ -666,14 +673,19 @@ export class AgentRuntime {
         }
       }
       if (run.questions.length) await this.store.append(key, 'questions', { questions: run.questions, sourceText: questionSource });
-      const onlyImagesSkipped = allImagesSkipped && !input.text && input.materialIds.length > 0
-        && run.revision === input.revision && !run.questions.length;
+      const allImagesOnlySkipped = failedImages.length === 0 && skippedImageIndices.length === materialCount
+        && skippedImageIndices.length > 0 && !input.text && input.materialIds.length > 0
+        && run.revision === input.revision;
       const onlyKeptExisting = keepImageLine && run.lines.length === 1;
+      const failedIndicesText = failedImages.map(item => item.imageIndex).join('、');
       const summary = roundReceipt ? `${roundReceipt}。`
-        : onlyImagesSkipped ? '图片内容本趟都已记过，未重复录入。'
+        : allImagesOnlySkipped ? '图片内容本趟都已记过，未重复录入。'
         : onlyKeptExisting ? `${run.lines[0]}。`
         : run.revision !== input.revision && run.lines.length ? '订单本已更新。'
-        : allImagesSkipped && !input.text ? '图片内容本趟都已记过，未重复录入。'
+        : failedImages.length > 0 && run.revision === input.revision
+          ? (skippedImageIndices.length > 0
+            ? `第 ${skippedImageIndices.join('、')} 张图内容本趟已记过，第 ${failedIndicesText} 张图暂未识别成功，请重发失败图片。`
+            : `第 ${failedIndicesText} 张图暂未识别成功，请重发失败图片。`)
         : '订单本没有变化。';
       await this.store.finish(key, 'completed', [replyText, summary].filter(Boolean).join('\n'));
     } catch (error) {

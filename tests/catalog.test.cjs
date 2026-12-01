@@ -1034,3 +1034,31 @@ test('7.4-fix R4-P0-2 quotedLinePrices resolves closer customer and spec before 
   assert.deepEqual(quotedLinePrices(bothQuoted, jia, [jia, yiBag]), [5000]);
   assert.deepEqual(quotedLinePrices(bothQuoted, yiBag, [jia, yiBag]), [6000]);
 });
+
+test('7.4-fix R4-P0-5 quotedLinePrices supports colons after leading unit and price labels', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  for (const source of [
+    '甲店春卷 1 包，每套：60元',
+    '甲店春卷 1 包，每套: 60元',
+    '甲店春卷 1 包，每套:60元',
+    '甲店春卷 1 包，每排：50元',
+    '甲店春卷 1 包，每kg：30元',
+    '甲店春卷 1 包，每箱：80元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `带冒号跨单位报价不得放行给袋装行: ${source}`);
+  }
+
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  for (const [source, expected] of [
+    ['甲店礼盒 1 套，每套：60元', [6000]],
+    ['甲店礼盒 1 套，每套: 60元', [6000]],
+    ['甲店礼盒 1 套，每套:60元', [6000]],
+    ['甲店礼盒 1 套，单价：60', [6000]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), expected, source);
+  }
+
+  assert.deepEqual(quotedLinePrices('甲店酸奶 1 排，每排：50元', { products: ['酸奶'], customers: ['甲店'], unit: '排' }), [5000]);
+  assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，每kg：30元', { products: ['牛肉'], customers: ['甲店'], unit: 'kg' }), [3000]);
+  assert.deepEqual(quotedLinePrices('甲店水饺 1 箱，每箱: 80元', { products: ['水饺'], customers: ['甲店'], unit: '箱' }), [8000]);
+});

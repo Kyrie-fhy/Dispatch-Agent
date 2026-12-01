@@ -2587,3 +2587,47 @@ test('7.4-fix R4-P0-4 retains ungrounded unit_mismatch across quantity-only edit
     assert.equal(Boolean(afterTurn3.priceHint?.includes('原话未提到该计价单位')), false, mode);
   }
 });
+
+test('7.4-fix R4-P0-5 blocks colon-delimited cross-unit quotes while preserving matching colon quotes', async () => {
+  const catalog = variants([
+    ['R4E1', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R4E2', '1', '冻品', '海欣礼盒装', '海欣', '礼盒', '2kg', '单规格', '套', '50', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 1. 库内春卷袋价 ¥6：「甲店春卷 1 包，每套：60元」与「甲店春卷 1 包，每套:60元」模型吐 1 袋 × 60
+  //    -> 绝不标为 spoken，清空非法报价并回落库内袋价 ¥6.00
+  for (const source of [
+    '甲店春卷 1 包，每套：60元',
+    '甲店春卷 1 包，每套:60元',
+    '甲店春卷 1 包，每套: 60元',
+  ]) {
+    const draft = draftWith(item('春卷', { id: 'r4-p0-5-roll', unit: '袋', quantity: '1', price: '60' }));
+    const res = await applyCatalogToDraft(client, 'account', draft, draftWith(), catalog, source);
+    const [row] = state(draft);
+    assert.deepEqual([row.unit, row.price, row.priceSource, row.catalogStatus, row.priceHint],
+      ['袋', '6.00', 'catalog', 'active', '原报「包」已按「袋」匹配'],
+      `带冒号跨单位报价不得标为 spoken，须回落库内袋价: ${source}`);
+    assert.ok(res.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared'), source);
+  }
+
+  // 2. 正向对照：库内与库外「礼盒 1 套，每套：60元 / 每套:60元」正常保留 spoken ¥60
+  for (const [label, targetCatalog, product] of [
+    ['in-catalog', catalog, '礼盒'],
+    ['external-with-catalog', catalog, '年货礼盒'],
+    ['no-catalog', [], '礼盒'],
+  ]) {
+    for (const source of [
+      `甲店${product} 1 套，每套：60元`,
+      `甲店${product} 1 套，每套:60元`,
+      `甲店${product} 1 套，每套: 60元`,
+    ]) {
+      const posDraft = draftWith(item(product, { id: `r4-p0-5-pos-${label}`, unit: '套', quantity: '1', price: '60' }));
+      const posRes = await applyCatalogToDraft(client, 'account', posDraft, draftWith(), targetCatalog, source);
+      const [row] = state(posDraft);
+      assert.deepEqual([row.unit, row.price, row.priceSource], ['套', '60', 'spoken'], `${label}: ${source}`);
+      assert.equal(Boolean(posRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared')),
+        false, `${label}: ${source}`);
+    }
+  }
+});

@@ -1420,3 +1420,138 @@ test('7.4-fix R3-P0-3 blocks ungrounded unpriced no-catalog line from inheriting
   assert.equal(roll3.catalogStatus, 'unit_mismatch');
   assert.match(roll3.priceHint, /原话未提到该计价单位/);
 });
+
+test('7.4-fix R4-P0-4 retains ungrounded unit_mismatch after quantity-only edit and blocks regular price until unit is corrected', { timeout: 30_000 }, async t => {
+  const stores = await isolatedDatabase(t);
+  const accountId = await login(stores, 'a');
+
+  // 账号导入仅有「牛肉」的货品库，预设熟客「甲店」库外春卷袋价 ¥5、件价 ¥55
+  const catalogStore = new CatalogStore(stores.db);
+  await catalogStore.importCsv('dev:a', exportCatalogCsv([
+    {
+      productCode: 'R4D', variantCode: '1', category: '冻品', product: '牛肉', brand: '大庄园',
+      packaging: '1kg', flavorOrGrade: null, specification: '1kg', unit: '袋',
+      priceCents: 4500, status: 'active', aliases: [],
+    },
+  ]));
+
+  const { sheets: [sheet] } = await issue(stores, accountId, [freshCustomer('seed-jia-r4-p0-4', '甲店', '60')]);
+  const jiaId = sheet.partyId;
+  await stores.memory.upsertCustomerPrice(accountId, jiaId, {
+    ...command(), product: '春卷', brand: '', specification: '', unit: '袋', unitPriceCents: 500,
+  });
+  await stores.memory.upsertCustomerPrice(accountId, jiaId, {
+    ...command(), product: '春卷', brand: '', specification: '', unit: '件', unitPriceCents: 5500,
+  });
+
+  const runTwoTurnUngroundedQtyEdit = async () => {
+    const agentModel = async messages => {
+      const payload = JSON.parse(messages.at(-1).content);
+      const isQtyEdit = String(payload.text || '').includes('数量改成');
+      return {
+        role: 'assistant',
+        content: null,
+        tool_calls: [{
+          id: isQtyEdit ? 'tc-r4-p0-4-qty' : 'tc-r4-p0-4-add',
+          type: 'function',
+          function: {
+            name: 'edit_draft',
+            arguments: JSON.stringify({
+              operations: isQtyEdit
+                ? [{ action: 'update', target: 1, quantity: '3' }]
+                : [{ action: 'add', customer: '', product: '春卷', brand: '', specification: '', quantity: '1', unit: '袋' }],
+            }),
+          },
+        }],
+      };
+    };
+    const intentModel = async () => ({ draft: true, preview: false, query: false, answering: false });
+    const runtime = new AgentRuntime(stores.pool, stores.trips, new TextOrders(stores.pool), agentModel, intentModel);
+    const submitAndWait = async text => {
+      const current = (await stores.trips.workspace(accountId)).draft;
+      const { turnId } = await runtime.submit(accountId, readTurnInput({
+        draftId: current.id, revision: current.revision, requestId: randomUUID(), text,
+      }), async () => {});
+      for (let i = 0; i < 200; i++) {
+        const turn = (await runtime.store.conversation(accountId)).turns.find(candidate => candidate.id === turnId);
+        if (turn && turn.status !== 'running') break;
+        await pause(25);
+      }
+      return (await stores.trips.workspace(accountId)).draft;
+    };
+
+    // 首轮无店名「春卷 1 件」，模型吐「1 袋」-> 落盘 unit_mismatch
+    const after1 = await submitAndWait('春卷 1 件');
+    const c1 = after1.customers.find(entry => entry.items.some(item => item.product === '春卷'));
+    const r1 = c1.items.find(item => item.product === '春卷');
+    assert.deepEqual([r1.quantity, r1.unit, r1.price, r1.catalogStatus], ['1', '袋', null, 'unit_mismatch']);
+    assert.match(r1.priceHint, /原话未提到该计价单位/);
+
+    // 二轮只改数量「春卷数量改成 3」-> 必须保持 unit_mismatch，绝不洗白
+    const after2 = await submitAndWait('春卷数量改成 3');
+    const c2 = after2.customers.find(entry => entry.id === c1.id);
+    const r2 = c2.items.find(item => item.id === r1.id);
+    assert.deepEqual([r2.quantity, r2.unit, r2.price, r2.priceSource, r2.catalogStatus], ['3', '袋', null, null, 'unit_mismatch']);
+    assert.match(r2.priceHint, /原话未提到该计价单位/);
+    return { draft: after2, customer: c2, roll: r2 };
+  };
+
+  // 路径 1：POST /v1/agent/customer-choice 关联「甲店」-> 绝不套入 ¥5 袋价；手工改单位为「件」后正常带出 ¥55
+  const p1 = await runTwoTurnUngroundedQtyEdit();
+  const chosen = await stores.memory.chooseDraftCustomer(accountId, {
+    ...command(),
+    draftId: p1.draft.id,
+    revision: p1.draft.revision,
+    draftCustomerId: p1.customer.id,
+    choice: 'existing',
+    customerId: jiaId,
+    remember: false,
+  });
+  assert.equal(chosen.priceUpdates, undefined, '只改数量后选店关联绝不得套入 ¥5 袋价');
+  const afterChoice = (await stores.trips.workspace(accountId)).draft;
+  const linked1 = afterChoice.customers.find(entry => entry.id === p1.customer.id);
+  assert.equal(linked1.partyId, jiaId);
+  const roll1 = linked1.items.find(item => item.id === p1.roll.id);
+  assert.deepEqual([roll1.quantity, roll1.unit, roll1.price, roll1.priceSource, roll1.catalogStatus],
+    ['3', '袋', null, null, 'unit_mismatch']);
+  assert.match(roll1.priceHint, /原话未提到该计价单位/);
+
+  const editedToJian = await stores.drafts.save(accountId, readSaveDraft(afterChoice.id, {
+    ...command(),
+    revision: afterChoice.revision,
+    customers: afterChoice.customers.map(entry => entry.id !== p1.customer.id ? entry : {
+      ...entry,
+      items: entry.items.map(item => item.id === p1.roll.id ? { ...item, unit: '件' } : item),
+    }),
+  }));
+  const rollJian = editedToJian.customers.find(entry => entry.id === p1.customer.id).items.find(item => item.id === p1.roll.id);
+  assert.deepEqual([rollJian.quantity, rollJian.unit, rollJian.price, rollJian.priceSource],
+    ['3', '件', '55.00', 'customer_price'], '手工改单位为件后应正常带出 ¥55 熟客价');
+
+  // 路径 2：PUT /v1/drafts/:id 补店名「甲店」-> 同样保持 unit_mismatch，绝不套入 ¥5；手工改单位为「件」后正常带出 ¥55
+  await stores.drafts.clear(accountId, editedToJian.id, { ...command(), revision: editedToJian.revision });
+  const p2 = await runTwoTurnUngroundedQtyEdit();
+  const renamed = await stores.drafts.save(accountId, readSaveDraft(p2.draft.id, {
+    ...command(),
+    revision: p2.draft.revision,
+    customers: p2.draft.customers.map(entry => entry.id === p2.customer.id ? { ...entry, customer: '甲店' } : entry),
+  }));
+  const linked2 = renamed.customers.find(entry => entry.id === p2.customer.id);
+  assert.equal(linked2.partyId, jiaId);
+  const roll2 = linked2.items.find(item => item.id === p2.roll.id);
+  assert.deepEqual([roll2.quantity, roll2.unit, roll2.price, roll2.priceSource, roll2.catalogStatus],
+    ['3', '袋', null, null, 'unit_mismatch'], '只改数量后补店名绝不得洗白套入 ¥5 袋价');
+  assert.match(roll2.priceHint, /原话未提到该计价单位/);
+
+  const renamedToJian = await stores.drafts.save(accountId, readSaveDraft(renamed.id, {
+    ...command(),
+    revision: renamed.revision,
+    customers: renamed.customers.map(entry => entry.id !== p2.customer.id ? entry : {
+      ...entry,
+      items: entry.items.map(item => item.id === p2.roll.id ? { ...item, unit: '件' } : item),
+    }),
+  }));
+  const roll2Jian = renamedToJian.customers.find(entry => entry.id === p2.customer.id).items.find(item => item.id === p2.roll.id);
+  assert.deepEqual([roll2Jian.quantity, roll2Jian.unit, roll2Jian.price, roll2Jian.priceSource],
+    ['3', '件', '55.00', 'customer_price']);
+});

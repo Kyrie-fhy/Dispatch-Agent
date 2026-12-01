@@ -2538,3 +2538,52 @@ test('7.4-fix R4-P0-3 prioritizes edit target unit over replaced old unit on bot
     }
   }
 });
+
+test('7.4-fix R4-P0-4 retains ungrounded unit_mismatch across quantity-only edits until unit is grounded', async () => {
+  const beefOnlyCatalog = variants([
+    ['R4D', '1', '冻品', '大庄园牛肉1kg', '大庄园', '牛肉', '1kg', '单规格', '袋', '45', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const unnamedDraft = (...items) => ({
+    id: 'draft-r4-p0-4',
+    revision: 1,
+    customers: [{ id: 'c-unnamed', customer: '', partyId: null, items }],
+  });
+
+  for (const [mode, catalogArg, catalogEnabled] of [
+    ['other-catalog', beefOnlyCatalog, true],
+    ['no-catalog', [], false],
+  ]) {
+    // 1. 首轮无店名「春卷 1 件」，模型吐「1 袋」且 price: null -> 落盘 unit_mismatch
+    const turn1 = unnamedDraft(item('春卷', { id: `r4-p0-4-${mode}`, unit: '袋', quantity: '1', price: null }));
+    await applyCatalogToDraft(client, 'account', turn1, unnamedDraft(), catalogArg, '春卷 1 件');
+    const [afterTurn1] = state(turn1);
+    assert.deepEqual([afterTurn1.unit, afterTurn1.price, afterTurn1.catalogStatus], ['袋', null, 'unit_mismatch'], mode);
+    assert.match(afterTurn1.priceHint, /原话未提到该计价单位/, mode);
+
+    // 2. 二轮只改数量「春卷数量改成 3」（不提单位、无新价）-> 必须继续保留 unit_mismatch 与原话未提到该计价单位提示
+    const turn2Edit = prepareEdits(
+      turn1, { operations: [{ action: 'update', target: 1, quantity: '3' }] }, [], '春卷数量改成 3',
+      undefined, false, undefined, catalogEnabled,
+    );
+    assert.ok(turn2Edit.draft, `${mode}: ${JSON.stringify(turn2Edit)}`);
+    const turn2Res = await applyCatalogToDraft(client, 'account', turn2Edit.draft, turn1, catalogArg, '春卷数量改成 3');
+    const [afterTurn2] = state(turn2Edit.draft);
+    assert.deepEqual([afterTurn2.quantity, afterTurn2.unit, afterTurn2.price, afterTurn2.priceSource, afterTurn2.catalogStatus],
+      ['3', '袋', null, null, 'unit_mismatch'], `${mode}: 只改数量绝不得洗白 unit_mismatch`);
+    assert.match(afterTurn2.priceHint, /原话未提到该计价单位/, mode);
+    assert.ok(turn2Res.decisions?.some(d => d.ruleId === 'catalog.unit_mismatch_price_cleared'), mode);
+
+    // 3. 三轮明确说出合法单位「春卷 3 袋」-> 解除拦截标记
+    const turn3Edit = prepareEdits(
+      turn2Edit.draft, { operations: [{ action: 'update', target: 1, quantity: '3', unit: '袋' }] }, [], '春卷 3 袋',
+      undefined, false, undefined, catalogEnabled,
+    );
+    const turn3Draft = turn3Edit.draft ?? structuredClone(turn2Edit.draft);
+    turn3Draft.customers[0].items[0] = { ...turn3Draft.customers[0].items[0], quantity: '4' };
+    await applyCatalogToDraft(client, 'account', turn3Draft, turn2Edit.draft, catalogArg, '春卷 4 袋');
+    const [afterTurn3] = state(turn3Draft);
+    assert.equal(afterTurn3.catalogStatus === 'unit_mismatch', false, `${mode}: 明确报出合法单位后应解除拦截`);
+    assert.equal(Boolean(afterTurn3.priceHint?.includes('原话未提到该计价单位')), false, mode);
+  }
+});

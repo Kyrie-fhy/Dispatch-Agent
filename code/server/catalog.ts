@@ -996,7 +996,7 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
           { specQualifiedSelfMentions: specQualifiedSelf, selfSpecTokens, otherSpecGroups, hasDifferentSpecPeer },
         );
         if (!textPricedSet.has(item)) {
-          if (!unitGrounded && scopeUnits.length > 0) {
+          if (!unitGrounded && (scopeUnits.length > 0 || Boolean(previous && isUngroundedUnitMismatch(previous)))) {
             customer.items[index] = {
               ...item,
               price: null,
@@ -1219,7 +1219,8 @@ export async function applyCatalogToDraft(client: PoolClient, accountId: string,
       }
     }
     const next = resolveCatalogAutoPrice(candidate, match, customer.partyId, sales, unitGrounded ? customerPrices : []);
-    if (!unitGrounded && (incomingPrice !== null || scopeUnits.length > 0)
+    if (!unitGrounded
+      && (incomingPrice !== null || scopeUnits.length > 0 || Boolean(previous && isUngroundedUnitMismatch(previous)))
       && (next.catalogStatus === 'unmatched' || next.catalogStatus === 'external')) {
       next.catalogStatus = 'unit_mismatch';
       next.priceHint = UNGROUNDED_UNIT_HINT;

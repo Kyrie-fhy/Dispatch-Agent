@@ -699,6 +699,14 @@ export function resolveCatalogAutoPrice(item: ItemInput, match: CatalogMatch, cu
         next.catalogStatus = 'discontinued';
         if (!match.hint.startsWith('已下架')) next.priceHint = `已下架，请核实库存。 ${match.hint}`;
       }
+      if (!discontinued && !protectedPrice) {
+        const regular = lookupCustomerPrice(customerPrices, customerId, next, null)
+          ?? (match.selectedVariant ? lookupCustomerPrice(customerPrices, customerId, item, null) : undefined);
+        if (regular) {
+          next.price = money(regular.priceCents);
+          next.priceSource = 'customer_price';
+        }
+      }
     } else if (!protectedPrice && (match.status === 'unmatched' || match.status === 'external')) {
       const regular = lookupCustomerPrice(customerPrices, customerId, item, null);
       if (regular) {

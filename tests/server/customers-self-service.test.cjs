@@ -313,3 +313,102 @@ test('remembering an old price rejects a changed snapshot even when the catalog 
       await api.stop();
     }
   });
+
+test('7.4-3 end-to-end two-round retest automatically recognizes Hongwei(3) and inherits regular prices across catalog and unit_mismatch lines',
+  { timeout: 60_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    const api = await start(db);
+    try {
+      const token = await login(api, 'a');
+      const post = (path, fields) => api.request(path, { method: 'POST', token, body: command(fields) });
+      const catalog = new CatalogStore(db.owner);
+      await catalog.importCsv('dev:a', exportCatalogCsv([
+        catalogRow('C1', '安井', '500g', { product: '鱼丸', unit: '箱', priceCents: 19000 }),
+        catalogRow('C2', '安井', '2.5kg', { product: '鱼豆腐', unit: '袋', priceCents: 3500 }),
+      ]));
+
+      // Round 1: 新建熟客「宏伟」，先落库内挂牌原价(¥190)与跨层 unit_mismatch(鱼豆腐 2 件)，再改价并记住两项熟客价
+      const { customer: hongwei } = expect(await post(customersPath, { name: '宏伟' }), 201);
+      const draft1 = await read(api, token);
+      const [v1] = expect(await api.request(`${searchPath}?q=${encodeURIComponent('鱼丸')}`, { token }), 200).variants;
+      const saved1 = expect(await api.request(`/v1/drafts/${draft1.id}`, {
+        method: 'PUT', token,
+        body: command({
+          revision: draft1.revision,
+          repriceLineIds: ['r1-ball', 'r1-tofu'],
+          customers: [{
+            id: 'round1-hw',
+            customer: '宏伟',
+            partyId: hongwei.id,
+            items: [
+              item('鱼丸', null, { id: 'r1-ball', brand: '安井', specification: '500g', unit: '箱' }),
+              item('鱼豆腐', null, { id: 'r1-tofu', brand: '', specification: '', unit: '件' }),
+            ],
+          }],
+        }),
+      }), 200).draft;
+      assert.equal(saved1.customers[0].items[0].catalogVariantId, v1.variantId);
+      assert.equal(saved1.customers[0].items[0].price, '190.00');
+      assert.equal(saved1.customers[0].items[0].priceSource, 'catalog');
+      assert.equal(saved1.customers[0].items[1].catalogStatus, 'unit_mismatch');
+      assert.equal(saved1.customers[0].items[1].price, null);
+
+      const p1 = expect(await post('/v1/agent/customer-price', {
+        draftId: saved1.id, revision: saved1.revision, draftCustomerId: 'round1-hw', lineId: 'r1-ball',
+        unitPriceCents: 17500, rememberRegular: true,
+      }), 200);
+      const p2 = expect(await post('/v1/agent/customer-price', {
+        draftId: saved1.id, revision: p1.revision, draftCustomerId: 'round1-hw', lineId: 'r1-tofu',
+        unitPriceCents: 16800, rememberRegular: true,
+      }), 200);
+      assert.equal(p2.item.price, '168.00');
+      assert.equal(p2.item.priceSource, 'customer_price');
+
+      // 清除本趟（模拟真机「清除本趟」后重传）
+      const cleared = expect(await post(`/v1/drafts/${saved1.id}/clear`, { revision: p2.revision }), 200);
+      assert.notEqual(cleared.draft.id, saved1.id);
+
+      // Round 2: 未命名订单先落库内原价(¥190) / unit_mismatch(null)，随后补店名为微信群名「宏伟（3）」-> 自动认出「宏伟」并全链路带出熟客价
+      const draft2 = expect(await api.request(`/v1/drafts/${cleared.draft.id}`, {
+        method: 'PUT', token,
+        body: command({
+          revision: cleared.draft.revision,
+          repriceLineIds: ['r2-ball', 'r2-tofu'],
+          customers: [{
+            id: 'round2-hw',
+            customer: '',
+            items: [
+              item('鱼丸', null, { id: 'r2-ball', brand: '安井', specification: '500g', unit: '箱' }),
+              item('鱼豆腐', null, { id: 'r2-tofu', brand: '', specification: '', unit: '件' }),
+            ],
+          }],
+        }),
+      }), 200).draft;
+      assert.equal(draft2.customers[0].items[0].price, '190.00');
+      assert.equal(draft2.customers[0].items[0].priceSource, 'catalog');
+      assert.equal(draft2.customers[0].items[1].catalogStatus, 'unit_mismatch');
+      assert.equal(draft2.customers[0].items[1].price, null);
+
+      const renamed = expect(await api.request(`/v1/drafts/${draft2.id}`, {
+        method: 'PUT', token,
+        body: command({
+          revision: draft2.revision,
+          customers: [{
+            ...draft2.customers[0],
+            customer: '宏伟（3）',
+          }],
+        }),
+      }), 200).draft;
+      const hw2 = renamed.customers[0];
+      assert.equal(hw2.partyId, hongwei.id, '微信群人数后缀「宏伟（3）」必须零点击自动认出「宏伟」');
+      assert.equal(hw2.customer, '宏伟');
+      const ball2 = hw2.items.find(row => row.id === 'r2-ball');
+      const tofu2 = hw2.items.find(row => row.id === 'r2-tofu');
+      assert.equal(ball2.price, '175.00');
+      assert.equal(ball2.priceSource, 'customer_price');
+      assert.equal(tofu2.price, '168.00');
+      assert.equal(tofu2.priceSource, 'customer_price');
+    } finally {
+      await api.stop();
+    }
+  });

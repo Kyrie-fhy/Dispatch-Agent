@@ -514,6 +514,7 @@ export class MemoryStore {
         })),
         draftId, revision: workspace.revision, confirmed,
         customers: directory.customers.map(({ id, name }) => ({ id, name })),
+        aliases: directory.aliases.map(({ customerId, alias, normalizedAlias }) => ({ customerId, alias, normalizedAlias })),
         mentions: confirmed ? [] : suggestDraftCustomerMentions(draft.customers, directory),
         prices: confirmed ? [] : await suggestPrices(client, accountId, draftCustomersForPriceSuggestions(draft.customers)),
       };

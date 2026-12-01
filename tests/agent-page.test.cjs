@@ -2095,7 +2095,12 @@ test('6.5-10 fills only pending prices in the drawer and keeps typed input on fa
   page.editPriceDrawerField({ ...tap({ line: 'line-ref', field: 'unit' }), detail: { value: '袋' } });
 
   page.editPriceDrawerPrice({ ...tap({ line: 'line-ref' }), detail: { value: '8' } });
+  page.selectPriceDrawerRow(tap({ line: 'line-plain' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'line-plain' }), detail: { value: '12' } });
+  // 7.4-3 起有店名待填价默认勾选建档记住；本用例验证纯保存草稿单价，先手动取消勾选。
+  assert.equal(page.data.activePriceRow.rememberRegular, true);
+  page.toggleQuickPriceRemember();
+  assert.equal(page.data.activePriceRow.rememberRegular, false);
   await page.savePriceDrawer();
   assert.equal(puts.length, 1);
   assert.ok(puts[0].requestId);
@@ -3783,7 +3788,9 @@ test('7.1-4 compares catalog and customer prices, dismisses the guide, and saves
   page.openPriceEditSheet(tap({ line: 'line-dumpling', customer: customer.id }));
   assert.equal(page.data.priceEditSheet.partyId, 'party-1');
   assert.equal(page.data.priceEditSheet.catalogPriceCents, 19000);
-  assert.equal(page.data.priceEditSheet.remember, false);
+  assert.equal(page.data.priceEditSheet.remember, true, '7.4-3 已关联熟客改单价默认勾选记住熟客价');
+  page.togglePriceModalRemember();
+  assert.equal(page.data.priceEditSheet.remember, false, '允许手动取消仅本单特价');
   page.togglePriceModalRemember();
   assert.equal(page.data.priceEditSheet.remember, true);
   page.editPriceModalInput({ detail: { value: '175' } });
@@ -3849,6 +3856,7 @@ test('7.1 P0 locks the price sheet to the revision it was opened on', async t =>
   await page.login();
   page.openPriceEditSheet(tap({ line: lineId, customer: customer.id }));
   assert.equal(page.data.priceEditSheet.openedRevision, 2);
+  page.togglePriceModalCreateAndRemember();
   page.editPriceModalInput({ detail: { value: '175' } });
 
   setDraft({ ...structuredClone(draft), revision: 3 });
@@ -4811,6 +4819,9 @@ test('7.1-fix-4B shows the price guide for any filled row and remembers prices f
   page.openPriceDrawer(tap({ line: 'line-quick' }));
   page.selectPriceDrawerRow(tap({ line: 'line-quick' }));
   page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'line-quick' } }, detail: { value: '75' } });
+  assert.equal(page.data.activePriceRow.rememberRegular, true, '7.4-3 熟客待填价默认勾选记住熟客价');
+  page.toggleQuickPriceRemember();
+  assert.equal(page.data.activePriceRow.rememberRegular, false);
   page.toggleQuickPriceRemember();
   assert.equal(page.data.activePriceRow.rememberRegular, true);
   assert.equal(page.data.priceDrawerRows[0].rememberRegular, true);
@@ -4858,6 +4869,8 @@ test('7.1-fix-4B creates the customer before remembering a price from the single
   await page.login();
   page.openPriceEditSheet(tap({ line: 'line-new', customer: customer.id }));
   assert.equal(page.data.priceEditSheet.partyId, null);
+  assert.equal(page.data.priceEditSheet.createAndRemember, true, '7.4-3 有店名未建档熟客默认勾选先建为熟客并记住');
+  page.togglePriceModalCreateAndRemember();
   assert.equal(page.data.priceEditSheet.createAndRemember, false);
   page.togglePriceModalCreateAndRemember();
   assert.equal(page.data.priceEditSheet.createAndRemember, true);
@@ -5439,6 +5452,7 @@ test('7.1-polish-2A clears the price edit input, keeps the keyboard focus, and s
   await new Promise(resolve => setTimeout(resolve, 330));
   assert.equal(page.data.priceEditFocus, true, '300ms 后自动聚焦');
 
+  page.togglePriceModalCreateAndRemember();
   page.clearPriceEditInput();
   assert.equal(page.data.priceEditSheet.price, '');
   assert.equal(page.data.priceEditFocus, true, '一键清除后保持键盘焦点');
@@ -6890,10 +6904,11 @@ test('7.3-fix P0-1 clears stale unsaved drawer price and regular flag when unit 
   page.openPriceDrawer(tap({}));
   page.selectPriceDrawerRow(tap({ line: 'p-fish' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'p-fish' }), detail: { value: '20' } });
-  page.toggleQuickPriceRemember();
-  // 同页另一行也填未保存价格 35，后续必须不受影响
+  assert.equal(page.data.activePriceRow.rememberRegular, true);
+  // 同页另一行也填未保存价格 35（取消默认记住以隔离鱼卷断言），后续必须不受影响
   page.selectPriceDrawerRow(tap({ line: 'p-other' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'p-other' }), detail: { value: '35' } });
+  page.toggleQuickPriceRemember();
   page.selectPriceDrawerRow(tap({ line: 'p-fish' }));
   assert.equal(page.data.priceDrawerRows[0].price, '20');
   assert.equal(page.data.priceDrawerRows[0].rememberRegular, true);
@@ -7011,10 +7026,11 @@ test('7.3-fix R2-P0-1 clears stale unsaved drawer price and regular flag when un
   page.openPriceDrawer(tap({}));
   page.selectPriceDrawerRow(tap({ line: 'p-fish' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'p-fish' }), detail: { value: '20' } });
-  page.toggleQuickPriceRemember();
-  // 同页另一行填入未保存价格 35，后续不得受鱼卷改单位影响
+  assert.equal(page.data.activePriceRow.rememberRegular, true);
+  // 同页另一行填入未保存价格 35（取消默认记住以隔离鱼卷断言），后续不得受鱼卷改单位影响
   page.selectPriceDrawerRow(tap({ line: 'p-other' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'p-other' }), detail: { value: '35' } });
+  page.toggleQuickPriceRemember();
   page.selectPriceDrawerRow(tap({ line: 'p-fish' }));
   assert.equal(page.data.priceDrawerFilledCount, 2);
   assert.equal(page.data.activePriceInput, '20');
@@ -7092,4 +7108,191 @@ test('7.4-2 marks 件 as bulk in cold-storage picking and formats cross-tier mis
   ]);
   assert.deepEqual(catalogReferencePrices('原报整件「件」 · 库内仅记 袋 ¥6.00 · 图片疑似标价 ¥49（未自动填入，请核对）'),
     [{ value: '6', label: '用 ¥6' }]);
+});
+
+// ---- 7.4-3 熟客自动认人与熟客价全链路继承 ----
+
+test('7.4-3 renders customer party badge and in-place link sheet, refreshes regular prices, and saves alias matches directly', async t => {
+  const draft = order();
+  const baseLine = { ...draft.customers[0].items[0], brand: '安井', specification: '2.5kg', unit: '箱', quantity: '1' };
+  draft.customers = [
+    { id: 'c-linked', customer: '老王餐饮', partyId: 'p-wang', items: [{ ...baseLine, id: 'l-wang', product: '水饺', price: '180.00', priceSource: 'customer_price' }] },
+    { id: 'c-unlinked', customer: '宏伟水产', items: [{ ...baseLine, id: 'l-hw', product: '鱼豆腐', price: '190.00', priceSource: 'catalog' }] },
+    { id: 'c-unnamed', customer: '', items: [{ ...baseLine, id: 'l-un', product: '虾滑', price: '160.00', priceSource: 'catalog' }] },
+  ];
+  let current = structuredClone(draft);
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(current);
+  const toasts = [];
+  const choicePosts = [];
+  global.wx.showToast = options => toasts.push(options);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({
+        draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [{ id: 'p-wang', name: '老王餐饮' }, { id: 'p-hw', name: '宏伟' }],
+        aliases: [{ customerId: 'p-hw', alias: '老宏', normalizedAlias: '老宏' }],
+        mentions: current.customers
+          .filter(c => c.partyId === undefined && c.customer.trim())
+          .map(c => ({
+            draftCustomerId: c.id,
+            resolution: { status: 'candidate_only', customerId: null, candidates: [{ customerId: 'p-hw', canonicalName: '宏伟' }] },
+          })),
+        prices: [],
+      });
+      return true;
+    }
+    if (request.path === '/agent/customer-choice') {
+      choicePosts.push(request.data);
+      const targetParty = request.data.customerId === 'p-hw' ? '宏伟' : '老王餐饮';
+      current = {
+        ...current, revision: current.revision + 1,
+        customers: current.customers.map(c => c.id === request.data.draftCustomerId
+          ? { ...c, customer: targetParty, partyId: request.data.customerId,
+            items: c.items.map(i => ({ ...i, price: '168.00', priceSource: 'customer_price' })) }
+          : c),
+      };
+      setDraft(current);
+      request.ok({
+        revision: current.revision, remembered: request.data.remember,
+        priceUpdates: [{ draftCustomerId: request.data.draftCustomerId, lineId: 'l-hw', product: '鱼豆腐',
+          beforePrice: '190.00', beforeSource: 'catalog', price: '168.00', priceSource: 'customer_price',
+          text: '鱼豆腐：库内价 ¥190.00 → 熟客价 ¥168.00' }],
+      });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+
+  const [linkedView, unlinkedView, unnamedView] = page.data.draftSummary.customers;
+  assert.equal(linkedView.linkedParty, true);
+  assert.equal(linkedView.canLinkParty, false);
+  assert.equal(unlinkedView.linkedParty, false);
+  assert.equal(unlinkedView.canLinkParty, true);
+  assert.equal(unlinkedView.hasCandidateParty, true);
+  assert.equal(unnamedView.linkedParty, false);
+  assert.equal(unnamedView.canLinkParty, false);
+
+  // 点击门店抬头「待关联熟客 ›」打开就地关联弹层并选定「宏伟」
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openLinkPartySheet(tap({ customer: 'c-unlinked' }));
+  assert.equal(page.data.linkPartySheet.spoken, '宏伟水产');
+  assert.equal(page.data.linkPartySheet.remember, true);
+  assert.deepEqual(page.data.linkPartySheet.candidates, [{ id: 'p-hw', name: '宏伟' }]);
+  await page.selectLinkParty(tap({ party: 'p-hw' }));
+  assert.equal(choicePosts.length, 1);
+  assert.equal(choicePosts[0].choice, 'existing');
+  assert.equal(choicePosts[0].customerId, 'p-hw');
+  assert.equal(choicePosts[0].remember, true);
+  assert.equal(page.data.linkPartySheet, null);
+  assert.equal(page.data.draftSummary.customers.find(c => c.id === 'c-unlinked').linkedParty, true);
+  assert.match(toasts.at(-1).title, /已关联熟客，更新 1 样熟客价/);
+
+  // 补店名输入已记叫法「老宏」或带群人数后缀「老宏(3)」直接走 existing 关联并刷新熟客价
+  await page.saveCustomerName('c-unnamed', '老宏(3)', () => {});
+  assert.equal(choicePosts.length, 2);
+  assert.equal(choicePosts[1].draftCustomerId, 'c-unnamed');
+  assert.equal(choicePosts[1].choice, 'existing');
+  assert.equal(choicePosts[1].customerId, 'p-hw');
+  assert.equal(choicePosts[1].remember, false);
+});
+
+test('7.4-3 defaults price edit remember checkboxes to true, skips noop catalog writes, and creates party from quick-price drawer', async t => {
+  const draft = order();
+  draft.customers = [
+    {
+      id: 'c-linked', customer: '宏伟', partyId: 'p-hw',
+      items: [{ id: 'l-cat', product: '水饺', brand: '', specification: '', unit: '箱', quantity: '1', price: '190.00', priceSource: 'catalog', catalogVariantId: 'v-1' }],
+    },
+    {
+      id: 'c-named', customer: '新旺店', partyId: null,
+      items: [
+        { id: 'l-p1', product: '鱼豆腐', brand: '', specification: '', unit: '件', quantity: '2', price: null, priceSource: null },
+        { id: 'l-p2', product: '开花肠', brand: '', specification: '', unit: '袋', quantity: '3', price: null, priceSource: null },
+      ],
+    },
+  ];
+  let current = structuredClone(draft);
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(current);
+  const calls = [];
+  const pricePosts = [];
+  const toasts = [];
+  global.wx.showToast = options => toasts.push(options);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({
+        draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [{ id: 'p-hw', name: '宏伟' }], aliases: [], mentions: [], prices: [],
+        catalogPrices: [{ draftCustomerId: 'c-linked', lineId: 'l-cat', variantId: 'v-1', priceCents: 19000, unit: '箱', status: 'active' }],
+      });
+      return true;
+    }
+    if (request.path === `/drafts/${current.id}` && request.method === 'PUT') {
+      calls.push('put-draft');
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    if (request.path === '/customers' && request.method === 'POST') {
+      calls.push(`create:${request.data.name}`);
+      request.ok({ customer: { id: 'p-new', name: request.data.name }, aliases: [] }, 201);
+      return true;
+    }
+    if (request.path === '/agent/customer-choice') {
+      calls.push(`choice:${request.data.customerId}`);
+      current = {
+        ...current, revision: current.revision + 1,
+        customers: current.customers.map(c => c.id === request.data.draftCustomerId ? { ...c, partyId: request.data.customerId } : c),
+      };
+      setDraft(current);
+      request.ok({ revision: current.revision, remembered: false, priceUpdates: [] });
+      return true;
+    }
+    if (request.path === '/customers/p-new/prices' && request.method === 'POST') {
+      calls.push(`price:${request.data.product}`);
+      pricePosts.push(request.data);
+      request.ok({ price: { id: `rp-${pricePosts.length}` } });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+
+  // 1. 打开库内原价弹窗，未改价且未显式点击记住复选框时直接保存 -> 不污染 customer_prices
+  page.openPriceEditSheet(tap({ line: 'l-cat', customer: 'c-linked' }));
+  assert.equal(page.data.priceEditSheet.remember, true);
+  await page.savePriceEditSheet();
+  assert.deepEqual(calls, [], '库内原价未改且未点勾选时不应无意义写熟客价');
+  assert.equal(page.data.priceEditSheet, null);
+  assert.equal(toasts.at(-1).title, '单价未变化');
+
+  // 2. 待填价速填条对有店名未建档客户默认勾选建档记住，两行同店仅建档并关联一次，随后写入两项熟客价
+  page.openPriceDrawer(tap({ line: 'l-p1' }));
+  page.selectPriceDrawerRow(tap({ line: 'l-p1' }));
+  assert.equal(page.data.activePriceRow.rememberRegular, true);
+  assert.equal(page.data.activePriceRow.partyId, null);
+  page.editPriceDrawerPrice({ ...tap({ line: 'l-p1' }), detail: { value: '168' } });
+  page.selectPriceDrawerRow(tap({ line: 'l-p2' }));
+  assert.equal(page.data.activePriceRow.rememberRegular, true);
+  page.editPriceDrawerPrice({ ...tap({ line: 'l-p2' }), detail: { value: '22' } });
+  await page.savePriceDrawer();
+
+  assert.deepEqual(calls, ['put-draft', 'create:新旺店', 'choice:p-new', 'price:鱼豆腐', 'price:开花肠']);
+  assert.deepEqual(pricePosts.map(item => [item.product, item.unit, item.unitPriceCents]), [
+    ['鱼豆腐', '件', 16800],
+    ['开花肠', '袋', 2200],
+  ]);
+  assert.equal(toasts.at(-1).title, '已保存并记住 2 项熟客价');
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('openLinkPartySheet'));
+  assert.ok(wxml.includes('默认记住下次自动带出；仅本单特价请取消勾选'));
+  assert.ok(wxml.includes('先将「'));
 });

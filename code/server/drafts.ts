@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
-import { matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
+import { disambiguateCatalogMatch, matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
+import { resolveCustomerMention } from '../miniprogram/core/memory';
 import { nullablePrice } from '../miniprogram/core/orders';
 import { clipSourceTextExcerpt, CustomerDraft, emptyTrip, mergePendingConflicts, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
@@ -10,7 +11,7 @@ import { itemIdentityChanged, reconcileManualItem, SaveDraftInput } from './draf
 import { businessSession, disabledAccount, lockAccountActivity, missingDraft, readAccount, readParties, readWorkspace, workspaceDraft, writeAccount } from './account-workspace';
 import { checkDraft } from './agent/store';
 import { HttpError } from './http-error';
-import { readCustomerPrices, readHistoricalSales } from './memory';
+import { readCustomerPrices, readDirectory, readHistoricalSales } from './memory';
 import { readCommand, validRevision } from './request-input';
 import { isPlaceholder } from './text-orders';
 
@@ -219,18 +220,47 @@ export class DraftStore {
           ...(sourceTextExcerpt ? { sourceTextExcerpt } : {}),
           ...(pendingConflicts ? { pendingConflicts } : {}), items };
       });
+      // 客户名从空补齐或变更且未指定 partyId 时，唯一命中熟客且同趟不冲突则自动绑定并纳入熟客价重查。
+      const autoLinkCandidates = customers.filter(customer => {
+        const priorCustomer = priorCustomersById.get(customer.id);
+        return Boolean(priorCustomer && customer.partyId === undefined
+          && customer.customer.trim() && priorCustomer.customer.trim() !== customer.customer.trim());
+      });
+      const autoLinkedIds = new Set<string>();
+      if (autoLinkCandidates.length) {
+        const directory = await readDirectory(client, accountId);
+        const boundPartyIds = new Set(customers.flatMap(customer => typeof customer.partyId === 'string' ? [customer.partyId] : []));
+        for (const customer of autoLinkCandidates) {
+          const mention = resolveCustomerMention(directory, customer.customer);
+          if (mention.status === 'resolved' && !boundPartyIds.has(mention.customerId)) {
+            customer.partyId = mention.customerId;
+            customer.customer = mention.canonicalName;
+            boundPartyIds.add(mention.customerId);
+            autoLinkedIds.add(customer.id);
+          }
+        }
+      }
       // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库、熟客价与成交价，
       // 唯一对上规格就自动带价；仍对不上则刷新最新的参考价提示。
       // 撤销删除恢复的行在服务端已不存在，只能凭客户端明确点名的 repriceLineIds 重查，
       // 且仍要求单价为空，新建手动行不因普通保存被自动配价。
+      // 补齐店名并自动关联熟客时，同步对该客户非手改/非原话单价的行重查熟客价。
       const repriceSet = new Set(repriceLineIds ?? []);
       const requery = customers.flatMap(customer => customer.items.flatMap((item, index) => {
         const prior = oldLines.get(item.id);
         if (!prior) {
-          return repriceSet.has(item.id) && nullablePrice(item.price) === null ? [{ customer, index }] : [];
+          return repriceSet.has(item.id) && nullablePrice(item.price) === null ? [{ customer, index, autoLinked: false }] : [];
         }
-        if (!itemIdentityChanged(item, prior.item) || nullablePrice(item.price) !== null) return [];
-        return [{ customer, index }];
+        if (itemIdentityChanged(item, prior.item) && nullablePrice(item.price) === null) {
+          return [{ customer, index, autoLinked: false }];
+        }
+        if (autoLinkedIds.has(customer.id) && item.product.trim()
+          && (item.priceSource === 'catalog' || item.priceSource === 'customer_history'
+            || item.priceSource === 'customer_price'
+            || (nullablePrice(item.price) === null && !item.priceSource))) {
+          return [{ customer, index, autoLinked: true }];
+        }
+        return [];
       }));
       if (requery.length) {
         const catalog = await loadCatalog(client, accountId);
@@ -238,18 +268,25 @@ export class DraftStore {
         const customerPrices = await readCustomerPrices(client, accountId, partyIds);
         if (catalog.length || customerPrices.length) {
           const sales = catalog.length ? await readHistoricalSales(client, accountId, partyIds) : [];
-          for (const { customer, index } of requery) {
+          for (const { customer, index, autoLinked } of requery) {
             const item = customer.items[index];
             const prior = oldLines.get(item.id);
-            const match = matchCatalogItem(item, catalog);
+            const baseMatch = matchCatalogItem(item, catalog);
+            const match = autoLinked
+              ? disambiguateCatalogMatch(item, baseMatch, customer.partyId, sales, customerPrices)
+              : baseMatch;
             // 撤销恢复时客户端可提名手选过的规格，但只能在服务端当前候选中核验后使用。
             const requested = !prior && repriceVariants ? repriceVariants[item.id] : undefined;
             const selected = requested ? catalog.find(variant => variant.variantId === requested) : undefined;
             const allowed = Boolean(selected) && (('variant' in match && match.variant.variantId === selected!.variantId)
               || (match.status === 'ambiguous' && match.candidates.some(candidate => candidate.variantId === selected!.variantId)));
-            customer.items[index] = resolveCatalogAutoPrice(item,
+            const next = resolveCatalogAutoPrice(item,
               allowed && selected ? matchCatalogChoice(item, selected) : match,
               customer.partyId, sales, customerPrices);
+            if (!autoLinked || item.catalogVariantId || next.priceSource === 'customer_price'
+              || (match.status === 'active' && match.customerDisambiguated)) {
+              customer.items[index] = next;
+            }
           }
         }
       }

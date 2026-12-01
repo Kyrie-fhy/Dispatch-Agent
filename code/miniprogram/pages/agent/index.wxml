@@ -551,9 +551,16 @@
                   <text class="customer-entry-hint">去填店名 ›</text>
                 </view>
                 <view wx:else class="sheet-customer-title-col">
-                  <text class="card-title sheet-customer-name">{{customer.name}}</text>
+                  <view class="sheet-customer-title-row">
+                    <text class="card-title sheet-customer-name">{{customer.name}}</text>
+                    <text wx:if="{{customer.linkedParty}}" class="customer-party-tag">熟客</text>
+                  </view>
                   <view class="sheet-customer-sub">
                     <text class="sheet-customer-count">共 {{customer.lineCount}} 样</text>
+                    <view wx:if="{{customer.canLinkParty}}" class="customer-link-btn {{customer.hasCandidateParty ? 'is-candidate' : ''}}"
+                      data-customer="{{customer.id}}" catchtap="openLinkPartySheet">
+                      <text class="customer-link-text">{{customer.hasCandidateParty ? '待关联熟客 ›' : '关联熟客 ›'}}</text>
+                    </view>
                     <view wx:if="{{customer.sourceMaterialIds.length}}" class="customer-origin-btn"
                       data-customer="{{customer.id}}" catchtap="previewCustomerOrigin">
                       <text class="customer-origin-text">{{customer.sourceMaterialIds.length > 1 ? '原图 (' + customer.sourceMaterialIds.length + ')' : '看原图'}}</text>
@@ -758,9 +765,9 @@
             <text class="quick-price-qty num">{{activePriceRow.inputQuantity}} {{activePriceRow.inputUnit}}</text>
             <button class="quick-price-close" aria-label="收起速填条" bindtap="closeQuickPriceBar">收起</button>
           </view>
-          <view wx:if="{{activePriceRow.partyId}}" class="quick-price-remember" bindtap="toggleQuickPriceRemember">
+          <view wx:if="{{activePriceRow.partyId || activePriceRow.customerName !== '未命名客户'}}" class="quick-price-remember" bindtap="toggleQuickPriceRemember">
             <view class="choice-check {{activePriceRow.rememberRegular ? 'checked' : ''}}">{{activePriceRow.rememberRegular ? '✓' : ''}}</view>
-            <text class="quick-price-remember-text">同时记住为「{{activePriceRow.customerName}}」的熟客价</text>
+            <text class="quick-price-remember-text">{{activePriceRow.partyId ? '同时记住为「' + activePriceRow.customerName + '」的熟客价' : '先将「' + activePriceRow.customerName + '」建为熟客并记住此价'}}</text>
           </view>
           <view wx:if="{{activePriceRow.refButtons.length}}" class="quick-price-refs">
             <button wx:for="{{activePriceRow.refButtons}}" wx:for-item="btn" wx:key="label" class="option-btn drawer-ref-btn"
@@ -851,6 +858,43 @@
       </view>
     </view>
 
+    <view wx:if="{{linkPartySheetRender}}" class="sheet-mask sheet-mask-top {{linkPartySheet ? 'is-open' : 'is-closing'}}"
+      bindtap="closeLinkPartySheet">
+      <view class="sheet-panel link-party-panel {{linkPartySheet ? 'is-open' : 'is-closing'}}" catchtap="noop">
+        <view class="sheet-header">
+          <text class="sheet-title">关联熟客</text>
+          <button class="card-btn-ghost sheet-close" bindtap="closeLinkPartySheet">关闭</button>
+        </view>
+        <text class="sheet-tip">将「{{linkPartySheetRender.spoken}}」关联到已有熟客，选定后立即按熟客价刷新整店单价。</text>
+        <view wx:if="{{linkPartySheetRender.candidates.length}}" class="link-party-group">
+          <text class="quick-customers-label">相近熟客候选</text>
+          <view class="quick-customers-list">
+            <button wx:for="{{linkPartySheetRender.candidates}}" wx:for-item="party" wx:key="id"
+              class="option-btn quick-customer-btn" disabled="{{busy || polling}}"
+              data-party="{{party.id}}" bindtap="selectLinkParty">{{party.name}}</button>
+          </view>
+        </view>
+        <view wx:if="{{linkPartySheetRender.quickList.length}}" class="link-party-group">
+          <text class="quick-customers-label">{{linkPartySheetRender.candidates.length ? '其他常用熟客' : '点选常用熟客'}}</text>
+          <view class="quick-customers-list">
+            <button wx:for="{{linkPartySheetRender.quickList}}" wx:for-item="party" wx:key="id"
+              class="option-btn quick-customer-btn" disabled="{{busy || polling}}"
+              data-party="{{party.id}}" bindtap="selectLinkParty">{{party.name}}</button>
+          </view>
+        </view>
+        <picker wx:if="{{linkPartySheetRender.hasMoreCustomers}}" mode="selector" range="{{memoryNames}}"
+          disabled="{{busy || polling}}" bindchange="pickLinkPartyFromAll">
+          <view class="choice-select">从全部熟客里选</view>
+        </picker>
+        <view class="choice-remember" bindtap="toggleLinkPartyRemember">
+          <view class="choice-check {{linkPartySheet && linkPartySheet.remember ? 'checked' : ''}}">{{linkPartySheet && linkPartySheet.remember ? '✓' : ''}}</view>
+          <text class="choice-remember-text">记住「{{linkPartySheetRender.spoken}}」这个叫法，下次直接认</text>
+        </view>
+        <text wx:if="{{error}}" class="drawer-error">{{error}}</text>
+        <button class="card-btn-ghost sheet-cancel" bindtap="closeLinkPartySheet">取消</button>
+      </view>
+    </view>
+
     <view wx:if="{{priceEditSheetRender}}" class="sheet-mask sheet-mask-top {{priceEditSheet ? 'is-open' : 'is-closing'}}"
       bindtap="closePriceEditSheet">
       <view class="sheet-panel price-edit-panel {{priceEditSheet ? 'is-open' : 'is-closing'}} {{priceEditKeyboardHeight ? 'is-keyboard' : ''}}"
@@ -866,12 +910,18 @@
         </view>
         <view wx:if="{{priceEditSheetRender.partyId}}" class="price-edit-remember" bindtap="togglePriceModalRemember">
           <view class="choice-check {{priceEditSheet && priceEditSheet.remember ? 'checked' : ''}}">{{priceEditSheet && priceEditSheet.remember ? '✓' : ''}}</view>
-          <text class="price-edit-remember-text">记住为「{{priceEditSheetRender.customerName}}」的熟客价</text>
+          <view class="price-edit-remember-body">
+            <text class="price-edit-remember-text">记住为「{{priceEditSheetRender.customerName}}」的熟客价</text>
+            <text class="price-edit-remember-hint">默认记住下次自动带出；仅本单特价请取消勾选</text>
+          </view>
         </view>
         <view wx:elif="{{priceEditSheetRender.customerName !== '未命名客户'}}" class="price-edit-remember"
           bindtap="togglePriceModalCreateAndRemember">
           <view class="choice-check {{priceEditSheet && priceEditSheet.createAndRemember ? 'checked' : ''}}">{{priceEditSheet && priceEditSheet.createAndRemember ? '✓' : ''}}</view>
-          <text class="price-edit-remember-text">先将「{{priceEditSheetRender.customerName}}」建为熟客并记住此价</text>
+          <view class="price-edit-remember-body">
+            <text class="price-edit-remember-text">先将「{{priceEditSheetRender.customerName}}」建为熟客并记住此价</text>
+            <text class="price-edit-remember-hint">默认记住下次自动带出；仅本单特价请取消勾选</text>
+          </view>
         </view>
         <text wx:else class="price-edit-note">先填上客户店名后，即可建档并记住熟客价</text>
         <view class="price-input-box price-edit-input-box">

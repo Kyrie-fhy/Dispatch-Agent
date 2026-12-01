@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
 import { DeliveryEdits, deliveryLines, deliverySummary } from '../miniprogram/core/delivery-execution';
+import { normalizeMemoryText } from '../miniprogram/core/memory';
 import { Account, Party } from '../miniprogram/core/settlement';
 import {
   emptyTrip, latest, PickingLine, pickingList, previewTrip, resolveCustomerChoices, statusesFor,
@@ -167,11 +168,28 @@ export class TripStore {
       VALUES ($1, $2, 1, $3, $4)
     `, [accountId, draftId, JSON.stringify(customers), totalCents]);
 
+    const existingParties = await readParties(client, accountId);
+    const partiesByName = new Map<string, Party[]>();
+    for (const party of existingParties) {
+      const key = normalizeMemoryText(party.name);
+      if (!key) continue;
+      const list = partiesByName.get(key);
+      if (list) list.push(party);
+      else partiesByName.set(key, [party]);
+    }
+    const usedPartyIds = new Set<string>(preview.choices.flatMap(choice => choice ? [choice.id] : []));
     const newParties: Party[] = [];
     const linkedIds = customers.map((customer, index) => {
       const existing = preview.choices[index];
       if (existing) return existing.id;
+      const key = normalizeMemoryText(customer.customer);
+      const matches = key ? partiesByName.get(key) : undefined;
+      if (matches?.length === 1 && !usedPartyIds.has(matches[0].id)) {
+        usedPartyIds.add(matches[0].id);
+        return matches[0].id;
+      }
       const party = { id: randomUUID(), name: customer.customer };
+      usedPartyIds.add(party.id);
       newParties.push(party);
       return party.id;
     });

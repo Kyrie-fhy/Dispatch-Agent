@@ -922,3 +922,77 @@ test('agent add with an unmatched customerNumber never borrows the linked draft 
   const questions = turn.events.find(event => event.kind === 'questions')?.payload.questions ?? [];
   assert.ok(questions.some(question => question.text.includes('请填写客户名称')), JSON.stringify(questions));
 });
+
+test('7.4-3 createTrip deduplicates unique same-name party and keeps historical ambiguous parties untouched', { timeout: 20_000 }, async t => {
+  const stores = await isolatedDatabase(t);
+  const accountId = await login(stores, 'a');
+
+  // 第 1 趟新建「宏伟」
+  const first = await issue(stores, accountId, [freshCustomer('c1', '宏伟', '80')]);
+  const hongweiId = first.sheets[0].partyId;
+
+  // 第 2 趟再次以 partyId: null 确认出单「 宏伟 」-> 必须复用已有唯一 party，不再插重名脏数据
+  const second = await issue(stores, accountId, [freshCustomer('c2', ' 宏伟 ', '78')]);
+  assert.equal(second.sheets[0].partyId, hongweiId);
+  const directory = await stores.memory.customerDirectory(accountId);
+  assert.equal(directory.customers.filter(c => c.name.trim() === '宏伟').length, 1);
+  const resolved = await stores.memory.resolveCustomerMention(accountId, '宏伟(3)');
+  assert.equal(resolved.status, 'resolved');
+  assert.equal(resolved.customerId, hongweiId);
+
+  // 账号历史上已存在多条同名 party 时（手工造出 2 条历史同名），绝不静默乱选其中一条
+  const dupA = randomUUID();
+  const dupB = randomUUID();
+  await stores.db.query(
+    "INSERT INTO dispatch.parties (account_id, id, name) VALUES ($1, $2, '双店'), ($1, $3, '双店')",
+    [accountId, dupA, dupB],
+  );
+  const third = await issue(stores, accountId, [freshCustomer('c3', '双店', '66')]);
+  assert.notEqual(third.sheets[0].partyId, dupA);
+  assert.notEqual(third.sheets[0].partyId, dupB);
+  assert.equal((await stores.memory.resolveCustomerMention(accountId, '双店')).status, 'ambiguous');
+});
+
+test('7.4-3 DraftStore.save auto-links filled store name by canonical/alias/group-suffix and refreshes regular prices', { timeout: 20_000 }, async t => {
+  const stores = await isolatedDatabase(t);
+  const accountId = await login(stores, 'a');
+  const { sheets: [sheet] } = await issue(stores, accountId, [freshCustomer('seed', '宏伟', '80')]);
+  const hongweiId = sheet.partyId;
+  await stores.memory.bindCustomerAlias(accountId, { ...command(), customerId: hongweiId, alias: '老宏' });
+  await stores.memory.upsertCustomerPrice(accountId, hongweiId, {
+    ...command(), product: '鱼豆腐', brand: '', specification: '', unit: '件', unitPriceCents: 16800,
+  });
+
+  // 先保存一条未命名客户草稿，含：未定价鱼豆腐(件) + 手改价虾滑(箱)
+  const initial = await save(stores, accountId, [
+    customer('unnamed-1', '', undefined, [
+      { id: 'l-fish', product: '鱼豆腐', brand: '', specification: '', unit: '件', quantity: '2', price: null },
+      { id: 'l-manual', product: '虾滑', brand: '', specification: '', unit: '箱', quantity: '1', price: '210', priceSource: 'manual' },
+    ]),
+  ]);
+  assert.equal(initial.customers[0].partyId, undefined);
+  assert.equal(initial.customers[0].items[0].price, null);
+
+  // agentMemory 透传 aliases
+  const mem = await stores.memory.agentMemory(accountId, initial.id);
+  assert.deepEqual(mem.aliases, [{ customerId: hongweiId, alias: '老宏', normalizedAlias: '老宏' }]);
+
+  // 客户端通过 PUT /drafts/:id 补店名为「老宏(3)」且 partyId === undefined -> 服务端自动认人并重查熟客价
+  const updated = await stores.drafts.save(accountId, readSaveDraft(initial.id, {
+    ...command(),
+    revision: initial.revision,
+    customers: [{
+      ...initial.customers[0],
+      customer: '老宏(3)',
+    }],
+  }));
+  const linked = updated.customers[0];
+  assert.equal(linked.partyId, hongweiId);
+  assert.equal(linked.customer, '宏伟');
+  const fish = linked.items.find(item => item.id === 'l-fish');
+  const manual = linked.items.find(item => item.id === 'l-manual');
+  assert.equal(fish.price, '168.00');
+  assert.equal(fish.priceSource, 'customer_price');
+  assert.equal(manual.price, '210', '手改价必须保持不变');
+  assert.equal(manual.priceSource, 'manual');
+});

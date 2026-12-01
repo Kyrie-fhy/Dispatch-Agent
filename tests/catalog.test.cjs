@@ -899,3 +899,47 @@ test('7.4-2 enforces bulk, piece and exact unit tiers without cross-tier auto-pr
     spec: rows[2].specification, unit: '袋',
   }).status, 'no_match');
 });
+
+test('7.4-3 unit_mismatch branch falls back to explicit customer_prices while keeping spoken/manual priority and discontinued safety', () => {
+  const rows = variants([
+    record({ code: 'P1', original: '', brand: '安井', product: '鱼豆腐', packaging: '2.5kg', unit: '袋', price: '35' }),
+    record({ code: 'P2', original: '', brand: '旧牌', product: '停售丸', packaging: '1kg', unit: '袋', price: '20', status: '已下架' }),
+  ]);
+  const orderJian = line({ product: '鱼豆腐', brand: '', specification: '', unit: '件', quantity: '2' });
+  const regularJian = {
+    id: 'reg-fish-jian', customerId: 'cust-hw', catalogVariantId: null,
+    ...customerPriceKey(orderJian), priceCents: 16800, updatedAt: '2026-12-01T00:00:00Z',
+  };
+
+  // 库内仅有 袋，客户报 件 落入 unit_mismatch，但该客户对 (鱼豆腐, unit='件') 存有显式熟客价 -> 自动带出 customer_price。
+  const matched = priceFor(orderJian, rows, 'cust-hw', [], [regularJian]);
+  assert.equal(matched.catalogStatus, 'unit_mismatch');
+  assert.equal(matched.price, '168.00');
+  assert.equal(matched.priceSource, 'customer_price');
+
+  // 整件层 件 ↔ 箱 互通：存 件 报 箱 也命中同一熟客价，但绝不跨层套到 袋。
+  const matchedBox = priceFor({ ...orderJian, unit: '箱' }, rows, 'cust-hw', [], [regularJian]);
+  assert.equal(matchedBox.catalogStatus, 'unit_mismatch');
+  assert.equal(matchedBox.price, '168.00');
+  assert.equal(matchedBox.priceSource, 'customer_price');
+
+  const bagOrder = priceFor({ ...orderJian, unit: '袋' }, rows, 'cust-hw', [], [regularJian]);
+  assert.equal(bagOrder.price, '35.00');
+  assert.equal(bagOrder.priceSource, 'catalog');
+
+  // 原话报价与手改价仍严格高于显式熟客价。
+  const spoken = priceFor({ ...orderJian, price: '175', priceSource: 'spoken' }, rows, 'cust-hw', [], [regularJian]);
+  assert.equal(spoken.price, '175');
+  assert.equal(spoken.priceSource, 'spoken');
+
+  // 下架商品即使有库外熟客价，仍保留下架警告且不自动带价。
+  const stoppedOrder = line({ product: '停售丸', brand: '', specification: '', unit: '件', quantity: '1' });
+  const stoppedRegular = {
+    id: 'reg-stopped', customerId: 'cust-hw', catalogVariantId: null,
+    ...customerPriceKey(stoppedOrder), priceCents: 9000, updatedAt: '2026-12-01T00:00:00Z',
+  };
+  const stopped = priceFor(stoppedOrder, rows, 'cust-hw', [], [stoppedRegular]);
+  assert.equal(stopped.catalogStatus, 'discontinued');
+  assert.equal(stopped.price, null);
+  assert.match(stopped.priceHint, /已下架/);
+});

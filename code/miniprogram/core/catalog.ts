@@ -792,11 +792,11 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   );
   const clauseConjunction = /(?:另加|再加|加上|再要|再来|再拿|还有|另外|顺便|外加|以及)/;
   const priceLabel = new RegExp(`(?:单价|价格|价钱)${priceLabelEnd}`);
-  const totalPrefix = '(?:一共|总共|合计|总计|共计|总价|总金额|共收|共要|共需|总共算|一共算|共)';
-  const totalTail = '\\s*(?:是|为|收|算|付|卖|需要|需|要|得)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*$';
+  const totalPrefix = '(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合在一起|加在一起|合并|总价|总金额|共收|共要|共需|总共算|一共算|总共合|一共合|共)';
+  const totalTail = '\\s*(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合并|共)?\\s*(?:是|为|收|算|付|卖|需要|需|要|得|计)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*$';
   const totalLabel = new RegExp(`${totalPrefix}${totalTail}`);
   const totalWithQuantityLabel = new RegExp(
-    `${totalPrefix}\\s*(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*(?:${measures})\\s*(?:一共|总共|合计|总计|共计|共)?${totalTail}`,
+    `${totalPrefix}\\s*(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*(?:${measures})\\s*(?:合起来|加起来|合在一起|加在一起|合并)?${totalTail}`,
   );
   const unitIsKuai = new Set([line.unit, ...(line.units ?? [])].map(catalogKey).filter(Boolean)).has('块');
   const prices = new Set<number>();
@@ -818,7 +818,7 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const preUnit = local.match(leadingUnit)?.[1];
     const perUnit = after.match(trailingUnit)?.[1];
     const hasPriceLabel = priceLabel.test(local);
-    if (totalLabel.test(local) || (!preUnit && !perUnit && !hasPriceLabel && totalWithQuantityLabel.test(local))) continue;
+    if (!preUnit && !perUnit && !hasPriceLabel && (totalLabel.test(local) || totalWithQuantityLabel.test(local))) continue;
     const matchesUnit = (row: QuotedPriceLine) => {
       const units = new Set([row.unit, ...(row.units ?? [])].map(catalogKey).filter(Boolean));
       return (!preUnit || units.has(catalogKey(preUnit))) && (!perUnit || units.has(catalogKey(perUnit)));

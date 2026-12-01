@@ -1272,3 +1272,31 @@ test('7.4-fix R7-P0-1 restricts clauseAfter preemption to adnominal modifiers so
   assert.deepEqual(quotedLinePrices('试验店每箱12元水湾鱼肉丸两箱', laterFish, [earlierFish, laterFish]), [1200]);
   assert.deepEqual(quotedLinePrices('试验店每箱12元水湾鱼肉丸两箱', earlierFish, [earlierFish, laterFish]), []);
 });
+
+test('7.4-fix R7-P0-2 rejects colloquial combined-total phrases while keeping explicit unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+
+  // 1. 反向拦截：口语合价短语一律不得当作单价放行
+  for (const source of [
+    '甲店春卷500g 2袋，2袋合起来60元',
+    '甲店春卷2袋，2袋加起来60元',
+    '甲店春卷2袋，合并收60元',
+    '甲店春卷2袋，合共60元',
+    '甲店春卷2袋，统共约60元',
+    '甲店春卷2袋，拢共60元',
+    '甲店春卷2袋，总共2袋合起来60元',
+    '甲店春卷2袋，2袋合在一起算60元',
+    '甲店春卷2袋，2袋合并计60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `口语合价短语不得当作单价: ${source}`);
+  }
+
+  // 2. 正向放行：后接显式单价（每袋 / 单价 / 元/袋）不被合价词表误杀
+  for (const source of [
+    '甲店春卷2袋，2袋合起来，每袋30元',
+    '甲店春卷2袋，2袋加起来，单价30元',
+    '甲店春卷2袋，2袋合起来30元/袋',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价应正常放行: ${source}`);
+  }
+});

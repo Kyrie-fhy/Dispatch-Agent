@@ -778,6 +778,7 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   candidates: readonly QuotedPriceLine[] = [line]): number[] {
   const source = text.normalize('NFKC').toLowerCase();
   const boundary = /[。;；!！?？\r\n]/;
+  const strongBoundary = /[。!！?？\r\n]/;
   const measures = '[箱袋盒包板卷件桶瓶个支提排串罐听根片盘条只组份套斤块]|公斤|千克|kg(?![a-z])';
   const priceLabelConnector = '\\s*(?:是|算|定|报价|改成|改为|改到|调到|为)?\\s*[:：]?\\s*(?:大约|大概|约)?\\s*[¥￥]?\\s*';
   const priceLabelEnd = `${priceLabelConnector}$`;
@@ -838,6 +839,9 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
 
     const segment = local || (before.slice(0, -1).split(boundary).pop() ?? '');
     const localAfter = after.split(boundary)[0];
+    const strongLocal = before.split(strongBoundary).pop() ?? '';
+    const lastSemi = Math.max(strongLocal.lastIndexOf('；'), strongLocal.lastIndexOf(';'));
+    const semiPreceding = lastSemi >= 0 ? strongLocal.slice(0, lastSemi) : '';
     const clauseBefore = local.split(/[，,、]/).pop() ?? '';
     const clauseAfter = localAfter.split(/[，,、]/)[0] ?? '';
     const effectiveClauseAfter = adnominalAfter.test(clauseAfter) ? (clauseAfter.split(clauseConjunction)[0] ?? '') : '';
@@ -899,8 +903,20 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     };
     const clauseProductScore = (row: QuotedPriceLine) => nearest(productTerms(row), clauseBefore, effectiveClauseAfter);
     const useClauseProduct = candidates.some(row => clauseProductScore(row) > -Infinity);
-    const productScore = (row: QuotedPriceLine) =>
+    const baseProductScore = (row: QuotedPriceLine) =>
       useClauseProduct ? clauseProductScore(row) : nearest(productTerms(row), segment, localAfter);
+    const segmentCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], segment, localAfter);
+    const semiCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], semiPreceding, '');
+    const semiSwitchesCustomer = Boolean(semiPreceding) && candidates.some(row => {
+      const segScore = segmentCustomerScore(row);
+      if (segScore === -Infinity) return false;
+      const prevScore = semiCustomerScore(row);
+      return prevScore === -Infinity || candidates.some(other => semiCustomerScore(other) > prevScore);
+    });
+    const useSemiProduct = Boolean(semiPreceding) && !semiSwitchesCustomer
+      && candidates.every(row => baseProductScore(row) === -Infinity);
+    const productScore = (row: QuotedPriceLine) =>
+      useSemiProduct ? nearest(productTerms(row), semiPreceding, '') : baseProductScore(row);
     const product = productScore(line);
     if (line.requireProductMention && product === -Infinity) continue;
     // An incompatible unit cannot move a quote onto a different named product, closer customer, or closer specification.

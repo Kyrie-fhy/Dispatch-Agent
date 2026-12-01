@@ -3564,3 +3564,52 @@ test('7.4-fix R7-P0-4 strips negated edit-target unit phrases (不要改成袋/�
     }
   }
 });
+
+test('7.4-fix R7-P0-5 preserves explicit spoken price on semicolon-delimited omitted-product spec continuation and blocks cross-spec leakage', async () => {
+  const twoSpecCatalog = variants([
+    ['R7E1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R7E1', '2', '冻品', '春卷1kg', '', '春卷', '1kg', '单规格', '袋', '10', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  for (const [label, source] of [
+    ['fullwidth-semi', '甲店春卷500g 1袋；1kg 2袋，每袋60元'],
+    ['halfwidth-semi', '甲店春卷500g 1袋; 1kg 2袋，每袋60元'],
+  ]) {
+    // 1. 有货品库正向：模型只给 1kg 填 60 -> 500g 走库内 ¥6.00，1kg 保留 spoken ¥60，预览 12600 分
+    const rightDraft = draftWith(
+      item('春卷', { id: `r7-p0-5-ok-500-${label}`, specification: '500g', unit: '袋', quantity: '1', price: null }),
+      item('春卷', { id: `r7-p0-5-ok-1kg-${label}`, specification: '1kg', unit: '袋', quantity: '2', price: '60' }),
+    );
+    const rightRes = await applyCatalogToDraft(client, 'account', rightDraft, draftWith(), twoSpecCatalog, source);
+    const [r500, r1kg] = state(rightDraft);
+    assert.deepEqual([r500.price, r500.priceSource], ['6.00', 'catalog'], label);
+    assert.deepEqual([r1kg.price, r1kg.priceSource], ['60', 'spoken'], label);
+    assert.equal(Boolean(rightRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false, label);
+    assert.equal(previewTrip(rightDraft, true).totalCents, 12600, label);
+
+    // 2. 有货品库反向：模型误给 500g 填 60 -> 500g 清空非法报价并回落 ¥6.00，1kg 走库内 ¥10.00，预览 2600 分
+    const wrongDraft = draftWith(
+      item('春卷', { id: `r7-p0-5-bad-500-${label}`, specification: '500g', unit: '袋', quantity: '1', price: '60' }),
+      item('春卷', { id: `r7-p0-5-bad-1kg-${label}`, specification: '1kg', unit: '袋', quantity: '2', price: null }),
+    );
+    const wrongRes = await applyCatalogToDraft(client, 'account', wrongDraft, draftWith(), twoSpecCatalog, source);
+    const [w500, w1kg] = state(wrongDraft);
+    assert.deepEqual([w500.price, w500.priceSource], ['6.00', 'catalog'], label);
+    assert.deepEqual([w1kg.price, w1kg.priceSource], ['10.00', 'catalog'], label);
+    assert.ok(wrongRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'), label);
+    assert.equal(previewTrip(wrongDraft, true).totalCents, 2600, label);
+
+    // 3. 无货品库正向：500g 留空、1kg 保留 spoken ¥60
+    const noCatDraft = draftWith(
+      item('春卷', { id: `r7-p0-5-nc-500-${label}`, specification: '500g', unit: '袋', quantity: '1', price: null }),
+      item('春卷', { id: `r7-p0-5-nc-1kg-${label}`, specification: '1kg', unit: '袋', quantity: '2', price: '60' }),
+    );
+    const noCatRes = await applyCatalogToDraft(client, 'account', noCatDraft, draftWith(), [], source);
+    const [nc500, nc1kg] = state(noCatDraft);
+    assert.deepEqual([nc500.price, nc500.priceSource ?? null], [null, null], label);
+    assert.deepEqual([nc1kg.price, nc1kg.priceSource], ['60', 'spoken'], label);
+    assert.equal(Boolean(noCatRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false, label);
+    assert.equal(previewTrip(noCatDraft, true).totalCents, 12000, label);
+  }
+});

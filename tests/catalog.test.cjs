@@ -1339,3 +1339,34 @@ test('7.4-fix R7-P0-3 recognizes preposition leading unit pricing (按/以+单�
     assert.deepEqual(quotedLinePrices(source, giftSet), [], `否定报价不得放行: ${source}`);
   }
 });
+
+test('7.4-fix R7-P0-5 supports semicolon-delimited omitted-product quotes while isolating stores and strong boundaries', () => {
+  const row500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: true };
+  const row1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋', requireProductMention: true };
+  const yi1kg = { products: ['春卷'], customers: ['乙店'], specifications: ['1kg'], unit: '袋', requireProductMention: true };
+
+  // 1. 正向全/半角分号（含中文重量等价写法）：1kg 命中 [6000]，500g 返回 []
+  for (const source of [
+    '甲店春卷500g 1袋；1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋; 1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；1公斤 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row1kg, [row500, row1kg]), [6000], source);
+    assert.deepEqual(quotedLinePrices(source, row500, [row500, row1kg]), [], source);
+  }
+
+  // 2. 反向跨店隔离：后分号段切换至乙店时，绝不跨店继承甲店品名
+  const crossStore = '甲店春卷500g 1袋；乙店1kg 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(crossStore, yi1kg, [row500, yi1kg]), []);
+  assert.deepEqual(quotedLinePrices(crossStore, row500, [row500, yi1kg]), []);
+  assert.deepEqual(quotedLinePrices(crossStore, yi1kg), []);
+
+  // 3. 反向强边界：句号与换行绝不跨句继承品名
+  for (const source of [
+    '甲店春卷500g 1袋。1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋\n1kg 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row1kg, [row500, row1kg]), [], source);
+    assert.deepEqual(quotedLinePrices(source, row500, [row500, row1kg]), [], source);
+  }
+});

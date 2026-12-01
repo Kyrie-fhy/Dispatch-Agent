@@ -2836,3 +2836,80 @@ test('7.4-fix R5-P0-2 blocks cross-spec spoken price when source uses equivalent
     ['袋', '60', 'spoken', 'active']);
   assert.equal(Boolean(rightRes.decisions?.some(d => d.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
 });
+
+test('7.4-fix R5-P0-3 covers edit target verbs (改到/改至/换到/调到/调至/变为) without hurting price expressions', async () => {
+  const springRollCatalog = variants([
+    ['R5C1', '1', '冻品', '海欣春卷500g', '海欣', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const baseLine = (extra = {}) => item('春卷', {
+    id: 'r5-p0-3-roll', brand: '海欣', specification: '500g', unit: '袋', quantity: '2', price: '6', priceSource: 'spoken',
+    ...extra,
+  });
+
+  // 1. 反向拦截（有货品库 & 无货品库）：改到/改至/换到/调到/调至/变为 跨层换单位且模型漏传 unit
+  for (const [mode, catalogArg, catalogEnabled] of [
+    ['with-catalog', springRollCatalog, true],
+    ['no-catalog', [], false],
+  ]) {
+    for (const source of [
+      '甲店春卷从2袋改到1件，单价60元',
+      '甲店春卷从2袋改至1件，单价60元',
+      '把甲店春卷2袋换到1件，单价60元',
+      '甲店春卷从2袋调到1件，单价60元',
+      '甲店春卷从2袋调至1件，单价60元',
+      '甲店春卷由2袋变为1件，单价60元',
+    ]) {
+      const before = draftWith(baseLine({
+        brand: catalogEnabled ? '海欣' : '',
+        specification: catalogEnabled ? '500g' : '',
+        ...(catalogEnabled ? {
+          catalogProductId: springRollCatalog[0].productId,
+          catalogVariantId: springRollCatalog[0].variantId,
+          catalogStatus: 'active',
+        } : {}),
+      }));
+      const rawEdited = prepareEdits(
+        before, { operations: [{ action: 'update', target: 1, quantity: '1', price: '60' }] }, [], source,
+        undefined, false, undefined, catalogEnabled,
+      );
+      const edited = rawEdited.draft
+        ? rawEdited
+        : prepareEdits(
+          before, { operations: rawEdited.confirmation.operations }, [], source,
+          undefined, true, undefined, catalogEnabled,
+        );
+      assert.ok(edited.draft, `${mode} ${source}: ${JSON.stringify(edited)}`);
+      const res = await applyCatalogToDraft(client, 'account', edited.draft, before, catalogArg, source);
+      const [row] = state(edited.draft);
+      assert.deepEqual([row.unit, row.price, row.priceSource, row.catalogStatus], ['袋', null, null, 'unit_mismatch'],
+        `${mode} 必须优先识别改单目标新单位，绝不以旧单位放行跨层新价: ${source}`);
+      assert.match(row.priceHint, /原话未提到该计价单位/, `${mode}: ${source}`);
+      assert.ok(res.decisions?.some(d =>
+        d.ruleId === 'catalog.ungrounded_text_price_cleared' || d.ruleId === 'catalog.unit_mismatch_price_cleared'),
+      `${mode}: ${source}`);
+    }
+  }
+
+  // 2. 正向对照（有货品库 & 无货品库）：同单位改到、价格表达（单价调到8块）、以及模型正确传 unit='件' 均正常保存 spoken
+  for (const [mode, catalogArg, catalogEnabled] of [
+    ['with-catalog', springRollCatalog, true],
+    ['no-catalog', [], false],
+  ]) {
+    for (const [source, op, expected] of [
+      ['甲店春卷从2袋改到3袋，单价8元', { action: 'update', target: 1, quantity: '3', price: '8' }, ['3', '袋', '8', 'spoken']],
+      ['甲店春卷从2袋改到3，单价调到8块', { action: 'update', target: 1, quantity: '3', price: '8' }, ['3', '袋', '8', 'spoken']],
+      ['甲店春卷从2袋改到1件，单价60元', { action: 'update', target: 1, quantity: '1', unit: '件', price: '60' }, ['1', '件', '60', 'spoken']],
+    ]) {
+      const before = draftWith(baseLine({
+        brand: catalogEnabled ? '海欣' : '',
+        specification: catalogEnabled ? '500g' : '',
+      }));
+      const edited = prepareEdits(before, { operations: [op] }, [], source, undefined, false, undefined, catalogEnabled);
+      assert.ok(edited.draft, `${mode} ${source}: ${JSON.stringify(edited)}`);
+      await applyCatalogToDraft(client, 'account', edited.draft, before, catalogArg, source);
+      const [row] = state(edited.draft);
+      assert.deepEqual([row.quantity, row.unit, row.price, row.priceSource], expected, `${mode}: ${source}`);
+    }
+  }
+});

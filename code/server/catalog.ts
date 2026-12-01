@@ -673,12 +673,13 @@ function extractScopeUnits(
     `(?:^|[^\\d.])(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*(${alternation})(?![a-z])`,
     'gi',
   );
+  const editTargetVerbs = '改成|改为|改到|改至|换成|换为|换到|变更为|变为|调整为|调成|调到|调至';
   const editPattern = (alternation: string) => new RegExp(
-    `(?:改成|改为|换成|换为|变更为|调整为|调成|(?<!不要|别)按|单位(?:是|为|改成|改为|换成|换为|变更为|调整为|调成)?)\\s*(${alternation})(?![a-z])`,
+    `(?:${editTargetVerbs}|(?<!不要|别)按|单位(?:是|为|${editTargetVerbs})?)\\s*(${alternation})(?![a-z])`,
     'gi',
   );
   const editTargetPattern = (alternation: string) => new RegExp(
-    `(?<!单价|价格|价钱|卖价|售价)(?:改成|改为|换成|换为|变更为|调整为|调成)\\s*(?:(?:数量|单位)\\s*(?:是|为)?)?\\s*(?:(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*)?(${alternation})(?![a-z])`,
+    `(?<!(?:单价|价格|价钱|卖价|售价)\\s*)(?:${editTargetVerbs})\\s*(?:(?:数量|单位)\\s*(?:是|为)?)?\\s*(?:(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*)?(${alternation})(?![a-z])`,
     'gi',
   );
 

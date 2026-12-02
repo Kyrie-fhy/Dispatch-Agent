@@ -1497,3 +1497,43 @@ test('7.4-fix R8-P0-5 enforces single-line hard spec and leading customer guards
   assert.deepEqual(quotedLinePrices(flavorSource, rowOrig, [rowOrig, rowSpicy]), []);
   assert.deepEqual(quotedLinePrices(flavorSource, rowOrig, [rowOrig]), []);
 });
+
+test('7.4-fix R9-P0-1 expands clauseConjunction via adverb-verb composition so appended items never steal earlier quotes', () => {
+  const springRoll500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const springRoll1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const yiSpringRoll = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋' };
+  const dumpling = { products: ['水饺'], customers: ['甲店'], specifications: [''], unit: '袋' };
+
+  // 1. 反向拦截：另要/还要/又加/另订/另拿/顺带/再配 接水饺、1公斤、乙店春卷 -> 前项春卷保留 [6000]，后置新货返回 []
+  for (const [source, appended] of [
+    ['甲店春卷500g 1袋，每袋60元另要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，60元一袋另要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元还要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元又加水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元另订水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元另拿水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元顺带水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元再配1公斤2袋', springRoll1kg],
+    ['甲店春卷500g 1袋，每袋60元另要1公斤2袋', springRoll1kg],
+    ['甲店春卷500g 1袋，每袋60元另要乙店春卷2袋', yiSpringRoll],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRoll500, [springRoll500, appended]), [6000], `前项春卷应保留报价: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, appended, [springRoll500, appended]), [], `后置追加新货不得抢走前项报价: ${source}`);
+  }
+
+  // 2. 正向对照：省略或带「的」前置报价仍归属后置目标项，其余返回 []
+  for (const [source, loser, winner] of [
+    ['甲店春卷500g 1袋，60元一袋水饺要2袋', springRoll500, dumpling],
+    ['甲店春卷500g 1袋，每袋60元水饺要2袋', springRoll500, dumpling],
+    ['甲店春卷500g 1袋，60元一袋1公斤要2袋', springRoll500, springRoll1kg],
+    ['甲店春卷500g 1袋，60元一袋乙店春卷要2袋', springRoll500, yiSpringRoll],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, loser, [loser, winner]), [], source);
+    assert.deepEqual(quotedLinePrices(source, winner, [loser, winner]), [6000], source);
+  }
+
+  const adnomPlusAppend = '甲店春卷500g 1袋，60元一袋的1公斤要2袋另要水饺2袋';
+  assert.deepEqual(quotedLinePrices(adnomPlusAppend, springRoll500, [springRoll500, springRoll1kg, dumpling]), []);
+  assert.deepEqual(quotedLinePrices(adnomPlusAppend, springRoll1kg, [springRoll500, springRoll1kg, dumpling]), [6000]);
+  assert.deepEqual(quotedLinePrices(adnomPlusAppend, dumpling, [springRoll500, springRoll1kg, dumpling]), []);
+});

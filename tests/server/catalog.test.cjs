@@ -4135,3 +4135,36 @@ test('7.4-fix R9-P0-5 blocks omitted-row quote leakage across repeated product n
   assert.equal(Boolean(fullRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
   assert.equal(previewTrip(fullDraft, true).totalCents, 12600);
 });
+
+test('7.4-fix R10-P0-1 keeps earlier spring roll quote when followed by 还想要水饺2袋 and clears leaked dumpling quote', async () => {
+  const twoProdCatalog = variants([
+    ['R10A1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+    ['R10A2', '1', '冻品', '水饺', '', '水饺', '', '单规格', '袋', '20', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const source = '甲店春卷500g 1袋，每袋60元还想要水饺2袋';
+
+  // 1. 模型两行都填 price: '60' -> 春卷保留 spoken ¥60、水饺清空非法报价回落 ¥20.00，预览 10000 分
+  const bothQuoted = draftWith(
+    item('春卷', { id: 'r10-p0-1-both-roll', specification: '500g', unit: '袋', quantity: '1', price: '60' }),
+    item('水饺', { id: 'r10-p0-1-both-dumpling', specification: '', unit: '袋', quantity: '2', price: '60' }),
+  );
+  const bothRes = await applyCatalogToDraft(client, 'account', bothQuoted, draftWith(), twoProdCatalog, source);
+  const [bRoll, bDumpling] = state(bothQuoted);
+  assert.deepEqual([bRoll.unit, bRoll.price, bRoll.priceSource, bRoll.catalogStatus], ['袋', '60', 'spoken', 'active']);
+  assert.deepEqual([bDumpling.unit, bDumpling.price, bDumpling.priceSource, bDumpling.catalogStatus], ['袋', '20.00', 'catalog', 'active']);
+  assert.ok(bothRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'));
+  assert.equal(previewTrip(bothQuoted, true).totalCents, 10000);
+
+  // 2. 模型只给春卷填 price: '60' -> 春卷保留 spoken ¥60、水饺走库内 ¥20.00，预览 10000 分
+  const onlyRoll = draftWith(
+    item('春卷', { id: 'r10-p0-1-only-roll', specification: '500g', unit: '袋', quantity: '1', price: '60' }),
+    item('水饺', { id: 'r10-p0-1-only-dumpling', specification: '', unit: '袋', quantity: '2', price: null }),
+  );
+  const onlyRes = await applyCatalogToDraft(client, 'account', onlyRoll, draftWith(), twoProdCatalog, source);
+  const [okRoll, okDumpling] = state(onlyRoll);
+  assert.deepEqual([okRoll.unit, okRoll.price, okRoll.priceSource, okRoll.catalogStatus], ['袋', '60', 'spoken', 'active']);
+  assert.deepEqual([okDumpling.unit, okDumpling.price, okDumpling.priceSource, okDumpling.catalogStatus], ['袋', '20.00', 'catalog', 'active']);
+  assert.equal(Boolean(onlyRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
+  assert.equal(previewTrip(onlyRoll, true).totalCents, 10000);
+});

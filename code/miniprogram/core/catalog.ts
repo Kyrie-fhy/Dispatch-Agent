@@ -796,7 +796,10 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   );
   const afterMeasure = new RegExp(`^\\s*(?:${measures})`);
   const quoteTail = new RegExp(`^\\s*(?:元|块)?钱?\\s*(?:(?:[/／一1]|每)\\s*(?:${measures}))?\\s*的?\\s*`);
-  const clauseConjunction = /(?:(?:另|再|还|又|外|顺|多)\s*(?:加|要|来|拿|补|添|带|订|买|配|给|送|发)|加上|还有|另外|顺便|顺手|外加|以及|此外|并且|而且|然后|接着|同时)/;
+  const appendBridge = '(?:(?:想|需|得|准备|打算|顺便|顺手|继续|帮我|给我|替我|多|再|另|还)\\s*)*';
+  const clauseConjunction = new RegExp(
+    `(?:(?:另|再|还|又|外|顺|多)\\s*${appendBridge}(?:加|要|来|拿|补|添|带|订|买|配|给|送|发|需要|想要)|加上|还有|另外|顺便|顺手|外加|以及|此外|并且|而且|然后|接着|同时)`,
+  );
   const priceLabel = new RegExp(`(?:单价|价格|价钱)${priceLabelEnd}`);
   const totalPrefix = '(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合在一起|加在一起|合并|总价|总金额|共收|共要|共需|总共算|一共算|总共合|一共合|共)';
   const totalAdverbs = '(?:也就是|也就|就是|只是|仅仅|不过|才|就|只|仅|全|都)';

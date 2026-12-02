@@ -1643,3 +1643,39 @@ test('7.4-fix R9-P0-5 enforces segment-wide hard spec and leading customer guard
   // 既有无 specifications 行不被误杀
   assert.deepEqual(quotedLinePrices('甲店春卷500g 2袋，每袋30元', rowNoSpec), [3000]);
 });
+
+test('7.4-fix R10-P0-1 allows modal/auxiliary/colloquial buffers in clauseConjunction so 还想要/还需要/还得要/另帮我要 never steal earlier quotes', () => {
+  const springRoll500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const springRoll1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const yiSpringRoll = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋' };
+  const dumpling = { products: ['水饺'], customers: ['甲店'], specifications: [''], unit: '袋' };
+
+  // 1. 反向拦截：还想要/还需要/还得要/再想要/另帮我要/还准备加 接水饺、1公斤、乙店春卷 -> 前项春卷保留 [6000]，后置新货返回 []
+  for (const [source, appended] of [
+    ['甲店春卷500g 1袋，每袋60元还想要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元还需要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元还得要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元再想要1公斤2袋', springRoll1kg],
+    ['甲店春卷500g 1袋，每袋60元另帮我要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，60元一袋还想要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元还准备加乙店春卷2袋', yiSpringRoll],
+    ['甲店春卷500g 1袋，每袋60元再给我加水饺2袋', dumpling],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRoll500, [springRoll500, appended]), [6000], `前项春卷应保留报价: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, appended, [springRoll500, appended]), [], `后置追加新货不得抢走前项报价: ${source}`);
+  }
+
+  // 2. 正向对照：无追加副词的前置报价仍归属后置目标项，其余返回 []
+  for (const [source, loser, winner] of [
+    ['甲店春卷500g 1袋，60元一袋水饺要2袋', springRoll500, dumpling],
+    ['甲店春卷500g 1袋，60元一袋想要水饺2袋', springRoll500, dumpling],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, loser, [loser, winner]), [], source);
+    assert.deepEqual(quotedLinePrices(source, winner, [loser, winner]), [6000], source);
+  }
+
+  const adnomPlusModalAppend = '甲店春卷500g 1袋，60元一袋的1公斤要2袋还想要水饺2袋';
+  assert.deepEqual(quotedLinePrices(adnomPlusModalAppend, springRoll500, [springRoll500, springRoll1kg, dumpling]), []);
+  assert.deepEqual(quotedLinePrices(adnomPlusModalAppend, springRoll1kg, [springRoll500, springRoll1kg, dumpling]), [6000]);
+  assert.deepEqual(quotedLinePrices(adnomPlusModalAppend, dumpling, [springRoll500, springRoll1kg, dumpling]), []);
+});

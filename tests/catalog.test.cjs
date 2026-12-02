@@ -1565,3 +1565,45 @@ test('7.4-fix R9-P0-2 rejects combined-total phrases with chained limiting/modal
     assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价应正常放行: ${source}`);
   }
 });
+
+test('7.4-fix R9-P0-3 expands priceLabelConnector with adverbs and payment verbs to block cross-unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  const dumplingBox = { products: ['水饺'], customers: ['甲店'], unit: '箱' };
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+
+  // 1. 反向拦截（袋装行）：每箱/每套/按套/以箱 叠加限定副词与收付动词，一律拦截
+  for (const source of [
+    '甲店春卷500g 2袋，每箱只收60元',
+    '甲店春卷500g 2袋，每箱就卖60元',
+    '甲店春卷500g 2袋，每箱收60元',
+    '甲店春卷500g 2袋，每套只要60元',
+    '甲店春卷500g 2袋，每箱也就只收60元',
+    '甲店春卷500g 2袋，按套只收60元',
+    '甲店春卷500g 2袋，以箱仅收60元',
+    '甲店春卷500g 2袋，每套的价格只收60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `异单位收付/限定副词报价不得穿透袋装行: ${source}`);
+  }
+
+  // 2. 正向放行（同单位行）与价格标签/尾部前瞻
+  for (const [source, row, expected] of [
+    ['甲店水饺2箱，每箱只收60元', dumplingBox, [6000]],
+    ['甲店水饺2箱，每箱就卖60元', dumplingBox, [6000]],
+    ['甲店礼盒2套，每套只要60元', giftSet, [6000]],
+    ['甲店礼盒2套，按套只收60元', giftSet, [6000]],
+    ['甲店春卷2袋，单价只收8元', springRollBag, [800]],
+    ['甲店春卷2袋，价格也就60元', springRollBag, [6000]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), expected, `同单位报价应正常放行: ${source}`);
+  }
+  assert.deepEqual(quotedLinePrices('甲店春卷2袋60元每箱只收80元', springRollBag), [6000]);
+
+  // 3. 否定报价拦截
+  for (const [source, row] of [
+    ['甲店水饺2箱，不要每箱只收60元', dumplingBox],
+    ['甲店礼盒2套，不要按套只收60元', giftSet],
+    ['甲店水饺2箱，不是只收60元', dumplingBox],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), [], `否定报价不得放行: ${source}`);
+  }
+});

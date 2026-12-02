@@ -3966,3 +3966,31 @@ test('7.4-fix R9-P0-2 blocks chained-adverb combined-total quote on catalog and 
     assert.equal(Boolean(posRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false, label);
   }
 });
+
+test('7.4-fix R9-P0-3 blocks cross-unit 每箱只收/每套就卖 quotes while preserving same-unit quote', async () => {
+  const springRollCatalog = variants([
+    ['R9C1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 反向拦截：库内春卷 ¥6/袋，「每箱只收60元」与「每套就卖60元」模型吐 2袋 × ¥60 -> 清空非法报价回落 ¥6.00，预览 1200 分
+  for (const [label, source] of [
+    ['box-only-charge', '甲店春卷500g 2袋，每箱只收60元'],
+    ['set-just-sell', '甲店春卷500g 2袋，每套就卖60元'],
+  ]) {
+    const negDraft = draftWith(item('春卷', { id: `r9-p0-3-neg-${label}`, specification: '500g', unit: '袋', quantity: '2', price: '60' }));
+    const negRes = await applyCatalogToDraft(client, 'account', negDraft, draftWith(), springRollCatalog, source);
+    const [negRow] = state(negDraft);
+    assert.deepEqual([negRow.unit, negRow.price, negRow.priceSource, negRow.catalogStatus], ['袋', '6.00', 'catalog', 'active'], label);
+    assert.ok(negRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'), label);
+    assert.equal(previewTrip(negDraft, true).totalCents, 1200, label);
+  }
+
+  // 正向对照：同单位水饺「甲店水饺2箱，每箱只收60元」保留 spoken ¥60，预览 12000 分
+  const posDraft = draftWith(item('水饺', { id: 'r9-p0-3-pos-dumpling', unit: '箱', quantity: '2', price: '60' }));
+  const posRes = await applyCatalogToDraft(client, 'account', posDraft, draftWith(), springRollCatalog, '甲店水饺2箱，每箱只收60元');
+  const [posRow] = state(posDraft);
+  assert.deepEqual([posRow.unit, posRow.price, posRow.priceSource], ['箱', '60', 'spoken']);
+  assert.equal(previewTrip(posDraft, true).totalCents, 12000);
+  assert.equal(Boolean(posRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
+});

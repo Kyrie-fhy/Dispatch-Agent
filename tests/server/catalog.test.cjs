@@ -4222,3 +4222,39 @@ test('7.4-fix R10-P0-3 blocks cross-unit 每箱只报/每套优惠后只报 quot
   assert.equal(previewTrip(posDraft, true).totalCents, 12000);
   assert.equal(Boolean(posRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
 });
+
+test('7.4-fix R10-P0-4 blocks buffered/benefactive negated quotes on catalog and no-catalog paths while preserving positive quotes', async () => {
+  const springRollCatalog = variants([
+    ['R10D1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  for (const [label, catalogArg, expectedPrice, expectedSource, expectedCents] of [
+    ['with-catalog', springRollCatalog, '6.00', 'catalog', 1200],
+    ['no-catalog', [], null, null, 0],
+  ]) {
+    for (const [tag, source] of [
+      ['to-me', '甲店春卷500g 2袋，不要给我按每袋60元'],
+      ['to-shop', '甲店春卷500g 2袋，不要给甲店按每袋60元'],
+    ]) {
+      const negDraft = draftWith(item('春卷', { id: `r10-p0-4-neg-${label}-${tag}`, specification: '500g', unit: '袋', quantity: '2', price: '60' }));
+      const negRes = await applyCatalogToDraft(client, 'account', negDraft, draftWith(), catalogArg, source);
+      const [negRow] = state(negDraft);
+      assert.deepEqual([negRow.price, negRow.priceSource], [expectedPrice, expectedSource], `${label}/${tag}`);
+      assert.ok(negRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'), `${label}/${tag}`);
+      assert.equal(previewTrip(negDraft, true).totalCents, expectedCents, `${label}/${tag}`);
+    }
+
+    for (const [tag, source] of [
+      ['comma-not-spicy', '不要辣，甲店春卷500g 2袋每袋60元'],
+      ['affirmative-give-me', '甲店春卷500g 2袋，给我按每袋60元'],
+    ]) {
+      const posDraft = draftWith(item('春卷', { id: `r10-p0-4-pos-${label}-${tag}`, specification: '500g', unit: '袋', quantity: '2', price: '60' }));
+      const posRes = await applyCatalogToDraft(client, 'account', posDraft, draftWith(), catalogArg, source);
+      const [posRow] = state(posDraft);
+      assert.deepEqual([posRow.price, posRow.priceSource], ['60', 'spoken'], `${label}/${tag}`);
+      assert.equal(previewTrip(posDraft, true).totalCents, 12000, `${label}/${tag}`);
+      assert.equal(Boolean(posRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false, `${label}/${tag}`);
+    }
+  }
+});

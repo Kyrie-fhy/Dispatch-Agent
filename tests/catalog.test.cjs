@@ -1745,3 +1745,39 @@ test('7.4-fix R10-P0-3 expands priceLabelConnector and prepositionUnitSuffix wit
   // 3. 尾部前瞻保底：不把后续「每箱只报80元」吃成前价的尾单位
   assert.deepEqual(quotedLinePrices('甲店春卷2袋60元每箱只报80元', springRollBag), [6000]);
 });
+
+test('7.4-fix R10-P0-4 blocks negated quotes across controlled clause bridges without false positives on 不辣春卷 or comma clauses', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+  const spicyRollBag = { products: ['不辣春卷', '春卷'], customers: ['甲店'], unit: '袋' };
+  const dumplingBox = { products: ['荠菜饺'], customers: ['甲店'], unit: '盒' };
+
+  // 1. 反向拦截：含缓冲词/受益对象的前置与后置否定报价一律返回 []
+  for (const source of [
+    '甲店春卷500g 2袋，不要给我按每袋60元',
+    '甲店春卷500g 2袋，不要给甲店按每袋60元',
+    '甲店春卷500g 2袋，别帮我按袋算60元',
+    '甲店春卷500g 2袋，不要随便每袋收60元',
+    '甲店春卷500g 2袋，不要给我报60元',
+    '甲店春卷500g 2袋，别给我算60元一袋',
+    '甲店春卷500g 2袋，不要给甲店单价60元',
+    '甲店春卷500g 2袋，不给甲店按每袋60元',
+    '甲店春卷500g 2袋，别给我60元一袋',
+    '甲店春卷500g 2袋，不要给我60元/袋',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `含缓冲/对象的否定报价不得放行: ${source}`);
+  }
+
+  // 2. 正向不误伤：逗号分隔否定、产品名含「不辣」、肯定句「给我按每袋60元」与口语「按六块」均正常返回整数分
+  const unnamedRollBag = { products: ['春卷'], unit: '袋' };
+  for (const [source, row, expected] of [
+    ['不要辣，甲店春卷500g 2袋每袋60元', springRollBag, [6000]],
+    ['不要忘了，每袋60元', unnamedRollBag, [6000]],
+    ['甲店春卷500g 2袋，不要忘了，每袋60元', springRollBag, [6000]],
+    ['甲店不辣春卷500g 2袋每袋60元', spicyRollBag, [6000]],
+    ['不辣春卷每袋60元', spicyRollBag, [6000]],
+    ['甲店春卷500g 2袋，给我按每袋60元', springRollBag, [6000]],
+    ['甲店荠菜饺2盒按六块', dumplingBox, [600]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), expected, `正向报价不得被否定桥接误伤: ${source}`);
+  }
+});

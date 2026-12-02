@@ -790,8 +790,14 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   const leadingUnit = new RegExp(
     `(?:每\\s*(${measures})${unitPriceSuffix}|(?:(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?)按|(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?|[可所])以)\\s*(?:每\\s*)?(${measures})${prepositionUnitSuffix})${priceLabelEnd}`,
   );
+  const strongNegation = '(?:不要|不用|别再|不再|不能|不可|不得|不是|并非|别|勿)';
+  const quoteNegBridge = '[^\\d，,、。;；!！?？\\r\\n]{0,12}?';
+  const negatedQuotePrefix = `(?:${strongNegation}\\s*${quoteNegBridge}|(?<!不)不\\s*(?:(?:再|给|帮|替|跟|乱|随便|直接|擅自)[^\\d，,、。;；!！?？\\r\\n]{0,8}?)?|(?<!并)非\\s*(?:再\\s*)?)`;
   const negatedQuote = new RegExp(
-    `(?:(?:不是|并非)${priceLabelEnd}|(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?(?:[按以]\\s*(?:每\\s*)?(?:${measures})${prepositionUnitSuffix}|每\\s*(?:${measures})${unitPriceSuffix}|按)${priceLabelEnd})`,
+    `(?:(?:不是|并非)${priceLabelEnd}`
+    + `|${negatedQuotePrefix}(?:[按以]\\s*(?:每\\s*)?(?:${measures})${prepositionUnitSuffix}|每\\s*(?:${measures})${unitPriceSuffix}|按(?:\\s*每)?|单价|价格|价钱)${priceLabelEnd}`
+    + `|(?:${strongNegation}\\s*${quoteNegBridge}|(?<!不)不\\s*(?:再|给|帮|替|跟|乱|随便|直接|擅自)[^\\d，,、。;；!！?？\\r\\n]{0,8}?)(?:${priceVerbs})\\s*${discountPrefix}(?:${quoteAdverbs}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*$`
+    + `|(?:${strongNegation}\\s*${quoteNegBridge}|(?<!不)不\\s*(?:再\\s*)?)(?:给我|帮我|替我)\\s*${discountPrefix}(?:${quoteAdverbs}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*$)`,
   );
   const trailingUnit = new RegExp(
     `^\\s*(?:元|块)?钱?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})${unitPriceSuffix}${priceLabelConnector}[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,

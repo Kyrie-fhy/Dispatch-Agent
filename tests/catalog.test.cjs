@@ -1781,3 +1781,41 @@ test('7.4-fix R10-P0-4 blocks negated quotes across controlled clause bridges wi
     assert.deepEqual(quotedLinePrices(source, row), expected, `正向报价不得被否定桥接误伤: ${source}`);
   }
 });
+
+test('7.4-fix R10-P0-6 tightens segment customer check to segment + effectiveClauseAfter so trailing comma clauses mentioning the original customer never cause cross-store leakage', () => {
+  const row500Req = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: true };
+  const row500Opt = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: false };
+  const yi500 = { products: ['春卷'], customers: ['乙店'], specifications: ['500g'], unit: '袋', requireProductMention: true };
+  const yiAny = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋', requireProductMention: true };
+  const beltFish = { products: ['带鱼', '新到带鱼'], customers: ['王记餐饮'], unit: '箱' };
+
+  // 1. 单候选漏行反向拦截（requireProductMention 为 true 或 false）：报价后逗号新句或追加连词回提甲店绝不得跳过乙店领起校验
+  for (const source of [
+    '甲店春卷500g 1袋；乙店春卷500g 2袋，每袋60元，甲店那份照旧',
+    '甲店春卷500g 1袋；乙店春卷500g 2袋，每袋60元另要甲店水饺2袋',
+    '甲店春卷500g 1袋。乙店春卷500g 2袋，每袋60元，甲店那份照旧',
+    '甲店春卷500g 1袋；乙店春卷1kg 2袋，每袋60元，甲店那份照旧',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row500Req, [row500Req]), [], `requireProductMention=true 漏行不得借后文逗号句串店: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, row500Opt, [row500Opt]), [], `requireProductMention=false 漏行不得借后文逗号句串店: ${source}`);
+  }
+
+  // 2. 正向不回退：双候选下乙店拿 [6000]、甲店返回 []
+  const trailingRepeat = '甲店春卷500g 1袋；乙店春卷500g 2袋，每袋60元，甲店那份照旧';
+  assert.deepEqual(quotedLinePrices(trailingRepeat, yi500, [row500Req, yi500]), [6000]);
+  assert.deepEqual(quotedLinePrices(trailingRepeat, row500Req, [row500Req, yi500]), []);
+
+  // 前置报价 + 客户在 effectiveClauseAfter 内 -> 乙店命中 [6000]、甲店返回 []
+  const leadingYi = '甲店春卷500g 1袋，60元一袋的乙店春卷要2袋';
+  assert.deepEqual(quotedLinePrices(leadingYi, yiAny, [row500Req, yiAny]), [6000]);
+  assert.deepEqual(quotedLinePrices(leadingYi, row500Req, [row500Req, yiAny]), []);
+
+  // 多货品同段共享领起客户 -> 正常放行 [12000]
+  assert.deepEqual(
+    quotedLinePrices('王记餐饮两箱巧总管响铃卷、一箱德炎龙虾尾、新到带鱼一箱每箱120元、临时冻虾一箱', beltFish),
+    [12000],
+  );
+
+  // 分号后直接前置报价接逗号甲店 -> 不被领起客户校验误杀，正常放行 [6000]
+  assert.deepEqual(quotedLinePrices('甲店春卷500g 1袋；每袋60元，甲店春卷500g 2袋', row500Req), [6000]);
+});

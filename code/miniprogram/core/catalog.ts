@@ -980,7 +980,7 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
         if (nearestSpec(rowHardSpecs, rowSpecSeg, rowSpecAfter) === -Infinity) return false;
       }
       const rowHasCustomer = (row.customers ?? []).some(c => c.trim().length > 0);
-      const customerMissingInSegment = rowHasCustomer && nearest(row.customers ?? [], segment, localAfter) === -Infinity;
+      const customerMissingInSegment = rowHasCustomer && nearest(row.customers ?? [], segment, effectiveClauseAfter) === -Infinity;
       if (isSemiOmittedProduct || customerMissingInSegment) {
         const { raw: leadRaw, stripped: leadStripped } = segmentLeadingFor(row);
         if (leadStripped) {
@@ -1005,7 +1005,7 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
       }
       return true;
     };
-    const segmentCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], segment, localAfter);
+    const segmentCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], segment, effectiveClauseAfter);
     const semiCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], semiPreceding, '');
     const semiSwitchesCustomer = Boolean(semiPreceding) && candidates.some(row => {
       const segScore = segmentCustomerScore(row);

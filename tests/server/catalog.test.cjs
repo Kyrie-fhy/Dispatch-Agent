@@ -4344,3 +4344,41 @@ test('7.4-fix R10-P0-5 strips negated edit-target units across arbitrary benefac
     }
   }
 });
+
+test('7.4-fix R10-P0-6 blocks omitted-row cross-store quote leakage when a trailing comma clause mentions the original customer', async () => {
+  const springRollCatalog = variants([
+    ['R10F1', '1', '冻品', '春卷500g', '', '春卷', '500g', '单规格', '袋', '6', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+  const multiCustomerDraft = (...entries) => ({
+    id: 'draft-r10-p0-6',
+    revision: 1,
+    customers: entries.map(([id, customer, items]) => ({ id, customer, partyId: null, items })),
+  });
+  const source = '甲店春卷500g 1袋；乙店春卷500g 2袋，每袋60元，甲店那份照旧';
+
+  // 1. 漏行反向（有库 + 无库）：模型漏掉乙店仅返回甲店 500g 且填 price: '60' -> 清空非法报价，有库回落 ¥6.00（预览 600 分），无库留空（预览 0 分）
+  for (const [label, catalogArg, expectedPrice, expectedSource, expectedCents] of [
+    ['with-catalog', springRollCatalog, '6.00', 'catalog', 600],
+    ['no-catalog', [], null, null, 0],
+  ]) {
+    const d = draftWith(item('春卷', { id: `r10-p0-6-leak-${label}`, specification: '500g', unit: '袋', quantity: '1', price: '60' }));
+    const res = await applyCatalogToDraft(client, 'account', d, draftWith(), catalogArg, source);
+    const [row] = state(d);
+    assert.deepEqual([row.price, row.priceSource], [expectedPrice, expectedSource], label);
+    assert.ok(res.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared'), label);
+    assert.equal(previewTrip(d, true).totalCents, expectedCents, label);
+  }
+
+  // 2. 正向对照：两行完整返回时甲店走库内 ¥6.00、乙店保留 spoken ¥60（预览 12600 分）
+  const fullDraft = multiCustomerDraft(
+    ['c-jia', '甲店', [item('春卷', { id: 'r10-p0-6-full-jia', specification: '500g', unit: '袋', quantity: '1', price: null })]],
+    ['c-yi', '乙店', [item('春卷', { id: 'r10-p0-6-full-yi', specification: '500g', unit: '袋', quantity: '2', price: '60' })]],
+  );
+  const fullRes = await applyCatalogToDraft(client, 'account', fullDraft, multiCustomerDraft(), springRollCatalog, source);
+  const [fJia, fYi] = state(fullDraft);
+  assert.deepEqual([fJia.price, fJia.priceSource], ['6.00', 'catalog']);
+  assert.deepEqual([fYi.price, fYi.priceSource], ['60', 'spoken']);
+  assert.equal(Boolean(fullRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
+  assert.equal(previewTrip(fullDraft, true).totalCents, 12600);
+});

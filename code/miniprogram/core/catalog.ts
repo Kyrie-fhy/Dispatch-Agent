@@ -801,9 +801,10 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     `(?:(?:另|再|还|又|外|顺|多)\\s*${appendBridge}(?:加|要|来|拿|补|添|带|订|买|配|给|送|发|需要|想要)|加上|还有|另外|顺便|顺手|外加|以及|此外|并且|而且|然后|接着|同时)`,
   );
   const priceLabel = new RegExp(`(?:单价|价格|价钱)${priceLabelEnd}`);
-  const totalPrefix = '(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合在一起|加在一起|合并|总价|总金额|共收|共要|共需|总共算|一共算|总共合|一共合|共)';
-  const totalAdverbs = '(?:也就是|也就|就是|只是|仅仅|不过|才|就|只|仅|全|都)';
-  const totalTail = `\\s*(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合并|共)?\\s*(?:${totalAdverbs}\\s*)*(?:是|为|收|算|付|卖|需要|需|要|得|计|给)?\\s*(?:${totalAdverbs}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*$`;
+  const strongTotalMarker = /(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合在一起|加在一起|合并|总价|总金额|共收|共要|共需|共付|共卖|共算|共给|共得|总共算|一共算|总共合|一共合)/;
+  const totalPrefix = '(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合在一起|加在一起|合并|总价|总金额|共收|共要|共需|共付|共卖|共算|共给|共得|总共算|一共算|总共合|一共合|共)';
+  const totalModifiers = '(?:也就是|也就|就是|只是|仅仅|不过|才|就|只|仅|全|都|优惠后|折后|打折后|减免后|满减后|抹零后|算下来|合下来|最后|最终|实收|净收|实付|到手)';
+  const totalTail = `\\s*(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合并|共)?\\s*(?:${totalModifiers}\\s*)*(?:是|为|收|算|付|卖|需要|需|要|得|计|给)?\\s*(?:${totalModifiers}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*$`;
   const totalLabel = new RegExp(`${totalPrefix}${totalTail}`);
   const totalWithQuantityLabel = new RegExp(
     `${totalPrefix}\\s*(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*(?:${measures})\\s*(?:合起来|加起来|合在一起|加在一起|合并)?${totalTail}`,
@@ -829,7 +830,11 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const preUnit = leadingMatch?.[1] ?? leadingMatch?.[2];
     const perUnit = after.match(trailingUnit)?.[1];
     const hasPriceLabel = priceLabel.test(local);
-    if (!preUnit && !perUnit && !hasPriceLabel && (totalLabel.test(local) || totalWithQuantityLabel.test(local))) continue;
+    const clauseBefore = local.split(/[，,、]/).pop() ?? '';
+    if (
+      !preUnit && !perUnit && !hasPriceLabel
+      && (totalLabel.test(local) || totalWithQuantityLabel.test(local) || strongTotalMarker.test(clauseBefore))
+    ) continue;
     const matchesUnit = (row: QuotedPriceLine) => {
       const units = new Set([row.unit, ...(row.units ?? [])].map(catalogKey).filter(Boolean));
       return (!preUnit || units.has(catalogKey(preUnit))) && (!perUnit || units.has(catalogKey(perUnit)));
@@ -845,7 +850,6 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const strongLocal = before.split(strongBoundary).pop() ?? '';
     const lastSemi = Math.max(strongLocal.lastIndexOf('；'), strongLocal.lastIndexOf(';'));
     const semiPreceding = lastSemi >= 0 ? strongLocal.slice(0, lastSemi) : '';
-    const clauseBefore = local.split(/[，,、]/).pop() ?? '';
     const clauseAfter = localAfter.split(/[，,、]/)[0] ?? '';
     const afterQuote = clauseAfter.replace(quoteTail, '');
     const effectiveClauseAfter = afterQuote.split(clauseConjunction)[0] ?? '';

@@ -1679,3 +1679,34 @@ test('7.4-fix R10-P0-1 allows modal/auxiliary/colloquial buffers in clauseConjun
   assert.deepEqual(quotedLinePrices(adnomPlusModalAppend, springRoll1kg, [springRoll500, springRoll1kg, dumpling]), [6000]);
   assert.deepEqual(quotedLinePrices(adnomPlusModalAppend, dumpling, [springRoll500, springRoll1kg, dumpling]), []);
 });
+
+test('7.4-fix R10-P0-2 enforces comma-clause combined-total invariant across discount modifiers while preserving explicit unit quotes and 共和店', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+  const gongheRollBag = { products: ['春卷'], customers: ['共和店'], unit: '袋' };
+  const sausageBox = { products: ['临时肠'], customers: ['甲店'], unit: '箱' };
+
+  // 1. 反向拦截：当前逗号子句出现多字合价词或单字共+折算词，夹带优惠后/折后/打折后/抹零后/满减后/减免等均拦截返回 []
+  for (const source of [
+    '甲店春卷500g 2袋，两袋一共优惠后60元',
+    '甲店春卷2袋，2袋总共折后60元',
+    '甲店春卷2袋，2袋合计打折后实收60元',
+    '甲店春卷2袋，总共2袋抹零后算下来也就60元',
+    '甲店春卷2袋，2袋加起来满减后只给60元',
+    '甲店春卷2袋，2袋共优惠后60元',
+    '甲店春卷2袋，总价减免10元后收60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `折算合价不得当作单价: ${source}`);
+  }
+
+  // 2. 正向放行：同子句带显式单价/单位、跨逗号单价、含单字「共」的店名均正常放行
+  for (const source of [
+    '甲店春卷2袋，2袋一共优惠后30元/袋',
+    '甲店春卷2袋，2袋一共优惠后每袋30元',
+    '甲店春卷2袋，2袋一共优惠后单价30元',
+    '甲店春卷2袋，总共2袋，每袋30元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价不得被误杀: ${source}`);
+  }
+  assert.deepEqual(quotedLinePrices('共和店春卷2袋，60元', gongheRollBag), [6000]);
+  assert.deepEqual(quotedLinePrices('甲店临时肠两箱，单价40元，一共八十元', sausageBox), [4000]);
+});

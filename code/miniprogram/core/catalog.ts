@@ -798,7 +798,8 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   const clauseConjunction = /(?:(?:另|再|还|又|外|顺|多)\s*(?:加|要|来|拿|补|添|带|订|买|配|给|送|发)|加上|还有|另外|顺便|顺手|外加|以及|此外|并且|而且|然后|接着|同时)/;
   const priceLabel = new RegExp(`(?:单价|价格|价钱)${priceLabelEnd}`);
   const totalPrefix = '(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合在一起|加在一起|合并|总价|总金额|共收|共要|共需|总共算|一共算|总共合|一共合|共)';
-  const totalTail = '\\s*(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合并|共)?\\s*(?:也就|也就是|就是|只是|仅仅|不过|才|就|只|仅|全|都)?\\s*(?:是|为|收|算|付|卖|需要|需|要|得|计|给)?\\s*(?:就|才|只|仅)?\\s*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*$';
+  const totalAdverbs = '(?:也就是|也就|就是|只是|仅仅|不过|才|就|只|仅|全|都)';
+  const totalTail = `\\s*(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合并|共)?\\s*(?:${totalAdverbs}\\s*)*(?:是|为|收|算|付|卖|需要|需|要|得|计|给)?\\s*(?:${totalAdverbs}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*$`;
   const totalLabel = new RegExp(`${totalPrefix}${totalTail}`);
   const totalWithQuantityLabel = new RegExp(
     `${totalPrefix}\\s*(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*(?:${measures})\\s*(?:合起来|加起来|合在一起|加在一起|合并)?${totalTail}`,

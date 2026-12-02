@@ -1537,3 +1537,31 @@ test('7.4-fix R9-P0-1 expands clauseConjunction via adverb-verb composition so a
   assert.deepEqual(quotedLinePrices(adnomPlusAppend, springRoll1kg, [springRoll500, springRoll1kg, dumpling]), [6000]);
   assert.deepEqual(quotedLinePrices(adnomPlusAppend, dumpling, [springRoll500, springRoll1kg, dumpling]), []);
 });
+
+test('7.4-fix R9-P0-2 rejects combined-total phrases with chained limiting/modal adverbs while keeping explicit unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+
+  // 1. 反向拦截：多限定/语气副词连用的整笔合价一律不得当作单价
+  for (const source of [
+    '甲店春卷500g 2袋，2袋总共也就只收60元',
+    '甲店春卷2袋，2袋一共也就才算60元',
+    '甲店春卷2袋，2袋合起来全都是60元',
+    '甲店春卷2袋，总共2袋也就只收60元',
+    '甲店春卷2袋，总共2袋也就只60元',
+    '甲店春卷2袋，2袋加起来就是只给60元',
+    '甲店春卷2袋，2袋合计不过也就60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `叠加副词合价短语不得当作单价: ${source}`);
+  }
+
+  // 2. 正向放行：显式单位或单价标签不被合价规则误杀
+  for (const source of [
+    '甲店春卷2袋，2袋总共也就只30元/袋',
+    '甲店春卷2袋，2袋总共，每袋30元',
+    '甲店春卷2袋，2袋总共也就，每袋30元',
+    '甲店春卷2袋，2袋总共，单价30元',
+    '甲店春卷2袋，2袋总共也就，单价30元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价应正常放行: ${source}`);
+  }
+});

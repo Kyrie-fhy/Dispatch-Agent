@@ -1607,3 +1607,39 @@ test('7.4-fix R9-P0-3 expands priceLabelConnector with adverbs and payment verbs
     assert.deepEqual(quotedLinePrices(source, row), [], `否定报价不得放行: ${source}`);
   }
 });
+
+test('7.4-fix R9-P0-5 enforces segment-wide hard spec and leading customer guards even when product names repeat after boundaries', () => {
+  const row500Req = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: true };
+  const row500Opt = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: false };
+  const row1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋', requireProductMention: true };
+  const yi1kg = { products: ['春卷'], customers: ['乙店'], specifications: ['1kg'], unit: '袋', requireProductMention: true };
+  const rowNoSpec = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+
+  // 1. 单候选漏行反向拦截（无论 requireProductMention 为 true 或 false）：重复品名跨店/跨规格/句号边界均返回 []
+  for (const source of [
+    '甲店春卷500g 1袋；乙店春卷1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；乙店春卷500g 2袋，每袋60元',
+    '甲店春卷500g 1袋；春卷1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋。乙店春卷1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；乙店春卷1公斤 2袋，每袋60元',
+    '甲店春卷500g 1袋；乙店1kg 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row500Req, [row500Req]), [], `requireProductMention=true 漏行不得串价: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, row500Opt, [row500Opt]), [], `requireProductMention=false 漏行不得串价: ${source}`);
+  }
+
+  // 2. 正向对照：乙店 1kg（单候选与双候选）命中 [6000]，甲店 500g 返回 []
+  const crossStoreRepeat = '甲店春卷500g 1袋；乙店春卷1kg 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(crossStoreRepeat, yi1kg, [yi1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(crossStoreRepeat, yi1kg, [row500Req, yi1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(crossStoreRepeat, row500Req, [row500Req, yi1kg]), []);
+
+  // 同店重提品名不同规格：1kg 命中 [6000]，500g 返回 []
+  const sameStoreRepeat = '甲店春卷500g 1袋；春卷1kg 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(sameStoreRepeat, row1kg, [row1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(sameStoreRepeat, row1kg, [row500Req, row1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(sameStoreRepeat, row500Req, [row500Req, row1kg]), []);
+
+  // 既有无 specifications 行不被误杀
+  assert.deepEqual(quotedLinePrices('甲店春卷500g 2袋，每袋30元', rowNoSpec), [3000]);
+});

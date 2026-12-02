@@ -906,55 +906,87 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     const useClauseProduct = candidates.some(row => clauseProductScore(row) > -Infinity);
     const baseProductScore = (row: QuotedPriceLine) =>
       useClauseProduct ? clauseProductScore(row) : nearest(productTerms(row), segment, localAfter);
-    const segmentForSpecs = `${segment} ${localAfter}`.replace(
-      new RegExp(`(?:\\d+(?:\\.\\d+)?)\\s*(?:元|块)钱?(?:\\s*(?:[/／一1]|每)\\s*(?:${measures}))?`, 'g'),
-      ' ',
-    );
-    const rawSegmentHardSpecs = parseSpecTokens(segmentForSpecs).hardSpecs
-      .filter(spec => !/^\d+(?:\.\d+)?$/.test(spec));
+    const quotePriceStripper = new RegExp(`(?:\\d+(?:\\.\\d+)?)\\s*(?:元|块)钱?(?:\\s*(?:[/／一1]|每)\\s*(?:${measures}))?`, 'g');
+    const extractHardSpecs = (textScope: string, rowUnits: ReadonlySet<string>) =>
+      parseSpecTokens(textScope.replace(quotePriceStripper, ' ')).hardSpecs
+        .filter(spec => !/^\d+(?:\.\d+)?$/.test(spec))
+        .filter(spec => {
+          const match = /^\d+(?:\.\d+)?(.+)$/.exec(spec);
+          return !match || !rowUnits.has(catalogKey(match[1]));
+        });
     const semiStop = new RegExp(
       `(?:\\d|[一二两俩三仨四五六七八九十百千万半几]+\\s*[整大中小散]?(?:${measures})|每\\s*(?:${measures})|按\\s*(?:每\\s*)?(?:${measures})|以\\s*(?:每\\s*)?(?:${measures})|单价|价格|价钱|[¥￥])`,
     );
-    const semiLeadingRaw = (() => {
-      if (!semiPreceding) return '';
-      const trimmed = segment.trimStart();
-      const stopIndex = trimmed.search(semiStop);
-      const prefix = stopIndex < 0 ? trimmed : trimmed.slice(0, stopIndex);
-      return prefix.replace(/^[\s，,、:：]+|[\s，,、:：]+$/g, '');
-    })();
-    const semiLeadingStripped = semiLeadingRaw
-      .replace(/^(?:另加|再加|加上|再要|再来|再拿|还有|另外|顺便|外加|以及|此外|同款|再补|再添|还要|再给|再送|再发|再买|再订|继续|再|另|还|要|来|拿|补|添|加|给|送|发|买|订)+\s*/g, '')
+    const stripLeadingActionWords = (raw: string) => raw
+      .replace(/^(?:(?:另|再|还|又|外|顺|多)\s*(?:加|要|来|拿|补|添|带|订|买|配|给|送|发)|加上|还有|另外|顺便|顺手|外加|以及|此外|同款|继续|给我|帮我|替我|把|将|再|另|还|要|来|拿|补|添|加|给|送|发|买|订)+\s*/g, '')
       .replace(/[\s，,、:：]+$/g, '')
-      .replace(/(?:另加|再加|加上|再要|再来|再拿|再补|再添|还要|要|来|拿|补|添|加|买|订|的)+$/g, '')
+      .replace(/(?:(?:另|再|还|又|外|顺|多)\s*(?:加|要|来|拿|补|添|带|订|买|配|给|送|发)|加上|要|来|拿|补|添|加|买|订|的)+$/g, '')
       .replace(/[\s，,、:：]+$/g, '');
-    const semiAllowsRow = (row: QuotedPriceLine) => {
-      const rowUnits = new Set([row.unit, ...(row.units ?? [])].map(u => catalogKey(normalizeCatalogSpec(u))).filter(Boolean));
-      const segmentHardSpecs = rawSegmentHardSpecs.filter(spec => {
-        const match = /^\d+(?:\.\d+)?(.+)$/.exec(spec);
-        return !match || !rowUnits.has(catalogKey(match[1]));
-      });
-      if (segmentHardSpecs.length > 0) {
-        const rowHardSpecs = (row.specifications ?? []).flatMap(spec => parseSpecTokens(spec).hardSpecs);
-        if (nearestSpec(rowHardSpecs, specSegment, specAfter) === -Infinity) return false;
+    const segmentLeadingFor = (row: QuotedPriceLine) => {
+      const trimmed = segment.trimStart();
+      let stopIndex = trimmed.search(semiStop);
+      for (const rawTerm of productTerms(row)) {
+        const term = rawTerm.normalize('NFKC').trim().toLowerCase();
+        if (!term) continue;
+        const idx = trimmed.indexOf(term);
+        if (idx >= 0 && (stopIndex < 0 || idx < stopIndex)) stopIndex = idx;
       }
-      if (semiLeadingStripped) {
-        const allowedTerms = [
-          ...(row.customers ?? []),
-          ...(row.specifications ?? []).flatMap(spec => {
-            const key = catalogKey(normalizeCatalogSpec(spec));
-            return key ? modifierStems(key) : [];
-          }),
-        ].map(term => catalogKey(term)).filter(Boolean).sort((a, b) => b.length - a.length);
-        if (!allowedTerms.length) return false;
-        const fullyCovered = (textLead: string) => {
-          let rem = catalogKey(textLead);
-          if (!rem) return true;
-          for (const term of allowedTerms) {
-            if (rem.includes(term)) rem = rem.split(term).join('');
-          }
-          return rem.length === 0;
-        };
-        if (!fullyCovered(semiLeadingStripped) && !fullyCovered(semiLeadingRaw)) return false;
+      const prefix = stopIndex < 0 ? trimmed : trimmed.slice(0, stopIndex);
+      const raw = prefix.replace(/^[\s，,、:：]+|[\s，,、:：]+$/g, '');
+      return { raw, stripped: stripLeadingActionWords(raw) };
+    };
+    const lastProductIndexIn = (row: QuotedPriceLine, textScope: string) =>
+      productTerms(row).reduce((best, raw) => {
+        const term = raw.normalize('NFKC').trim().toLowerCase();
+        if (!term) return best;
+        const idx = textScope.lastIndexOf(term);
+        return idx > best ? idx : best;
+      }, -1);
+    const segmentAllowsRow = (row: QuotedPriceLine) => {
+      const isSemiOmittedProduct = Boolean(semiPreceding) && baseProductScore(row) === -Infinity;
+      const rowUnits = new Set([row.unit, ...(row.units ?? [])].map(u => catalogKey(normalizeCatalogSpec(u))).filter(Boolean));
+      const prodIdx = lastProductIndexIn(row, segment);
+      let rowSeg = segment;
+      let rowAfter = localAfter;
+      if (prodIdx >= 0) {
+        const beforeProd = segment.slice(0, prodIdx);
+        const lastComma = Math.max(beforeProd.lastIndexOf('，'), beforeProd.lastIndexOf(','), beforeProd.lastIndexOf('、'));
+        rowSeg = lastComma >= 0 ? segment.slice(lastComma + 1) : segment;
+        rowAfter = effectiveClauseAfter;
+      } else if (effectiveClauseAfter && nearest(productTerms(row), '', effectiveClauseAfter) > -Infinity) {
+        rowSeg = clauseBefore;
+        rowAfter = effectiveClauseAfter;
+      }
+      const segmentHardSpecs = extractHardSpecs(`${rowSeg} ${rowAfter}`, rowUnits);
+      const rowHardSpecs = (row.specifications ?? []).flatMap(spec => parseSpecTokens(spec).hardSpecs);
+      if (segmentHardSpecs.length > 0 && (rowHardSpecs.length > 0 || isSemiOmittedProduct)) {
+        const rowSpecSeg = normalizeCatalogSpec(rowSeg).toLowerCase();
+        const rowSpecAfter = normalizeCatalogSpec(rowAfter).toLowerCase();
+        if (nearestSpec(rowHardSpecs, rowSpecSeg, rowSpecAfter) === -Infinity) return false;
+      }
+      const rowHasCustomer = (row.customers ?? []).some(c => c.trim().length > 0);
+      const customerMissingInSegment = rowHasCustomer && nearest(row.customers ?? [], segment, localAfter) === -Infinity;
+      if (isSemiOmittedProduct || customerMissingInSegment) {
+        const { raw: leadRaw, stripped: leadStripped } = segmentLeadingFor(row);
+        if (leadStripped) {
+          const allowedTerms = [
+            ...(row.customers ?? []),
+            ...(row.specifications ?? []).flatMap(spec => {
+              const key = catalogKey(normalizeCatalogSpec(spec));
+              return key ? modifierStems(key) : [];
+            }),
+          ].map(term => catalogKey(term)).filter(Boolean).sort((a, b) => b.length - a.length);
+          if (!allowedTerms.length) return false;
+          const fullyCovered = (textLead: string) => {
+            let rem = catalogKey(textLead);
+            if (!rem) return true;
+            for (const term of allowedTerms) {
+              if (rem.includes(term)) rem = rem.split(term).join('');
+            }
+            return rem.length === 0;
+          };
+          if (!fullyCovered(leadStripped) && !fullyCovered(leadRaw)) return false;
+        }
       }
       return true;
     };
@@ -968,9 +1000,10 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
     });
     const useSemiProduct = Boolean(semiPreceding) && !semiSwitchesCustomer
       && candidates.every(row => baseProductScore(row) === -Infinity);
-    if (Boolean(semiPreceding) && baseProductScore(line) === -Infinity && !semiAllowsRow(line)) continue;
+    if (!segmentAllowsRow(line)) continue;
     const productScore = (row: QuotedPriceLine) =>
-      useSemiProduct && semiAllowsRow(row) ? nearest(productTerms(row), semiPreceding, '') : baseProductScore(row);
+      !segmentAllowsRow(row) ? -Infinity
+        : useSemiProduct ? nearest(productTerms(row), semiPreceding, '') : baseProductScore(row);
     const product = productScore(line);
     if (line.requireProductMention && product === -Infinity) continue;
     // An incompatible unit cannot move a quote onto a different named product, closer customer, or closer specification.

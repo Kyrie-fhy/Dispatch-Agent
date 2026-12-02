@@ -781,10 +781,12 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   const strongBoundary = /[。!！?？\r\n]/;
   const measures = '[箱袋盒包板卷件桶瓶个支提排串罐听根片盘条只组份套斤块]|公斤|千克|kg(?![a-z])';
   const quoteAdverbs = '(?:也就是|也就|就是|只是|仅仅|不过|才|就|只|仅|都|全)';
-  const priceLabelConnector = `\\s*(?:${quoteAdverbs}\\s*)*(?:是|算|定|收|卖|给|付|要|得|计|报价|计价|计算|计费|结算|结账|收费|定价|标价|开价|出价|折算|折合|改成|改为|改到|调到|为)?\\s*(?:${quoteAdverbs}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*`;
+  const discountPrefix = '(?:(?:优惠后|折后|打折后|减免后|满减后|抹零后|实收|净收|实付|到手)\\s*)*';
+  const priceVerbs = '(?:报价|计价|计算|计费|结算|结账|收费|定价|标价|开价|出价|折算|折合|实收|净收|实付|改成|改为|改到|改至|调成|调为|调到|调至|降成|降为|降到|降至|涨成|涨为|涨到|涨至|提成|提为|提到|提至|优惠到|优惠至|优惠为|折到|折至|是|算|定|收|卖|给|付|要|得|计|报|标|开|出|折|结|为)';
+  const priceLabelConnector = `\\s*${discountPrefix}(?:${quoteAdverbs}\\s*)*(?:${priceVerbs}\\s*)*${discountPrefix}(?:${quoteAdverbs}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*`;
   const priceLabelEnd = `${priceLabelConnector}$`;
   const unitPriceSuffix = '(?:\\s*的?\\s*(?:单价|价格|价钱|价))?';
-  const prepositionUnitSuffix = '(?:\\s*(?:的?\\s*(?:单价|价格|价钱|价)|来?(?:计价|计算|计费|结算|结账|收费|定价|报价|标价|开价|出价|折算|折合|算|卖|收|结|计)))?';
+  const prepositionUnitSuffix = '(?:\\s*(?:的?\\s*(?:单价|价格|价钱|价)|来?(?:计价|计算|计费|结算|结账|收费|定价|报价|标价|开价|出价|折算|折合|算|卖|收|结|计|报|标|开|出|折|定|给|付|要)))?';
   const leadingUnit = new RegExp(
     `(?:每\\s*(${measures})${unitPriceSuffix}|(?:(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?)按|(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?|[可所])以)\\s*(?:每\\s*)?(${measures})${prepositionUnitSuffix})${priceLabelEnd}`,
   );

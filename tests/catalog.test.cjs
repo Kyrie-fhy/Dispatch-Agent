@@ -1710,3 +1710,38 @@ test('7.4-fix R10-P0-2 enforces comma-clause combined-total invariant across dis
   assert.deepEqual(quotedLinePrices('共和店春卷2袋，60元', gongheRollBag), [6000]);
   assert.deepEqual(quotedLinePrices('甲店临时肠两箱，单价40元，一共八十元', sausageBox), [4000]);
 });
+
+test('7.4-fix R10-P0-3 expands priceLabelConnector and prepositionUnitSuffix with single-char quote verbs and discount/adjustment prefixes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  const dumplingBox = { products: ['水饺'], customers: ['甲店'], unit: '箱' };
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+
+  // 1. 反向拦截（袋装行）：9 条异单位单字报价动词/折算/调价写法，均提取异单位 preUnit 并拦截返回 []
+  for (const source of [
+    '甲店春卷500g 2袋，每箱只报60元',
+    '甲店春卷500g 2袋，每箱标60元',
+    '甲店春卷500g 2袋，每箱开60元',
+    '甲店春卷500g 2袋，每箱出60元',
+    '甲店春卷500g 2袋，每套折60元',
+    '甲店春卷500g 2袋，每箱结60元',
+    '甲店春卷500g 2袋，每箱优惠后只报60元',
+    '甲店春卷500g 2袋，每箱降到60元',
+    '甲店春卷500g 2袋，按套只报60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `异单位单字报价动词不得穿透袋装行: ${source}`);
+  }
+
+  // 2. 正向放行（同单位行）：5 条同单位写法正常放行
+  for (const [source, row, expected] of [
+    ['甲店水饺2箱，每箱只报60元', dumplingBox, [6000]],
+    ['甲店水饺2箱，每箱优惠后只报60元', dumplingBox, [6000]],
+    ['甲店礼盒2套，按套只报60元', giftSet, [6000]],
+    ['甲店春卷2袋，单价只报8元', springRollBag, [800]],
+    ['甲店水饺2箱，每箱降到60元', dumplingBox, [6000]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), expected, `同单位单字报价动词应正常放行: ${source}`);
+  }
+
+  // 3. 尾部前瞻保底：不把后续「每箱只报80元」吃成前价的尾单位
+  assert.deepEqual(quotedLinePrices('甲店春卷2袋60元每箱只报80元', springRollBag), [6000]);
+});

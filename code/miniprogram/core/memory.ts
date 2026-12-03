@@ -46,6 +46,11 @@ function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+function stripGroupCountSuffix(normalized: string): string {
+  // 仅剥离微信群聊末尾纯数字人数括号（如 宏伟(3) / 宏伟（12）），绝不剥离分店号或文字括号（如 丽湾海景3店 / 宏伟(东区)）。
+  return normalized.replace(/\s*\(\d+\)\s*$/, '').trim();
+}
+
 export function resolveCustomerMention(directory: CustomerDirectory, rawInput: string): CustomerMention {
   const key = normalizeMemoryText(rawInput);
   if (!key) return { status: 'new_customer', customerId: null };
@@ -57,31 +62,48 @@ export function resolveCustomerMention(directory: CustomerDirectory, rawInput: s
     else aliases.set(alias.customerId, [alias]);
   }
 
-  const exact: Extract<CustomerMention, { status: 'resolved' }>[] = [];
-  const nearby: CustomerCandidate[] = [];
-  const allowNearMatch = Array.from(key).length >= 2;
-  const isNear = (name: string) => Array.from(name).length >= 2 && (key.includes(name) || name.includes(key));
+  const parties = [...new Map(directory.customers.map(party => [party.id, party])).values()];
   const compareCandidates = (left: CustomerCandidate, right: CustomerCandidate) =>
     compareText(left.canonicalName, right.canonicalName) || compareText(left.customerId, right.customerId);
 
-  for (const { id: customerId, name: canonicalName } of new Map(directory.customers.map(party => [party.id, party])).values()) {
-    const candidate = { customerId, canonicalName };
-    const canonicalKey = normalizeMemoryText(canonicalName);
-    const names = aliases.get(customerId) ?? [];
-    const matched = names.find(alias => alias.normalizedAlias === key);
-    if (canonicalKey === key) {
-      exact.push({ ...candidate, status: 'resolved', matchedBy: 'canonical', matchedAlias: null });
-    } else if (matched) {
-      exact.push({ ...candidate, status: 'resolved', matchedBy: 'alias', matchedAlias: matched.alias });
-    } else if (allowNearMatch && (isNear(canonicalKey) || names.some(alias => isNear(alias.normalizedAlias)))) {
-      nearby.push(candidate);
+  const matchExact = (target: string) => {
+    const hits: Extract<CustomerMention, { status: 'resolved' }>[] = [];
+    for (const { id: customerId, name: canonicalName } of parties) {
+      const candidate = { customerId, canonicalName };
+      const canonicalKey = normalizeMemoryText(canonicalName);
+      const names = aliases.get(customerId) ?? [];
+      const matched = names.find(alias => alias.normalizedAlias === target);
+      if (canonicalKey === target) {
+        hits.push({ ...candidate, status: 'resolved', matchedBy: 'canonical', matchedAlias: null });
+      } else if (matched) {
+        hits.push({ ...candidate, status: 'resolved', matchedBy: 'alias', matchedAlias: matched.alias });
+      }
     }
+    return hits;
+  };
+
+  let exact = matchExact(key);
+  const stripped = stripGroupCountSuffix(key);
+  if (!exact.length && stripped && stripped !== key) {
+    exact = matchExact(stripped);
   }
 
   if (exact.length === 1) return exact[0];
   if (exact.length > 1) {
     const candidates = exact.map(({ customerId, canonicalName }) => ({ customerId, canonicalName }));
     return { status: 'ambiguous', customerId: null, candidates: candidates.sort(compareCandidates) };
+  }
+
+  const nearKeys = stripped && stripped !== key ? [key, stripped] : [key];
+  const isNear = (name: string) => Array.from(name).length >= 2
+    && nearKeys.some(target => Array.from(target).length >= 2 && (target.includes(name) || name.includes(target)));
+  const nearby: CustomerCandidate[] = [];
+  for (const { id: customerId, name: canonicalName } of parties) {
+    const canonicalKey = normalizeMemoryText(canonicalName);
+    const names = aliases.get(customerId) ?? [];
+    if (isNear(canonicalKey) || names.some(alias => isNear(alias.normalizedAlias))) {
+      nearby.push({ customerId, canonicalName });
+    }
   }
   if (nearby.length) return { status: 'candidate_only', customerId: null, candidates: nearby.sort(compareCandidates) };
   return { status: 'new_customer', customerId: null };
@@ -245,9 +267,12 @@ export function lookupDeliveredPrice(sales: readonly HistoricalSale[], customerI
       .replace(/(\d)(千克|公斤|克)/g, (_, number: string, unit: string) => number + (unit === '克' ? 'g' : 'kg'));
   const unit = key(product.unit);
   if (!unit) return { status: 'no_match' };
+  // 与 core/catalog.ts 整件层（bulkUnits）保持一致：仅允许 件 ↔ 箱 等价，绝不跨层。
+  const isBulk = (value: string) => value === '箱' || value === '件';
+  const sameDeliveredUnit = (left: string, right: string) => left === right || (isBulk(left) && isBulk(right));
   const matches = sales.filter(sale => sale.customerId === customerId && sale.deliveryCompleted === true
     && (sale.receivedQuantity === undefined || (Number.isSafeInteger(sale.receivedQuantity) && sale.receivedQuantity > 0))
-    && Number.isSafeInteger(sale.unitPriceCents) && sale.unitPriceCents > 0 && key(sale.unit) === unit
+    && Number.isSafeInteger(sale.unitPriceCents) && sale.unitPriceCents > 0 && sameDeliveredUnit(key(sale.unit), unit)
     && key(sale.spec) === key(product.spec)
     && (sale.catalogVariantId ? sale.catalogVariantId === product.catalogVariantId
       : key(sale.productName) === key(product.productName) && key(sale.brand) === key(product.brand)))

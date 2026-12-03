@@ -2,6 +2,9 @@ import { lookupDeliveredPrice, normalizeMemoryText, type CustomerPriceRecord, ty
 import { spokenNumbers } from './spoken-numbers';
 import { money, nullablePrice, yuanToCents, type ItemInput } from './orders';
 import { pinyinSimilarity, toFuzzyPinyinTokens, toPinyinTokens } from './pinyin';
+import { bulkUnits, pieceUnits, sameUnitTier, unitTier, type UnitTier } from './units';
+
+export { bulkUnits, pieceUnits, sameUnitTier, unitTier, type UnitTier };
 
 export const catalogCsvColumns = [
   '总商品号', '规格序号', '分类', '原商品名', '品牌', '标准品名', '包装规格', '售卖规格', '计价单位',
@@ -355,7 +358,16 @@ function unitMismatch(item: MatchFields, candidates: CatalogVariant[]): Extract<
   const prices = [...new Set(candidates.map(variant => variant.unit
     ? `${variant.unit} ¥${money(variant.priceCents)}`
     : `¥${money(variant.priceCents)}（未标${unit ? unit + '价' : '计价单位'}）`))];
-  return { status: 'unit_mismatch', candidates, hint: `库内仅记 ${prices.join(' / ')}` };
+  const base = `库内仅记 ${prices.join(' / ')}`;
+  const reportedTier = unitTier(unit);
+  const candidateTiers = new Set(candidates.map(variant => variant.unit ? unitTier(variant.unit) : null));
+  if (unit && reportedTier === 'bulk' && candidateTiers.size === 1 && candidateTiers.has('piece')) {
+    return { status: 'unit_mismatch', candidates, hint: `原报整件「${unit}」 · ${base}` };
+  }
+  if (unit && reportedTier === 'piece' && candidateTiers.size === 1 && candidateTiers.has('bulk')) {
+    return { status: 'unit_mismatch', candidates, hint: `原报散件「${unit}」 · ${base}` };
+  }
+  return { status: 'unit_mismatch', candidates, hint: base };
 }
 
 export function matchCatalogChoice(item: MatchFields, variant: CatalogVariant): CatalogMatch {
@@ -364,14 +376,12 @@ export function matchCatalogChoice(item: MatchFields, variant: CatalogVariant): 
   return matchSynonymUnit(unit, [variant]) ?? { ...unitMismatch(item, [variant]), selectedVariant: variant };
 }
 
-const unitSynonyms: ReadonlyMap<string, string> = new Map([['件', '箱']]);
-
 function matchSynonymUnit(unit: string, candidates: readonly CatalogVariant[]): CatalogMatch | undefined {
-  const synonym = unitSynonyms.get(unit);
-  if (!synonym) return;
-  const mapped = candidates.filter(variant => variant.unit === synonym);
-  if (mapped.length === 1 && mapped[0].status === 'active') {
-    return { status: 'active', variant: mapped[0], unitSynonym: { from: unit, to: synonym } };
+  const tier = unitTier(unit);
+  if (tier === 'exact') return;
+  const mapped = candidates.filter(variant => variant.unit !== null && unitTier(variant.unit) === tier);
+  if (mapped.length === 1 && mapped[0].status === 'active' && mapped[0].unit !== null) {
+    return { status: 'active', variant: mapped[0], unitSynonym: { from: unit, to: mapped[0].unit } };
   }
 }
 
@@ -512,6 +522,7 @@ function fuzzyCatalogMatch(item: MatchFields, catalog: readonly CatalogVariant[]
     return score >= (qualified ? 0.55 : 0.72) ? [{ variant, score, highConfidenceHit }] : [];
   }).sort((a, b) => b.score - a.score || Number(b.variant.status === 'active') - Number(a.variant.status === 'active')
     || Number(b.variant.unit === unit) - Number(a.variant.unit === unit)
+    || Number(sameUnitTier(b.variant.unit, unit)) - Number(sameUnitTier(a.variant.unit, unit))
     || byCatalogOrder(a.variant, b.variant));
   if (!ranked.length) return unmatched;
   const active = ranked.filter(({ variant }) => variant.status === 'active');
@@ -575,18 +586,27 @@ function lookupCustomerPrice(customerPrices: readonly CustomerPriceRecord[], cus
   target: Parameters<typeof customerPriceKey>[0], variantId: string | null) {
   if (!customerId) return;
   const key = customerPriceKey(target);
+  const targetBulk = unitTier(key.normalizedUnit) === 'bulk';
   if (variantId) {
     // A catalog variant may keep its ID while the back office changes its selling unit or spec.
     // The saved price only applies when the current unit and spec still match the snapshot.
-    const exact = customerPrices.find(record => record.customerId === customerId && record.catalogVariantId === variantId
-      && record.normalizedUnit === key.normalizedUnit && record.normalizedSpec === key.normalizedSpec);
+    const byVariant = customerPrices.filter(record => record.customerId === customerId && record.catalogVariantId === variantId
+      && record.normalizedSpec === key.normalizedSpec);
+    const exact = byVariant.find(record => record.normalizedUnit === key.normalizedUnit);
     if (exact) return exact;
+    if (targetBulk) {
+      const bulk = byVariant.find(record => unitTier(record.normalizedUnit) === 'bulk');
+      if (bulk) return bulk;
+    }
   }
   if (!key.normalizedUnit) return;
   // 四字段回退只允许借用未绑定任何规格的库外/无绑定熟客价，绝不跨规格 ID 盗用。
-  return customerPrices.find(record => record.customerId === customerId && record.catalogVariantId === null
+  const external = customerPrices.filter(record => record.customerId === customerId && record.catalogVariantId === null
     && record.normalizedProduct === key.normalizedProduct && record.normalizedBrand === key.normalizedBrand
-    && record.normalizedSpec === key.normalizedSpec && record.normalizedUnit === key.normalizedUnit);
+    && record.normalizedSpec === key.normalizedSpec);
+  const exact = external.find(record => record.normalizedUnit === key.normalizedUnit);
+  if (exact) return exact;
+  if (targetBulk) return external.find(record => unitTier(record.normalizedUnit) === 'bulk');
 }
 
 export function disambiguateCatalogMatch(item: MatchFields, match: CatalogMatch, customerId: string | null | undefined,
@@ -601,16 +621,22 @@ export function disambiguateCatalogMatch(item: MatchFields, match: CatalogMatch,
     const { hardDetails } = variantKeys(variant);
     return hardSpecs.every(token => hardDetails.has(token));
   });
-  let unitSynonym: { from: string; to: string } | undefined;
   if (unit) {
     const exact = pool.filter(variant => variant.unit === unit);
     if (exact.length) {
       pool = exact;
     } else {
-      const synonym = unitSynonyms.get(unit);
-      if (!synonym) return match;
-      pool = pool.filter(variant => variant.unit === synonym);
-      unitSynonym = { from: unit, to: synonym };
+      const tier = unitTier(unit);
+      if (tier === 'exact') return match;
+      pool = pool.filter(variant => unitTier(variant.unit) === tier);
+      if (tier === 'piece') {
+        // 散件层同义单位互通要求单品在售散件规格唯一；同一商品有多条散件规格（如袋+盒）时不得借熟客消歧绕过。
+        const pieceCountByProduct = new Map<string, number>();
+        for (const variant of pool) {
+          pieceCountByProduct.set(variant.productId, (pieceCountByProduct.get(variant.productId) ?? 0) + 1);
+        }
+        pool = pool.filter(variant => pieceCountByProduct.get(variant.productId) === 1);
+      }
     }
   }
   if (!pool.length) return match;
@@ -627,6 +653,7 @@ export function disambiguateCatalogMatch(item: MatchFields, match: CatalogMatch,
     const query = toFuzzyPinyinTokens(specKey(item.product));
     if (![...variantKeys(variant).names].some(name => sameProductEnding(query, toFuzzyPinyinTokens(name)))) return match;
   }
+  const unitSynonym = unit && variant.unit !== unit ? { from: unit, to: variant.unit } : undefined;
   return {
     status: 'active', variant,
     ...(unitSynonym ? { unitSynonym } : {}),
@@ -661,6 +688,14 @@ export function resolveCatalogAutoPrice(item: ItemInput, match: CatalogMatch, cu
       if (discontinued) {
         next.catalogStatus = 'discontinued';
         if (!match.hint.startsWith('已下架')) next.priceHint = `已下架，请核实库存。 ${match.hint}`;
+      }
+      if (!discontinued && !protectedPrice) {
+        const regular = lookupCustomerPrice(customerPrices, customerId, next, null)
+          ?? (match.selectedVariant ? lookupCustomerPrice(customerPrices, customerId, item, null) : undefined);
+        if (regular) {
+          next.price = money(regular.priceCents);
+          next.priceSource = 'customer_price';
+        }
       }
     } else if (!protectedPrice && (match.status === 'unmatched' || match.status === 'external')) {
       const regular = lookupCustomerPrice(customerPrices, customerId, item, null);
@@ -725,45 +760,93 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
   candidates: readonly QuotedPriceLine[] = [line]): number[] {
   const source = text.normalize('NFKC').toLowerCase();
   const boundary = /[。;；!！?？\r\n]/;
-  const measures = '[箱袋盒包板卷件桶瓶个支提盘条只组份斤块]|公斤|千克';
-  const priceLabelEnd = '\\s*(?:是|算|定|报价|改成|改为|调到|为)?\\s*[¥￥]?\\s*$';
-  const leadingUnit = new RegExp(`每\\s*(${measures})(?:\\s*(?:单价|价格))?${priceLabelEnd}`);
-  const trailingUnit = new RegExp(
-    `^\\s*(?:元|块)?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})(?:\\s*(?:单价|价格))?\\s*(?:是|算|定|报价|改成|改为|调到|为)?\\s*[¥￥]?\\s*[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
+  const strongBoundary = /[。!！?？\r\n]/;
+  const measures = '[箱袋盒包板卷件桶瓶个支提排串罐听根片盘条只组份套斤块]|公斤|千克|kg(?![a-z])';
+  const quoteAdverbs = '(?:也就是|也就|就是|只是|仅仅|不过|才|就|只|仅|都|全)';
+  const discountPrefix = '(?:(?:优惠后|折后|打折后|减免后|满减后|抹零后|实收|净收|实付|到手)\\s*)*';
+  const priceVerbs = '(?:报价|计价|计算|计费|结算|结账|收费|定价|标价|开价|出价|折算|折合|实收|净收|实付|改成|改为|改到|改至|调成|调为|调到|调至|降成|降为|降到|降至|涨成|涨为|涨到|涨至|提成|提为|提到|提至|优惠到|优惠至|优惠为|折到|折至|是|算|定|收|卖|给|付|要|得|计|报|标|开|出|折|结|为)';
+  const priceLabelConnector = `\\s*${discountPrefix}(?:${quoteAdverbs}\\s*)*(?:${priceVerbs}\\s*)*${discountPrefix}(?:${quoteAdverbs}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*`;
+  const priceLabelEnd = `${priceLabelConnector}$`;
+  const unitPriceSuffix = '(?:\\s*的?\\s*(?:单价|价格|价钱|价))?';
+  const prepositionUnitSuffix = '(?:\\s*(?:的?\\s*(?:单价|价格|价钱|价)|来?(?:计价|计算|计费|结算|结账|收费|定价|报价|标价|开价|出价|折算|折合|算|卖|收|结|计|报|标|开|出|折|定|给|付|要)))?';
+  const leadingUnit = new RegExp(
+    `(?:每\\s*(${measures})${unitPriceSuffix}|(?:(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?)按|(?<!(?:不要|不用|别|不是|并非|非|不)\\s*(?:再\\s*)?|[可所])以)\\s*(?:每\\s*)?(${measures})${prepositionUnitSuffix})${priceLabelEnd}`,
   );
-  const priceLabel = new RegExp(`(?:单价|价格)${priceLabelEnd}`);
-  const totalLabel = /(?:一共|总共|合计|总计|共计|总价|总金额|共收|共要|总共算|一共算|共)\s*(?:是|为|收|算|付|卖)?\s*:?\s*[¥￥]?\s*$/;
+  const strongNegation = '(?:不要|不用|别再|不再|不能|不可|不得|不是|并非|别|勿)';
+  const quoteNegBridge = '[^\\d，,、。;；!！?？\\r\\n]{0,12}?';
+  const negatedQuotePrefix = `(?:${strongNegation}\\s*${quoteNegBridge}|(?<!不)不\\s*(?:(?:再|给|帮|替|跟|乱|随便|直接|擅自)[^\\d，,、。;；!！?？\\r\\n]{0,8}?)?|(?<!并)非\\s*(?:再\\s*)?)`;
+  const negatedQuote = new RegExp(
+    `(?:(?:不是|并非)${priceLabelEnd}`
+    + `|${negatedQuotePrefix}(?:[按以]\\s*(?:每\\s*)?(?:${measures})${prepositionUnitSuffix}|每\\s*(?:${measures})${unitPriceSuffix}|按(?:\\s*每)?|单价|价格|价钱)${priceLabelEnd}`
+    + `|(?:${strongNegation}\\s*${quoteNegBridge}|(?<!不)不\\s*(?:再|给|帮|替|跟|乱|随便|直接|擅自)[^\\d，,、。;；!！?？\\r\\n]{0,8}?)(?:${priceVerbs})\\s*${discountPrefix}(?:${quoteAdverbs}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*$`
+    + `|(?:${strongNegation}\\s*${quoteNegBridge}|(?<!不)不\\s*(?:再\\s*)?)(?:给我|帮我|替我)\\s*${discountPrefix}(?:${quoteAdverbs}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*$)`,
+  );
+  const trailingUnit = new RegExp(
+    `^\\s*(?:元|块)?钱?\\s*(?:[/／一1]|每(?!\\s*(?:${measures})${unitPriceSuffix}${priceLabelConnector}[0-9零〇一二两俩三仨四五六七八九十百千万]))\\s*(${measures})`,
+  );
+  const afterMeasure = new RegExp(`^\\s*(?:${measures})`);
+  const quoteTail = new RegExp(`^\\s*(?:元|块)?钱?\\s*(?:(?:[/／一1]|每)\\s*(?:${measures}))?\\s*的?\\s*`);
+  const appendBridge = '(?:(?:想|需|得|准备|打算|顺便|顺手|继续|帮我|给我|替我|多|再|另|还)\\s*)*';
+  const clauseConjunction = new RegExp(
+    `(?:(?:另|再|还|又|外|顺|多)\\s*${appendBridge}(?:加|要|来|拿|补|添|带|订|买|配|给|送|发|需要|想要)|加上|还有|另外|顺便|顺手|外加|以及|此外|并且|而且|然后|接着|同时)`,
+  );
+  const priceLabel = new RegExp(`(?:单价|价格|价钱)${priceLabelEnd}`);
+  const strongTotalMarker = /(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合在一起|加在一起|合并|总价|总金额|共收|共要|共需|共付|共卖|共算|共给|共得|总共算|一共算|总共合|一共合)/;
+  const totalPrefix = '(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合在一起|加在一起|合并|总价|总金额|共收|共要|共需|共付|共卖|共算|共给|共得|总共算|一共算|总共合|一共合|共)';
+  const totalModifiers = '(?:也就是|也就|就是|只是|仅仅|不过|才|就|只|仅|全|都|优惠后|折后|打折后|减免后|满减后|抹零后|算下来|合下来|最后|最终|实收|净收|实付|到手)';
+  const totalTail = `\\s*(?:一共|总共|统共|拢共|合计|总计|共计|合共|共合|合起来|加起来|合并|共)?\\s*(?:${totalModifiers}\\s*)*(?:是|为|收|算|付|卖|需要|需|要|得|计|给)?\\s*(?:${totalModifiers}\\s*)*[:：]?\\s*(?:大约|大概|约|差不多)?\\s*[¥￥]?\\s*$`;
+  const totalLabel = new RegExp(`${totalPrefix}${totalTail}`);
+  const totalWithQuantityLabel = new RegExp(
+    `${totalPrefix}\\s*(?:\\d+(?:\\.\\d+)?|[一二两俩三仨四五六七八九十百千万半几]+)\\s*[整大中小散]?\\s*(?:${measures})\\s*(?:合起来|加起来|合在一起|加在一起|合并)?${totalTail}`,
+  );
   const unitIsKuai = new Set([line.unit, ...(line.units ?? [])].map(catalogKey).filter(Boolean)).has('块');
   const prices = new Set<number>();
   for (const token of spokenNumbers(source)) {
     const rawQuoted = source.slice(token.start, token.end);
     const rawAfter = source.slice(token.end);
-    // 口语「3块一块 / 3元一块」会被 spokenNumbers 贪婪吃成「3块一」+「块」，此处还原为报价「3块」+「一块」。
-    const kuaiSplit = /^(.+?[元块])\s*([一1])$/.exec(rawQuoted);
-    const splitPerKuai = Boolean(kuaiSplit && /^\s*块/.test(rawAfter));
-    const quoted = splitPerKuai ? kuaiSplit![1] : rawQuoted;
-    const after = splitPerKuai ? `${kuaiSplit![2]}${rawAfter}` : rawAfter;
-    const tokenValue = splitPerKuai ? (spokenNumbers(quoted)[0]?.value ?? null) : token.value;
+    // 口语「3块一块 / 60块一套 / 30元一kg」或「八十二一套」会被 spokenNumbers 贪婪吃进尾字「一/1」，此处按完整计量词表还原。
+    const perUnitSplit = /^(.+?[元块]钱?)\s*([一1])$/.exec(rawQuoted);
+    const chinesePerUnitSplit = !perUnitSplit && /[十百千万亿].*[一二三四五六七八九]一$/.test(rawQuoted) && afterMeasure.test(rawAfter);
+    const splitPerUnit = Boolean(perUnitSplit && afterMeasure.test(rawAfter));
+    const quoted = splitPerUnit ? perUnitSplit![1] : chinesePerUnitSplit ? rawQuoted.slice(0, -1) : rawQuoted;
+    const after = splitPerUnit ? `${perUnitSplit![2]}${rawAfter}` : chinesePerUnitSplit ? `一${rawAfter}` : rawAfter;
+    const tokenValue = (splitPerUnit || chinesePerUnitSplit) ? (spokenNumbers(quoted)[0]?.value ?? null) : token.value;
     if (tokenValue === null) continue;
     const cents = yuanToCents(String(tokenValue));
     if (!Number.isSafeInteger(cents) || cents <= 0) continue;
     const before = source.slice(0, token.start);
     const local = before.split(boundary).pop() ?? '';
-    if (totalLabel.test(local)) continue;
-    const preUnit = local.match(leadingUnit)?.[1];
+    const leadingMatch = local.match(leadingUnit);
+    const preUnit = leadingMatch?.[1] ?? leadingMatch?.[2];
     const perUnit = after.match(trailingUnit)?.[1];
+    const hasPriceLabel = priceLabel.test(local);
+    const clauseBefore = local.split(/[，,、]/).pop() ?? '';
+    if (
+      !preUnit && !perUnit && !hasPriceLabel
+      && (totalLabel.test(local) || totalWithQuantityLabel.test(local) || strongTotalMarker.test(clauseBefore))
+    ) continue;
     const matchesUnit = (row: QuotedPriceLine) => {
       const units = new Set([row.unit, ...(row.units ?? [])].map(catalogKey).filter(Boolean));
       return (!preUnit || units.has(catalogKey(preUnit))) && (!perUnit || units.has(catalogKey(perUnit)));
     };
     if (!matchesUnit(line)) continue;
     const currencyWord = /元/.test(quoted) || (/块/.test(quoted) && !unitIsKuai);
-    const marked = currencyWord || /[¥￥]\s*$/.test(local) || preUnit || priceLabel.test(local);
+    const marked = currencyWord || /[¥￥]\s*$/.test(local) || preUnit || hasPriceLabel;
     if (!marked && !perUnit) continue;
-    if (/(?:不是|不要按|别按)\s*[¥￥]?\s*$/.test(local)) continue;
+    if (negatedQuote.test(local)) continue;
 
     const segment = local || (before.slice(0, -1).split(boundary).pop() ?? '');
     const localAfter = after.split(boundary)[0];
+    const strongLocal = before.split(strongBoundary).pop() ?? '';
+    const lastSemi = Math.max(strongLocal.lastIndexOf('；'), strongLocal.lastIndexOf(';'));
+    const semiPreceding = lastSemi >= 0 ? strongLocal.slice(0, lastSemi) : '';
+    const clauseAfter = localAfter.split(/[，,、]/)[0] ?? '';
+    const afterQuote = clauseAfter.replace(quoteTail, '');
+    const effectiveClauseAfter = afterQuote.split(clauseConjunction)[0] ?? '';
+    const specSegment = normalizeCatalogSpec(segment).toLowerCase();
+    const specAfter = normalizeCatalogSpec(localAfter).toLowerCase();
+    const specClauseBefore = normalizeCatalogSpec(clauseBefore).toLowerCase();
+    const effectiveSpecClauseAfter = effectiveClauseAfter ? normalizeCatalogSpec(effectiveClauseAfter).toLowerCase() : '';
     // Reuse the closest preceding mention, and allow a leading price when this clause names the row afterwards.
     const nearest = (terms: readonly string[], preceding: string, following: string) =>
       terms.reduce((score, raw) => {
@@ -774,17 +857,171 @@ export function quotedLinePrices(text: string, line: QuotedPriceLine,
         const followingIndex = following.indexOf(term);
         return followingIndex < 0 ? score : Math.max(score, -100000 - followingIndex * 1000 + term.length);
       }, -Infinity);
-    const productScore = (row: QuotedPriceLine) => nearest(row.products, segment, localAfter);
+    const nearestSpec = (terms: readonly string[], preceding: string, following: string) =>
+      terms.reduce((score, raw) => {
+        const term = normalizeCatalogSpec(raw).toLowerCase();
+        if (!term) return score;
+        if (/^\d/.test(term)) {
+          const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const suffixGuard = /[a-z]$/i.test(term) ? '(?![a-z])' : /\d$/.test(term) ? '(?!\\d)' : '';
+          const pattern = new RegExp(`(?<![\\d.])${escaped}${suffixGuard}`, 'g');
+          let lastEnd = -1;
+          let hit: RegExpExecArray | null;
+          while ((hit = pattern.exec(preceding))) {
+            lastEnd = hit.index + hit[0].length;
+          }
+          if (lastEnd >= 0) return Math.max(score, lastEnd * 1000 + term.length);
+          const followingIndex = following.search(new RegExp(`(?<![\\d.])${escaped}${suffixGuard}`));
+          return followingIndex < 0 ? score : Math.max(score, -100000 - followingIndex * 1000 + term.length);
+        }
+        const index = preceding.lastIndexOf(term);
+        if (index >= 0) return Math.max(score, (index + term.length) * 1000 + term.length);
+        const followingIndex = following.indexOf(term);
+        return followingIndex < 0 ? score : Math.max(score, -100000 - followingIndex * 1000 + term.length);
+      }, -Infinity);
+    const productTerms = (row: QuotedPriceLine) => {
+      const numericSpecs = (row.specifications ?? [])
+        .map(spec => normalizeCatalogSpec(spec).toLowerCase())
+        .filter(spec => /^\d/.test(spec));
+      if (!numericSpecs.length) return row.products;
+      return row.products.map(raw => {
+        let term = raw.normalize('NFKC').trim().toLowerCase();
+        if (!term) return term;
+        for (const spec of numericSpecs) {
+          const escaped = spec.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const suffixGuard = /[a-z]$/i.test(spec) ? '(?![a-z])' : /\d$/.test(spec) ? '(?!\\d)' : '';
+          const stripped = normalizeCatalogSpec(term).toLowerCase()
+            .replace(new RegExp(`(?<![\\d.])${escaped}${suffixGuard}`, 'g'), '')
+            .replace(/[（(]\s*[)）]/g, '')
+            .trim();
+          if (stripped) term = stripped;
+        }
+        return term;
+      });
+    };
+    const clauseProductScore = (row: QuotedPriceLine) => nearest(productTerms(row), clauseBefore, effectiveClauseAfter);
+    const useClauseProduct = candidates.some(row => clauseProductScore(row) > -Infinity);
+    const baseProductScore = (row: QuotedPriceLine) =>
+      useClauseProduct ? clauseProductScore(row) : nearest(productTerms(row), segment, localAfter);
+    const quotePriceStripper = new RegExp(`(?:\\d+(?:\\.\\d+)?)\\s*(?:元|块)钱?(?:\\s*(?:[/／一1]|每)\\s*(?:${measures}))?`, 'g');
+    const extractHardSpecs = (textScope: string, rowUnits: ReadonlySet<string>) =>
+      parseSpecTokens(textScope.replace(quotePriceStripper, ' ')).hardSpecs
+        .filter(spec => !/^\d+(?:\.\d+)?$/.test(spec))
+        .filter(spec => {
+          const match = /^\d+(?:\.\d+)?(.+)$/.exec(spec);
+          return !match || !rowUnits.has(catalogKey(match[1]));
+        });
+    const semiStop = new RegExp(
+      `(?:\\d|[一二两俩三仨四五六七八九十百千万半几]+\\s*[整大中小散]?(?:${measures})|每\\s*(?:${measures})|按\\s*(?:每\\s*)?(?:${measures})|以\\s*(?:每\\s*)?(?:${measures})|单价|价格|价钱|[¥￥])`,
+    );
+    const stripLeadingActionWords = (raw: string) => raw
+      .replace(/^(?:(?:另|再|还|又|外|顺|多)\s*(?:加|要|来|拿|补|添|带|订|买|配|给|送|发)|加上|还有|另外|顺便|顺手|外加|以及|此外|同款|继续|给我|帮我|替我|把|将|再|另|还|要|来|拿|补|添|加|给|送|发|买|订)+\s*/g, '')
+      .replace(/[\s，,、:：]+$/g, '')
+      .replace(/(?:(?:另|再|还|又|外|顺|多)\s*(?:加|要|来|拿|补|添|带|订|买|配|给|送|发)|加上|要|来|拿|补|添|加|买|订|的)+$/g, '')
+      .replace(/[\s，,、:：]+$/g, '');
+    const segmentLeadingFor = (row: QuotedPriceLine) => {
+      const trimmed = segment.trimStart();
+      let stopIndex = trimmed.search(semiStop);
+      for (const rawTerm of productTerms(row)) {
+        const term = rawTerm.normalize('NFKC').trim().toLowerCase();
+        if (!term) continue;
+        const idx = trimmed.indexOf(term);
+        if (idx >= 0 && (stopIndex < 0 || idx < stopIndex)) stopIndex = idx;
+      }
+      const prefix = stopIndex < 0 ? trimmed : trimmed.slice(0, stopIndex);
+      const raw = prefix.replace(/^[\s，,、:：]+|[\s，,、:：]+$/g, '');
+      return { raw, stripped: stripLeadingActionWords(raw) };
+    };
+    const lastProductIndexIn = (row: QuotedPriceLine, textScope: string) =>
+      productTerms(row).reduce((best, raw) => {
+        const term = raw.normalize('NFKC').trim().toLowerCase();
+        if (!term) return best;
+        const idx = textScope.lastIndexOf(term);
+        return idx > best ? idx : best;
+      }, -1);
+    const segmentAllowsRow = (row: QuotedPriceLine) => {
+      const isSemiOmittedProduct = Boolean(semiPreceding) && baseProductScore(row) === -Infinity;
+      const rowUnits = new Set([row.unit, ...(row.units ?? [])].map(u => catalogKey(normalizeCatalogSpec(u))).filter(Boolean));
+      const prodIdx = lastProductIndexIn(row, segment);
+      let rowSeg = segment;
+      let rowAfter = localAfter;
+      if (prodIdx >= 0) {
+        const beforeProd = segment.slice(0, prodIdx);
+        const lastComma = Math.max(beforeProd.lastIndexOf('，'), beforeProd.lastIndexOf(','), beforeProd.lastIndexOf('、'));
+        rowSeg = lastComma >= 0 ? segment.slice(lastComma + 1) : segment;
+        rowAfter = effectiveClauseAfter;
+      } else if (effectiveClauseAfter && nearest(productTerms(row), '', effectiveClauseAfter) > -Infinity) {
+        rowSeg = clauseBefore;
+        rowAfter = effectiveClauseAfter;
+      }
+      const segmentHardSpecs = extractHardSpecs(`${rowSeg} ${rowAfter}`, rowUnits);
+      const rowHardSpecs = (row.specifications ?? []).flatMap(spec => parseSpecTokens(spec).hardSpecs);
+      if (segmentHardSpecs.length > 0 && (rowHardSpecs.length > 0 || isSemiOmittedProduct)) {
+        const rowSpecSeg = normalizeCatalogSpec(rowSeg).toLowerCase();
+        const rowSpecAfter = normalizeCatalogSpec(rowAfter).toLowerCase();
+        if (nearestSpec(rowHardSpecs, rowSpecSeg, rowSpecAfter) === -Infinity) return false;
+      }
+      const rowHasCustomer = (row.customers ?? []).some(c => c.trim().length > 0);
+      const customerMissingInSegment = rowHasCustomer && nearest(row.customers ?? [], segment, effectiveClauseAfter) === -Infinity;
+      if (isSemiOmittedProduct || customerMissingInSegment) {
+        const { raw: leadRaw, stripped: leadStripped } = segmentLeadingFor(row);
+        if (leadStripped) {
+          const allowedTerms = [
+            ...(row.customers ?? []),
+            ...(row.specifications ?? []).flatMap(spec => {
+              const key = catalogKey(normalizeCatalogSpec(spec));
+              return key ? modifierStems(key) : [];
+            }),
+          ].map(term => catalogKey(term)).filter(Boolean).sort((a, b) => b.length - a.length);
+          if (!allowedTerms.length) return false;
+          const fullyCovered = (textLead: string) => {
+            let rem = catalogKey(textLead);
+            if (!rem) return true;
+            for (const term of allowedTerms) {
+              if (rem.includes(term)) rem = rem.split(term).join('');
+            }
+            return rem.length === 0;
+          };
+          if (!fullyCovered(leadStripped) && !fullyCovered(leadRaw)) return false;
+        }
+      }
+      return true;
+    };
+    const segmentCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], segment, effectiveClauseAfter);
+    const semiCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], semiPreceding, '');
+    const semiSwitchesCustomer = Boolean(semiPreceding) && candidates.some(row => {
+      const segScore = segmentCustomerScore(row);
+      if (segScore === -Infinity) return false;
+      const prevScore = semiCustomerScore(row);
+      return prevScore === -Infinity || candidates.some(other => semiCustomerScore(other) > prevScore);
+    });
+    const useSemiProduct = Boolean(semiPreceding) && !semiSwitchesCustomer
+      && candidates.every(row => baseProductScore(row) === -Infinity);
+    if (!segmentAllowsRow(line)) continue;
+    const productScore = (row: QuotedPriceLine) =>
+      !segmentAllowsRow(row) ? -Infinity
+        : useSemiProduct ? nearest(productTerms(row), semiPreceding, '') : baseProductScore(row);
     const product = productScore(line);
     if (line.requireProductMention && product === -Infinity) continue;
-    // An incompatible unit cannot move a quote onto a different named product.
+    // An incompatible unit cannot move a quote onto a different named product, closer customer, or closer specification.
     if (candidates.some(row => productScore(row) > product)) continue;
-    const possible = candidates.filter(row => matchesUnit(row) && productScore(row) === product);
+    const sameProduct = candidates.filter(row => productScore(row) === product);
+    const clauseCustomerScore = (row: QuotedPriceLine) => nearest(row.customers ?? [], clauseBefore, effectiveClauseAfter);
+    const useClauseCustomer = sameProduct.some(row => clauseCustomerScore(row) > -Infinity);
+    const clauseSpecScore = (row: QuotedPriceLine) =>
+      nearestSpec(row.specifications ?? [], specClauseBefore, effectiveSpecClauseAfter);
+    const useClauseSpec = sameProduct.some(row => clauseSpecScore(row) > -Infinity);
     const scores = (row: QuotedPriceLine) => [
-      nearest(row.customers ?? [], before, localAfter),
-      nearest(row.specifications ?? [], segment, localAfter),
+      useClauseCustomer ? clauseCustomerScore(row) : nearest(row.customers ?? [], before, localAfter),
+      useClauseSpec ? clauseSpecScore(row) : nearestSpec(row.specifications ?? [], specSegment, specAfter),
     ];
     const [customer, spec] = scores(line);
+    if (sameProduct.some(row => {
+      if (row === line) return false;
+      const [otherCustomer, otherSpec] = scores(row);
+      return otherCustomer > customer || (otherCustomer === customer && otherSpec > spec);
+    })) continue;
+    const possible = sameProduct.filter(matchesUnit);
     const competing = possible.some(row => {
       if (row === line) return false;
       const [otherCustomer, otherSpec] = scores(row);

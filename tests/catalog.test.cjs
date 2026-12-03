@@ -1,8 +1,9 @@
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const {
-  catalogCsvColumns, customerPriceKey, disambiguateCatalogMatch, exportCatalogCsv, extractCatalogAliases, hasQuotedLinePrice, matchCatalogChoice, matchCatalogItem, parseCatalogCsv,
-  parseSpecTokens, quotedLinePrices, resolveCatalogAutoPrice,
+  bulkUnits, catalogCsvColumns, customerPriceKey, disambiguateCatalogMatch, exportCatalogCsv, extractCatalogAliases, hasQuotedLinePrice,
+  matchCatalogChoice, matchCatalogItem, parseCatalogCsv, parseSpecTokens, pieceUnits, quotedLinePrices, resolveCatalogAutoPrice,
+  sameUnitTier, unitTier,
 } = require('../code/dist/core/catalog');
 const { lookupDeliveredPrice, lookupHistoricalPrice, collectHistoricalSales } = require('../code/dist/core/memory');
 const { toPinyinTokens, toFuzzyPinyinTokens, pinyinSimilarity } = require('../code/dist/core/pinyin');
@@ -152,7 +153,9 @@ test('catalog leaves missing units, cross-unit prices, ambiguous products, disco
   assert.equal(ambiguous.status, 'ambiguous');
   assert.deepEqual(ambiguous.candidates.map(row => row.status), ['active', 'active', 'discontinued']);
   assert.equal(priceFor(input, rows).price, null);
-  const mismatched = priceFor(line({ brand: '禾味', unit: '袋' }), rows);
+  const pieceMatched = priceFor(line({ brand: '禾味', unit: '袋' }), rows);
+  assert.deepEqual([pieceMatched.unit, pieceMatched.price, pieceMatched.priceHint], ['盒', '0.80', '原报「袋」已按「盒」匹配']);
+  const mismatched = priceFor(line({ brand: '禾味', unit: '板' }), rows);
   assert.equal(mismatched.price, null);
   assert.equal(mismatched.priceHint, '库内仅记 箱 ¥15.00 / 盒 ¥0.80');
   const discontinued = priceFor(line({ brand: '回味' }), rows);
@@ -244,7 +247,9 @@ test('automatic pricing prefers the saved customer price and applies it to exter
   }
   const historyForExternal = [{ ...sale, productName: external.product, brand: external.brand, spec: external.specification }];
   assert.equal(priceFor(external, rows, 'one', historyForExternal).price, null);
-  for (const input of [{ ...external, specification: '2kg' }, { ...external, unit: '件' }, { ...external, unit: '' }]) {
+  const externalBulk = priceFor({ ...external, unit: '件' }, rows, 'one', [], [externalPrice]);
+  assert.deepEqual([externalBulk.price, externalBulk.priceSource], ['4.00', 'customer_price']);
+  for (const input of [{ ...external, specification: '2kg' }, { ...external, unit: '袋' }, { ...external, unit: '' }]) {
     assert.equal(priceFor(input, rows, 'one', [], [externalPrice]).price, null);
   }
   assert.equal(priceFor(external, rows, 'two', [], [externalPrice]).price, null);
@@ -268,9 +273,9 @@ test('picked products with absent or different units keep their alignment and ne
   const draft = line();
   assert.equal(matchCatalogItem(draft, rows).status, 'ambiguous');
   for (const [variant, status, hint] of [
-    [rows[1], 'unit_mismatch', '库内仅记 盒 ¥3.00'],
+    [rows[1], 'unit_mismatch', '原报整件「箱」 · 库内仅记 盒 ¥3.00'],
     [rows[2], 'unit_mismatch', '库内仅记 ¥2.50（未标箱价）'],
-    [rows[3], 'discontinued', '已下架，请核实库存。 库内仅记 盒 ¥5.00'],
+    [rows[3], 'discontinued', '已下架，请核实库存。 原报整件「箱」 · 库内仅记 盒 ¥5.00'],
   ]) {
     const selected = resolveCatalogAutoPrice(draft, matchCatalogChoice(draft, variant));
     assert.deepEqual([selected.product, selected.brand, selected.specification, selected.unit],
@@ -349,7 +354,9 @@ test('catalog homophones share exact pricing guards and near matches only sugges
   assert.deepEqual([aligned.product, aligned.brand, aligned.specification, aligned.price, aligned.priceSource, aligned.catalogStatus],
     ['芝心虾球', '亚渔', '160g', '190.00', 'catalog', 'active']);
   assert.equal(matchCatalogItem(shrimp, rows).matchMethod, 'homophone');
-  assert.equal(priceFor({ ...shrimp, unit: '袋' }, rows).price, null);
+  const shrimpPiece = priceFor({ ...shrimp, unit: '袋' }, rows);
+  assert.deepEqual([shrimpPiece.unit, shrimpPiece.price, shrimpPiece.priceHint], ['盒', '10.00', '原报「袋」已按「盒」匹配']);
+  assert.equal(priceFor({ ...shrimp, unit: '板' }, rows).price, null);
   assert.equal(matchCatalogItem({ ...shrimp, specification: '161g' }, rows).status, 'unmatched');
   assert.equal(matchCatalogItem({ ...shrimp, catalogProductId: '013' }, rows).status, 'unmatched');
   assert.equal(matchCatalogItem({ ...shrimp, catalogVariantId: '013/2' }, rows).status, 'unmatched');
@@ -439,10 +446,10 @@ test('unique high-confidence names price only compatible units and preserve expl
       assert.deepEqual([explicit.price, explicit.priceSource, explicit.priceHint], ['95', priceSource, hint]);
     }
   }
-  for (const unit of ['', '袋']) {
+  for (const [unit, hint] of [['', '库内仅记 箱 ¥88.00'], ['袋', '原报散件「袋」 · 库内仅记 箱 ¥88.00']]) {
     const priced = priceFor(line({ product, unit }), rows);
     assert.deepEqual([priced.unit, priced.catalogStatus, priced.price, priced.priceHint],
-      [unit, 'unit_mismatch', null, '库内仅记 箱 ¥88.00']);
+      [unit, 'unit_mismatch', null, hint]);
   }
   for (const fields of [{ product: '烧卖' }, { product: '蟹味棒', specification: '锁鲜装' }]) {
     assert.equal(matchCatalogItem(line({ brand: '甲牌', unit: '袋', ...fields }), rows).status, 'ambiguous');
@@ -756,4 +763,1059 @@ test('the complete brand-qualified mention owns a quote ahead of a product-name 
     assert.equal(hasQuotedLinePrice(text, 1200, later, [earlier, later]), true);
     assert.equal(hasQuotedLinePrice(text, 1200, earlier, [earlier, later]), false);
   }
+});
+
+test('7.4-2 enforces bulk, piece and exact unit tiers without cross-tier auto-pricing', () => {
+  assert.deepEqual([...bulkUnits], ['箱', '件']);
+  assert.deepEqual([...pieceUnits], ['袋', '包', '盒', '个']);
+  for (const unit of ['箱', '件']) assert.equal(unitTier(unit), 'bulk', unit);
+  for (const unit of ['袋', '包', '盒', '个']) assert.equal(unitTier(unit), 'piece', unit);
+  for (const unit of ['板', '卷', '斤', '公斤', 'kg', '提', '排', '组', '套', '桶', '']) {
+    assert.equal(unitTier(unit), 'exact', unit);
+  }
+  assert.equal(sameUnitTier('件', '箱'), true);
+  assert.equal(sameUnitTier('包', '袋'), true);
+  assert.equal(sameUnitTier('个', '盒'), true);
+  assert.equal(sameUnitTier('件', '袋'), false);
+  assert.equal(sameUnitTier('个', '板'), false);
+  assert.equal(sameUnitTier('板', '板'), true);
+  assert.equal(sameUnitTier('板', '卷'), false);
+
+  const rows = variants([
+    record({ code: 'U1', original: '', brand: '安井', product: '鱼豆腐', packaging: '240g', unit: '袋', price: '10' }),
+    record({ code: 'U2', original: '', brand: '三全', product: '灌汤水饺', packaging: '500g', unit: '包', price: '12' }),
+    record({ code: 'U3', original: '', brand: '海欣', product: '虾滑', packaging: '1kg', unit: '箱', price: '180' }),
+    record({ code: 'U4', original: '', brand: '农家', product: '活珠子', packaging: '30个/板', unit: '板', price: '37' }),
+    record({ code: 'U5', original: '', brand: '大庄园', product: '羊肉卷', packaging: '2.5kg/卷', unit: '卷', price: '140' }),
+    record({ code: 'U6', original: '', brand: '双规', product: '千页豆腐', packaging: '500g', unit: '袋', price: '8' }),
+    record({ code: 'U6', variant: '2', original: '', brand: '双规', product: '千页豆腐', packaging: '500g', unit: '盒', price: '9' }),
+    record({ code: 'U7', original: '', brand: '北禾', product: '整件鱼饼', packaging: '5kg', unit: '件', price: '110' }),
+  ]);
+
+  // 1. 整件层双向互通：1件→箱、1箱→箱、1箱→件
+  const boxFromPiece = priceFor(line({ product: '虾滑', unit: '件', quantity: '1' }), rows);
+  assert.deepEqual([boxFromPiece.unit, boxFromPiece.price, boxFromPiece.priceHint],
+    ['箱', '180.00', '原报「件」已按「箱」匹配']);
+  const exactBox = priceFor(line({ product: '虾滑', unit: '箱', quantity: '1' }), rows);
+  assert.deepEqual([exactBox.unit, exactBox.price, exactBox.priceHint], ['箱', '180.00', null]);
+  const jianFromBox = priceFor(line({ product: '整件鱼饼', unit: '箱', quantity: '1' }), rows);
+  assert.deepEqual([jianFromBox.unit, jianFromBox.price, jianFromBox.priceHint],
+    ['件', '110.00', '原报「箱」已按「件」匹配']);
+
+  // 2. 散件层唯一互通：库内仅记袋时 1包/1个/1盒 命中袋；库内仅记包时 1袋/1个 命中包
+  for (const reported of ['包', '个', '盒']) {
+    const priced = priceFor(line({ product: '鱼豆腐', unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([priced.unit, priced.price, priced.priceSource, priced.priceHint],
+      ['袋', '10.00', 'catalog', `原报「${reported}」已按「袋」匹配`], reported);
+  }
+  for (const reported of ['袋', '个', '盒']) {
+    const priced = priceFor(line({ product: '灌汤水饺', unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([priced.unit, priced.price, priced.priceSource, priced.priceHint],
+      ['包', '12.00', 'catalog', `原报「${reported}」已按「包」匹配`], reported);
+  }
+
+  // 3. 散件多规格防呆：同时在售袋与盒时，报 1个 / 1包 绝不自动配价
+  for (const reported of ['个', '包']) {
+    const blocked = priceFor(line({ product: '千页豆腐', unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([blocked.unit, blocked.catalogStatus, blocked.price], [reported, 'unit_mismatch', null], reported);
+    assert.equal(blocked.priceHint, '库内仅记 袋 ¥8.00 / 盒 ¥9.00');
+  }
+
+  // 4. 独立计量层防呆：活珠子（板）、羊肉卷（卷）、计重/集合单位绝不泛化
+  for (const [product, reported] of [
+    ['活珠子', '个'], ['活珠子', '袋'], ['羊肉卷', '个'], ['羊肉卷', '袋'],
+    ['鱼豆腐', '斤'], ['鱼豆腐', 'kg'], ['鱼豆腐', '提'], ['鱼豆腐', '排'], ['鱼豆腐', '组'], ['鱼豆腐', '套'],
+    ['虾滑', '斤'], ['虾滑', '板'],
+  ]) {
+    const blocked = priceFor(line({ product, unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([blocked.unit, blocked.catalogStatus, blocked.price], [reported, 'unit_mismatch', null],
+      `${product} / ${reported}`);
+  }
+  assert.equal(priceFor(line({ product: '活珠子', unit: '板', quantity: '1' }), rows).price, '37.00');
+  assert.equal(priceFor(line({ product: '羊肉卷', unit: '卷', quantity: '1' }), rows).price, '140.00');
+
+  // 5. 跨层防呆：整件报散件库、散件报整件库必须留空并给出清晰跨层提示
+  for (const reported of ['件', '箱']) {
+    const blocked = priceFor(line({ product: '鱼豆腐', unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([blocked.unit, blocked.catalogStatus, blocked.price, blocked.priceHint],
+      [reported, 'unit_mismatch', null, `原报整件「${reported}」 · 库内仅记 袋 ¥10.00`], reported);
+  }
+  for (const reported of ['袋', '包', '盒', '个']) {
+    const blocked = priceFor(line({ product: '虾滑', unit: reported, quantity: '1' }), rows);
+    assert.deepEqual([blocked.unit, blocked.catalogStatus, blocked.price, blocked.priceHint],
+      [reported, 'unit_mismatch', null, `原报散件「${reported}」 · 库内仅记 箱 ¥180.00`], reported);
+  }
+
+  // 6. 熟客记忆消歧：同散件层互通，跨层绝不套价
+  const multiSausage = variants([
+    record({ code: 'M1', original: '', brand: '安井', product: '开花肠', packaging: '2.5kg', unit: '袋', price: '60' }),
+    record({ code: 'M2', original: '', brand: '海欣', product: '开花肠', packaging: '1kg', unit: '袋', price: '51' }),
+  ]);
+  const regularBag = {
+    id: 'reg-bag', customerId: 'cust-1', catalogVariantId: multiSausage[0].variantId,
+    ...customerPriceKey(multiSausage[0]), priceCents: 5500, updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const bagOrder = line({ product: '开花肠', unit: '包', quantity: '2' });
+  const rawAmbiguous = matchCatalogItem(bagOrder, multiSausage);
+  assert.equal(rawAmbiguous.status, 'ambiguous');
+  const resolvedPiece = disambiguateCatalogMatch(bagOrder, rawAmbiguous, 'cust-1', [], [regularBag]);
+  assert.deepEqual([resolvedPiece.status, resolvedPiece.variant?.variantId, resolvedPiece.unitSynonym],
+    ['active', multiSausage[0].variantId, { from: '包', to: '袋' }]);
+  const pricedPiece = resolveCatalogAutoPrice(bagOrder, resolvedPiece, 'cust-1', [], [regularBag]);
+  assert.deepEqual([pricedPiece.unit, pricedPiece.price, pricedPiece.priceSource, pricedPiece.priceHint],
+    ['袋', '55.00', 'customer_price', '原报「包」已按「袋」匹配 · 按熟客常买款匹配']);
+  const crossTierOrder = line({ product: '开花肠', unit: '件', quantity: '1' });
+  const crossAmbiguous = matchCatalogItem(crossTierOrder, multiSausage);
+  assert.equal(disambiguateCatalogMatch(crossTierOrder, crossAmbiguous, 'cust-1', [], [regularBag]), crossAmbiguous);
+
+  // 7. 库外熟客价：件存箱中、箱存件中；库外散件不跨字面强合、绝不跨层
+  const extLine = line({ product: '自制丸子', brand: '', specification: '2kg', unit: '件' });
+  const extByJian = {
+    id: 'ext-jian', customerId: 'cust-1', catalogVariantId: null,
+    ...customerPriceKey(extLine), priceCents: 9600, updatedAt: '2026-01-01T00:00:00Z',
+  };
+  const extBoxHit = priceFor({ ...extLine, unit: '箱' }, rows, 'cust-1', [], [extByJian]);
+  assert.deepEqual([extBoxHit.price, extBoxHit.priceSource], ['96.00', 'customer_price']);
+  assert.equal(priceFor({ ...extLine, unit: '袋' }, rows, 'cust-1', [], [extByJian]).price, null);
+  const extByBag = {
+    id: 'ext-bag', customerId: 'cust-1', catalogVariantId: null,
+    ...customerPriceKey({ ...extLine, unit: '袋' }), priceCents: 1800, updatedAt: '2026-01-01T00:00:00Z',
+  };
+  assert.equal(priceFor({ ...extLine, unit: '盒' }, rows, 'cust-1', [], [extByBag]).price, null);
+  assert.equal(priceFor({ ...extLine, unit: '箱' }, rows, 'cust-1', [], [extByBag]).price, null);
+
+  // 8. 历史已送达成交价：bulk 层 件 ↔ 箱 互通，绝不跨层
+  const deliveredJian = [{
+    customerId: 'cust-1', tripId: 't1', sheetId: 's1', issuedAt: '2026-01-01T00:00:00Z', linePosition: 0,
+    catalogVariantId: rows[2].variantId, productName: rows[2].product, brand: rows[2].brand,
+    spec: rows[2].specification, unit: '件', receivedQuantity: 1, deliveryCompleted: true, unitPriceCents: 17200,
+  }];
+  assert.equal(lookupDeliveredPrice(deliveredJian, 'cust-1', {
+    catalogVariantId: rows[2].variantId, productName: rows[2].product, brand: rows[2].brand,
+    spec: rows[2].specification, unit: '箱',
+  }).unitPriceCents, 17200);
+  assert.equal(lookupDeliveredPrice(deliveredJian, 'cust-1', {
+    catalogVariantId: rows[2].variantId, productName: rows[2].product, brand: rows[2].brand,
+    spec: rows[2].specification, unit: '袋',
+  }).status, 'no_match');
+});
+
+test('7.4-3 unit_mismatch branch falls back to explicit customer_prices while keeping spoken/manual priority and discontinued safety', () => {
+  const rows = variants([
+    record({ code: 'P1', original: '', brand: '安井', product: '鱼豆腐', packaging: '2.5kg', unit: '袋', price: '35' }),
+    record({ code: 'P2', original: '', brand: '旧牌', product: '停售丸', packaging: '1kg', unit: '袋', price: '20', status: '已下架' }),
+  ]);
+  const orderJian = line({ product: '鱼豆腐', brand: '', specification: '', unit: '件', quantity: '2' });
+  const regularJian = {
+    id: 'reg-fish-jian', customerId: 'cust-hw', catalogVariantId: null,
+    ...customerPriceKey(orderJian), priceCents: 16800, updatedAt: '2026-12-01T00:00:00Z',
+  };
+
+  // 库内仅有 袋，客户报 件 落入 unit_mismatch，但该客户对 (鱼豆腐, unit='件') 存有显式熟客价 -> 自动带出 customer_price。
+  const matched = priceFor(orderJian, rows, 'cust-hw', [], [regularJian]);
+  assert.equal(matched.catalogStatus, 'unit_mismatch');
+  assert.equal(matched.price, '168.00');
+  assert.equal(matched.priceSource, 'customer_price');
+
+  // 整件层 件 ↔ 箱 互通：存 件 报 箱 也命中同一熟客价，但绝不跨层套到 袋。
+  const matchedBox = priceFor({ ...orderJian, unit: '箱' }, rows, 'cust-hw', [], [regularJian]);
+  assert.equal(matchedBox.catalogStatus, 'unit_mismatch');
+  assert.equal(matchedBox.price, '168.00');
+  assert.equal(matchedBox.priceSource, 'customer_price');
+
+  const bagOrder = priceFor({ ...orderJian, unit: '袋' }, rows, 'cust-hw', [], [regularJian]);
+  assert.equal(bagOrder.price, '35.00');
+  assert.equal(bagOrder.priceSource, 'catalog');
+
+  // 原话报价与手改价仍严格高于显式熟客价。
+  const spoken = priceFor({ ...orderJian, price: '175', priceSource: 'spoken' }, rows, 'cust-hw', [], [regularJian]);
+  assert.equal(spoken.price, '175');
+  assert.equal(spoken.priceSource, 'spoken');
+
+  // 下架商品即使有库外熟客价，仍保留下架警告且不自动带价。
+  const stoppedOrder = line({ product: '停售丸', brand: '', specification: '', unit: '件', quantity: '1' });
+  const stoppedRegular = {
+    id: 'reg-stopped', customerId: 'cust-hw', catalogVariantId: null,
+    ...customerPriceKey(stoppedOrder), priceCents: 9000, updatedAt: '2026-12-01T00:00:00Z',
+  };
+  const stopped = priceFor(stoppedOrder, rows, 'cust-hw', [], [stoppedRegular]);
+  assert.equal(stopped.catalogStatus, 'discontinued');
+  assert.equal(stopped.price, null);
+  assert.match(stopped.priceHint, /已下架/);
+});
+
+test('7.4-fix R3-P0-4 quotedLinePrices recognizes independent measures (套/排/串/罐/听/根/片/kg) and guards kg boundaries', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  for (const source of [
+    '甲店春卷 1 包，每套 60 元',
+    '甲店春卷 1 包，60元/套',
+    '甲店春卷 1 包，60块一套',
+    '甲店春卷 1 包，60元1套',
+    '甲店春卷 1 包，60块钱一套',
+    '甲店春卷 1 包，八十二一套',
+    '甲店春卷 1 包，每排 50 元',
+    '甲店春卷 1 包，50块一排',
+    '甲店春卷 1 包，每串 15 元',
+    '甲店春卷 1 包，每罐 25 元',
+    '甲店春卷 1 包，每听 8 元',
+    '甲店春卷 1 包，每根 5 元',
+    '甲店春卷 1 包，每片 3 元',
+    '甲店春卷 1 包，每kg 30 元',
+    '甲店春卷 1 包，每KG 30 元',
+    '甲店春卷 1 包，30元/kg',
+    '甲店春卷 1 包，30块一kg',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `跨单位报价不得放行给袋装行: ${source}`);
+  }
+
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  for (const [source, expected] of [
+    ['甲店礼盒 1 套，每套 60 元', [6000]],
+    ['甲店礼盒 1 套，60元/套', [6000]],
+    ['甲店礼盒 1 套，60块一套', [6000]],
+    ['甲店礼盒 1 套，60块钱一套', [6000]],
+    ['甲店礼盒 1 套，八十二一套', [8200]],
+    ['甲店礼盒 1 套，每排 60 元', []],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), expected, source);
+  }
+
+  for (const [unit, source, expected] of [
+    ['排', '甲店酸奶 1 排，每排 50 元', [5000]],
+    ['排', '甲店酸奶 1 排，50块一排', [5000]],
+    ['串', '甲店烤串 1 串，每串 15 元', [1500]],
+    ['罐', '甲店午餐肉 1 罐，每罐 25 元', [2500]],
+    ['听', '甲店饮料 1 听，每听 8 元', [800]],
+    ['根', '甲店烤肠 1 根，每根 5 元', [500]],
+    ['片', '甲店芝士 1 片，每片 3 元', [300]],
+    ['kg', '甲店牛肉 1 kg，每kg 30 元', [3000]],
+    ['kg', '甲店牛肉 1 kg，每KG 30 元', [3000]],
+    ['kg', '甲店牛肉 1 kg，30元/kg', [3000]],
+    ['kg', '甲店牛肉 1 kg，30块一kg', [3000]],
+  ]) {
+    const product = source.match(/^甲店(.+?)\s+1/)?.[1] ?? '测试货';
+    assert.deepEqual(quotedLinePrices(source, { products: [product], customers: ['甲店'], unit }), expected, source);
+  }
+
+  // kg 边界防误匹配：英文词前缀（如 kga）不得被当作 kg 计价单位
+  const beefKg = { products: ['牛肉'], customers: ['甲店'], unit: 'kg' };
+  assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，30/kga', beefKg), []);
+  assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，30/kg', beefKg), [3000]);
+  assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，每kga 30', beefKg), []);
+  assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，每kg 30', beefKg), [3000]);
+});
+
+test('7.4-fix R4-P0-2 quotedLinePrices resolves closer customer and spec before unit filtering', () => {
+  // 1. 跨店错单位行不得出局后把乙店报价串给甲店
+  const jia = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+  const yiWrongUnit = { products: ['春卷'], customers: ['乙店'], unit: '件' };
+  const crossStoreSource = '甲店春卷 1 袋，乙店春卷 1 袋，每袋 60 元';
+  assert.deepEqual(quotedLinePrices(crossStoreSource, jia, [jia, yiWrongUnit]), [],
+    '乙店因单位不匹配出局时，其报价绝不得转嫁给甲店');
+  assert.deepEqual(quotedLinePrices(crossStoreSource, yiWrongUnit, [jia, yiWrongUnit]), []);
+
+  // 2. 同店更近规格的错单位行同样阻断串价给更远规格行
+  const spec500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const spec1kgWrongUnit = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '件' };
+  const crossSpecSource = '甲店春卷500g 1 袋，春卷1kg 1 袋，每袋 60 元';
+  assert.deepEqual(quotedLinePrices(crossSpecSource, spec500, [spec500, spec1kgWrongUnit]), [],
+    '1kg 行单位不匹配时，其报价绝不得转嫁给 500g 行');
+
+  // 3. 正向保底：同客户同品名同规格双单位行各自命中各自报价
+  const boxRow = { products: ['水饺'], customers: ['小李'], specifications: ['500g', '安井'], unit: '箱' };
+  const bagRow = { products: ['水饺'], customers: ['小李'], specifications: ['500g', '安井'], unit: '袋' };
+  const dualUnitSource = '小李要安井水饺500g，3箱每箱80元，再要同款3袋每袋20元';
+  assert.deepEqual(quotedLinePrices(dualUnitSource, boxRow, [boxRow, bagRow]), [8000]);
+  assert.deepEqual(quotedLinePrices(dualUnitSource, bagRow, [boxRow, bagRow]), [2000]);
+
+  // 4. 正向保底：两店各自报独立单价时各自命中
+  const yiBag = { products: ['春卷'], customers: ['乙店'], unit: '袋' };
+  const bothQuoted = '甲店春卷 1 袋每袋 50 元，乙店春卷 1 袋每袋 60 元';
+  assert.deepEqual(quotedLinePrices(bothQuoted, jia, [jia, yiBag]), [5000]);
+  assert.deepEqual(quotedLinePrices(bothQuoted, yiBag, [jia, yiBag]), [6000]);
+});
+
+test('7.4-fix R4-P0-5 quotedLinePrices supports colons after leading unit and price labels', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  for (const source of [
+    '甲店春卷 1 包，每套：60元',
+    '甲店春卷 1 包，每套: 60元',
+    '甲店春卷 1 包，每套:60元',
+    '甲店春卷 1 包，每排：50元',
+    '甲店春卷 1 包，每kg：30元',
+    '甲店春卷 1 包，每箱：80元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `带冒号跨单位报价不得放行给袋装行: ${source}`);
+  }
+
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  for (const [source, expected] of [
+    ['甲店礼盒 1 套，每套：60元', [6000]],
+    ['甲店礼盒 1 套，每套: 60元', [6000]],
+    ['甲店礼盒 1 套，每套:60元', [6000]],
+    ['甲店礼盒 1 套，单价：60', [6000]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), expected, source);
+  }
+
+  assert.deepEqual(quotedLinePrices('甲店酸奶 1 排，每排：50元', { products: ['酸奶'], customers: ['甲店'], unit: '排' }), [5000]);
+  assert.deepEqual(quotedLinePrices('甲店牛肉 1 kg，每kg：30元', { products: ['牛肉'], customers: ['甲店'], unit: 'kg' }), [3000]);
+  assert.deepEqual(quotedLinePrices('甲店水饺 1 箱，每箱: 80元', { products: ['水饺'], customers: ['甲店'], unit: '箱' }), [8000]);
+});
+
+test('7.4-fix R5-P0-2 quotedLinePrices normalizes specifications via normalizeCatalogSpec and guards numeric boundaries', () => {
+  const row500g = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const row1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const row1500g = { products: ['春卷'], customers: ['甲店'], specifications: ['1500g'], unit: '袋' };
+
+  // 1. 中文重量等价写法（1公斤/1千克 -> 1kg、500克 -> 500g、空格与全半角）统一归属最近规格行
+  for (const source of [
+    '甲店春卷500g 1袋，春卷1公斤 2袋，每袋60元',
+    '甲店春卷500克 1袋，春卷1千克 2袋，每袋60元',
+    '甲店春卷500 g 1袋，春卷1 公斤 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row500g, [row500g, row1kg]), [], `500g 行不得抢走 1公斤/1千克 报价: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, row1kg, [row500g, row1kg]), [6000], `1kg 行应命中 1公斤/1千克 报价: ${source}`);
+  }
+
+  // 反向顺序：500克在后时 500g 行命中，1kg 行不串价
+  const revSource = '甲店春卷1千克 1袋，春卷500克 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(revSource, row1kg, [row1kg, row500g]), []);
+  assert.deepEqual(quotedLinePrices(revSource, row500g, [row1kg, row500g]), [6000]);
+
+  // 2. 数值规格边界：500g 不得命中 1500g 尾部
+  const numSource = '甲店春卷500g 1袋，春卷1500g 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(numSource, row500g, [row500g, row1500g]), []);
+  assert.deepEqual(quotedLinePrices(numSource, row1500g, [row500g, row1500g]), [6000]);
+
+  const numRevSource = '甲店春卷1500g 1袋，春卷500g 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(numRevSource, row1500g, [row1500g, row500g]), []);
+  assert.deepEqual(quotedLinePrices(numRevSource, row500g, [row1500g, row500g]), [6000]);
+});
+
+test('7.4-fix R5-P0-4 quotedLinePrices supports approximate modifiers after price labels and colons', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  for (const source of [
+    '甲店春卷2包，每套：约60元',
+    '甲店春卷2包，每套: 大约60元',
+    '甲店春卷2包，每套大概60元',
+    '甲店春卷2包，每箱大概80元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `带约数修饰词的跨单位报价不得放行给袋装行: ${source}`);
+  }
+
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  for (const source of [
+    '甲店礼盒2套，每套：约60元',
+    '甲店礼盒2套，每套: 大概60元',
+    '甲店礼盒2套，每套大约60元',
+    '甲店礼盒2套，单价改到约60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), [6000], `同单位带约数报价应放行: ${source}`);
+  }
+
+  assert.deepEqual(
+    quotedLinePrices('甲店水饺2箱，每箱大概80元', { products: ['水饺'], customers: ['甲店'], unit: '箱' }),
+    [8000],
+  );
+});
+
+test('7.4-fix R5-P0-5 quotedLinePrices rejects order total labels (总共需要/一共需要/共需/总共要) while keeping unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+  for (const source of [
+    '甲店春卷2袋，总共需要60元',
+    '甲店春卷2袋，一共需要60元',
+    '甲店春卷2袋，共需60元',
+    '甲店春卷2袋，总共要约60元',
+    '甲店春卷2袋，一共要：大概60元',
+    '甲店春卷2袋，共得60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `整单总价标签不得当作单价放行: ${source}`);
+  }
+
+  for (const source of [
+    '甲店春卷2袋，总共2袋，每袋30元',
+    '甲店春卷2袋，一共2袋，单价30元',
+    '甲店春卷共2袋，每袋30元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价报价应正常放行: ${source}`);
+  }
+});
+
+test('7.4-fix R6-P0-3 quotedLinePrices prefers current comma clause for leading quotes before specs and customers', () => {
+  const row500g = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const row1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const row1500g = { products: ['春卷'], customers: ['甲店'], specifications: ['1500g'], unit: '袋' };
+  const yiRoll = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋' };
+
+  // 1. 报价写在规格前（同逗号子句内）：前句 500g 不得跨逗号抢走后句 1kg / 1500g 的前置报价
+  const lead1kg = '甲店春卷500g 1袋，60元一袋的1公斤要2袋';
+  assert.deepEqual(quotedLinePrices(lead1kg, row500g, [row500g, row1kg]), []);
+  assert.deepEqual(quotedLinePrices(lead1kg, row1kg, [row500g, row1kg]), [6000]);
+
+  const lead1500g = '甲店春卷500g 1袋，60元一袋的1500g要2袋';
+  assert.deepEqual(quotedLinePrices(lead1500g, row500g, [row500g, row1500g]), []);
+  assert.deepEqual(quotedLinePrices(lead1500g, row1500g, [row500g, row1500g]), [6000]);
+
+  // 2. 报价写在客户名前（同逗号子句内）：甲店不得跨逗号抢走乙店的前置报价
+  const leadCustomer = '甲店春卷500g 1袋，60元一袋的乙店春卷要2袋';
+  assert.deepEqual(quotedLinePrices(leadCustomer, row500g, [row500g, yiRoll]), []);
+  assert.deepEqual(quotedLinePrices(leadCustomer, yiRoll, [row500g, yiRoll]), [6000]);
+
+  // 3. 正向不回退：逗号后置报价正常归属紧邻前句规格
+  const trailingFirst = '甲店春卷500g 1袋，每袋60元，春卷1公斤 2袋';
+  assert.deepEqual(quotedLinePrices(trailingFirst, row500g, [row500g, row1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(trailingFirst, row1kg, [row500g, row1kg]), []);
+
+  const trailingSecond = '甲店春卷500g 1袋，春卷1公斤 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(trailingSecond, row500g, [row500g, row1kg]), []);
+  assert.deepEqual(quotedLinePrices(trailingSecond, row1kg, [row500g, row1kg]), [6000]);
+});
+
+test('7.4-fix R6-P0-4 quotedLinePrices rejects order totals with interposed quantity and measure while keeping unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+  const springRollBox = { products: ['春卷'], customers: ['甲店'], unit: '箱' };
+
+  for (const [source, row] of [
+    ['甲店春卷500g 2袋，总共2袋60元', springRollBag],
+    ['甲店春卷2袋，一共2袋收60元', springRollBag],
+    ['甲店春卷2袋，合计2袋约60元', springRollBag],
+    ['甲店春卷2袋，共2袋要60元', springRollBag],
+    ['甲店春卷2箱，总共2箱共160元', springRollBox],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), [], `夹带数量单位的总价不得当作单价: ${source}`);
+  }
+
+  for (const source of [
+    '甲店春卷2袋，总共2袋，每袋30元',
+    '甲店春卷2袋，一共2袋，单价30元',
+    '甲店春卷2袋，总共2袋每袋30元',
+    '甲店春卷2袋，总共2袋30元/袋',
+    '甲店春卷2袋，共2袋，每袋30元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价不得被总价规则误杀: ${source}`);
+  }
+});
+
+test('7.4-fix R6-P0-5 quotedLinePrices recognizes particle 的 and colloquial price nouns in leading unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  for (const source of [
+    '甲店春卷500g 2包，每套的价格约60元',
+    '甲店春卷500g 2包，每套的单价：60元',
+    '甲店春卷500g 2包，每套的价钱是60元',
+    '甲店春卷500g 2包，每套价60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `异单位带「的/价钱/价」前置报价不得放行给袋装行: ${source}`);
+  }
+
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  for (const source of [
+    '甲店礼盒2套，每套的价格约60元',
+    '甲店礼盒2套，每套的单价：60元',
+    '甲店礼盒2套，每套的价钱是60元',
+    '甲店礼盒2套，每套价60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), [6000], `同单位带「的/价钱/价」前置报价应放行: ${source}`);
+  }
+});
+
+test('7.4-fix R7-P0-1 restricts clauseAfter preemption to adnominal modifiers so trailing appended items do not steal earlier quotes', () => {
+  const springRoll500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const springRoll1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const yiSpringRoll = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋' };
+  const dumpling = { products: ['水饺'], customers: ['甲店'], specifications: [''], unit: '袋' };
+
+  // 1. 回归拦截：逗号后置单价紧跟并列追加新货（另加/再加/还有/外加），绝不得被后置新货抢走
+  for (const source of [
+    '甲店春卷500g 1袋，每袋60元另加水饺2袋',
+    '甲店春卷500g 1袋，每袋60元再加水饺2袋',
+    '甲店春卷500g 1袋，每袋60元还有水饺2袋',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRoll500, [springRoll500, dumpling]), [6000], source);
+    assert.deepEqual(quotedLinePrices(source, dumpling, [springRoll500, dumpling]), [], source);
+  }
+
+  // 2. 同类扩展拦截：后置追加同品不同规格、后置追加其他门店
+  const appendSpec = '甲店春卷500g 1袋，每袋60元另加1公斤2袋';
+  assert.deepEqual(quotedLinePrices(appendSpec, springRoll500, [springRoll500, springRoll1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(appendSpec, springRoll1kg, [springRoll500, springRoll1kg]), []);
+
+  const appendCustomer = '甲店春卷500g 1袋，每袋60元另加乙店春卷2袋';
+  assert.deepEqual(quotedLinePrices(appendCustomer, springRoll500, [springRoll500, yiSpringRoll]), [6000]);
+  assert.deepEqual(quotedLinePrices(appendCustomer, yiSpringRoll, [springRoll500, yiSpringRoll]), []);
+
+  // 3. 前置定语正向对照：60元一袋的... / 每袋60元的... 保持归属后置中心语，且不被其后追加货抢走
+  const adnom1kg = '甲店春卷500g 1袋，60元一袋的1公斤要2袋';
+  assert.deepEqual(quotedLinePrices(adnom1kg, springRoll500, [springRoll500, springRoll1kg]), []);
+  assert.deepEqual(quotedLinePrices(adnom1kg, springRoll1kg, [springRoll500, springRoll1kg]), [6000]);
+
+  const adnom1kgPlusAppend = '甲店春卷500g 1袋，60元一袋的1公斤要2袋另加水饺2袋';
+  assert.deepEqual(quotedLinePrices(adnom1kgPlusAppend, springRoll500, [springRoll500, springRoll1kg, dumpling]), []);
+  assert.deepEqual(quotedLinePrices(adnom1kgPlusAppend, springRoll1kg, [springRoll500, springRoll1kg, dumpling]), [6000]);
+  assert.deepEqual(quotedLinePrices(adnom1kgPlusAppend, dumpling, [springRoll500, springRoll1kg, dumpling]), []);
+
+  const adnomCustomer = '甲店春卷500g 1袋，60元一袋的乙店春卷要2袋';
+  assert.deepEqual(quotedLinePrices(adnomCustomer, springRoll500, [springRoll500, yiSpringRoll]), []);
+  assert.deepEqual(quotedLinePrices(adnomCustomer, yiSpringRoll, [springRoll500, yiSpringRoll]), [6000]);
+
+  const adnomProduct = '甲店春卷500g 1袋，60元一袋的水饺要2袋';
+  assert.deepEqual(quotedLinePrices(adnomProduct, springRoll500, [springRoll500, dumpling]), []);
+  assert.deepEqual(quotedLinePrices(adnomProduct, dumpling, [springRoll500, dumpling]), [6000]);
+
+  const adnomLeadingPre = '甲店春卷500g 1袋，每袋60元的1公斤要2袋';
+  assert.deepEqual(quotedLinePrices(adnomLeadingPre, springRoll500, [springRoll500, springRoll1kg]), []);
+  assert.deepEqual(quotedLinePrices(adnomLeadingPre, springRoll1kg, [springRoll500, springRoll1kg]), [6000]);
+
+  // 4. 既有无前文品名句式对照保持不变
+  const earlierFish = { products: ['鱼肉丸', '禾味鱼肉丸'], customers: ['试验店'], unit: '箱' };
+  const laterFish = { products: ['水湾鱼肉丸', '鱼肉丸'], customers: ['试验店'], unit: '箱' };
+  assert.deepEqual(quotedLinePrices('试验店每箱12元水湾鱼肉丸两箱', laterFish, [earlierFish, laterFish]), [1200]);
+  assert.deepEqual(quotedLinePrices('试验店每箱12元水湾鱼肉丸两箱', earlierFish, [earlierFish, laterFish]), []);
+});
+
+test('7.4-fix R7-P0-2 rejects colloquial combined-total phrases while keeping explicit unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+
+  // 1. 反向拦截：口语合价短语一律不得当作单价放行
+  for (const source of [
+    '甲店春卷500g 2袋，2袋合起来60元',
+    '甲店春卷2袋，2袋加起来60元',
+    '甲店春卷2袋，合并收60元',
+    '甲店春卷2袋，合共60元',
+    '甲店春卷2袋，统共约60元',
+    '甲店春卷2袋，拢共60元',
+    '甲店春卷2袋，总共2袋合起来60元',
+    '甲店春卷2袋，2袋合在一起算60元',
+    '甲店春卷2袋，2袋合并计60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `口语合价短语不得当作单价: ${source}`);
+  }
+
+  // 2. 正向放行：后接显式单价（每袋 / 单价 / 元/袋）不被合价词表误杀
+  for (const source of [
+    '甲店春卷2袋，2袋合起来，每袋30元',
+    '甲店春卷2袋，2袋加起来，单价30元',
+    '甲店春卷2袋，2袋合起来30元/袋',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价应正常放行: ${source}`);
+  }
+});
+
+test('7.4-fix R7-P0-3 recognizes preposition leading unit pricing (按/以+单位+计价/算/收费) and blocks negated quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  const dumplingBox = { products: ['荠菜饺'], customers: ['甲店'], unit: '盒' };
+
+  // 1. 反向拦截（异单位行）：按/以 + 异单位 + 计价/算/收费/报价 不得穿透袋装行
+  for (const source of [
+    '甲店春卷500g 2袋，按套计价60元',
+    '甲店春卷500g 2袋，按套算60元',
+    '甲店春卷500g 2袋，按箱计价：60元',
+    '甲店春卷500g 2袋，以件收费约60元',
+    '甲店春卷500g 2袋，按每套报价60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `异单位介词计价不得放行给袋装行: ${source}`);
+  }
+
+  // 2. 正向放行（同单位行）与既有「按六块」不误伤
+  for (const [source, row, expected] of [
+    ['甲店礼盒2套，按套计价60元', giftSet, [6000]],
+    ['甲店礼盒2套，按套算60元', giftSet, [6000]],
+    ['甲店礼盒2套，以套收费约60元', giftSet, [6000]],
+    ['甲店礼盒2套，按每套报价60元', giftSet, [6000]],
+    ['甲店春卷2袋，按袋计价8元', springRollBag, [800]],
+    ['甲店荠菜饺2盒按六块', dumplingBox, [600]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), expected, `同单位介词计价应正常放行: ${source}`);
+  }
+
+  // 3. 否定报价拦截：不要按套计价 / 不按套算 / 别以套收费 一律拦截
+  for (const source of [
+    '甲店礼盒2套，不要按套计价60元',
+    '甲店礼盒2套，不按套算60元',
+    '甲店礼盒2套，别以套收费60元',
+    '甲店礼盒2套，不要按60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), [], `否定报价不得放行: ${source}`);
+  }
+});
+
+test('7.4-fix R7-P0-5 supports semicolon-delimited omitted-product quotes while isolating stores and strong boundaries', () => {
+  const row500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: true };
+  const row1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋', requireProductMention: true };
+  const yi1kg = { products: ['春卷'], customers: ['乙店'], specifications: ['1kg'], unit: '袋', requireProductMention: true };
+
+  // 1. 正向全/半角分号（含中文重量等价写法）：1kg 命中 [6000]，500g 返回 []
+  for (const source of [
+    '甲店春卷500g 1袋；1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋; 1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；1公斤 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row1kg, [row500, row1kg]), [6000], source);
+    assert.deepEqual(quotedLinePrices(source, row500, [row500, row1kg]), [], source);
+  }
+
+  // 2. 反向跨店隔离：后分号段切换至乙店时，绝不跨店继承甲店品名
+  const crossStore = '甲店春卷500g 1袋；乙店1kg 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(crossStore, yi1kg, [row500, yi1kg]), []);
+  assert.deepEqual(quotedLinePrices(crossStore, row500, [row500, yi1kg]), []);
+  assert.deepEqual(quotedLinePrices(crossStore, yi1kg), []);
+
+  // 3. 反向强边界：句号与换行绝不跨句继承品名
+  for (const source of [
+    '甲店春卷500g 1袋。1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋\n1kg 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row1kg, [row500, row1kg]), [], source);
+    assert.deepEqual(quotedLinePrices(source, row500, [row500, row1kg]), [], source);
+  }
+});
+
+test('7.4-fix R8-P0-1 strips quote tail and truncates conjunctions so leading quotes without 的 bind to following targets', () => {
+  const springRoll500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const springRoll1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const yiSpringRoll = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋' };
+  const dumpling = { products: ['水饺'], customers: ['甲店'], specifications: [''], unit: '袋' };
+
+  // 1. 省略「的」前置报价正向归属后置目标项，绝不串回上一行春卷
+  for (const [source, loser, winner] of [
+    ['甲店春卷500g 1袋，60元一袋水饺要2袋', springRoll500, dumpling],
+    ['甲店春卷500g 1袋，每袋60元水饺要2袋', springRoll500, dumpling],
+    ['甲店春卷500g 1袋，60元一袋1公斤要2袋', springRoll500, springRoll1kg],
+    ['甲店春卷500g 1袋，60元一袋乙店春卷要2袋', springRoll500, yiSpringRoll],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, loser, [loser, winner]), [], `省略「的」前置报价不得串回前项: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, winner, [loser, winner]), [6000], `省略「的」前置报价应归属后置目标: ${source}`);
+  }
+
+  // 2. 并列追加反向保底：报价后直接跟另加/外加等连词时，报价保留给前项春卷、水饺返回 []
+  for (const source of [
+    '甲店春卷500g 1袋，每袋60元另加水饺2袋',
+    '甲店春卷500g 1袋，60元一袋另加水饺2袋',
+    '甲店春卷500g 1袋，每袋60元外加水饺2袋',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRoll500, [springRoll500, dumpling]), [6000], source);
+    assert.deepEqual(quotedLinePrices(source, dumpling, [springRoll500, dumpling]), [], source);
+  }
+});
+
+test('7.4-fix R8-P0-2 rejects combined-total phrases with limiting/modal adverbs while keeping explicit unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+
+  // 1. 反向拦截：含限定/语气副词及「给」的整笔合价一律不得当作单价
+  for (const source of [
+    '甲店春卷500g 2袋，2袋一共就60元',
+    '甲店春卷2袋，2袋总共才60元',
+    '甲店春卷2袋，2袋合起来只收60元',
+    '甲店春卷2袋，2袋加起来也就60元',
+    '甲店春卷2袋，2袋合计不过60元',
+    '甲店春卷2袋，总共2袋就60元',
+    '甲店春卷2袋，一共给60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `含副词合价短语不得当作单价: ${source}`);
+  }
+
+  // 2. 正向放行：显式单位或单价标签不被合价规则误杀
+  for (const source of [
+    '甲店春卷2袋，2袋一共就30元/袋',
+    '甲店春卷2袋，2袋一共，每袋30元',
+    '甲店春卷2袋，2袋一共，单价30元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价应正常放行: ${source}`);
+  }
+});
+
+test('7.4-fix R8-P0-3 recognizes expanded preposition billing verbs and trailing 块钱/元钱 unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+  const dumplingBox = { products: ['水饺'], customers: ['甲店'], unit: '箱' };
+
+  // 1. 反向拦截（袋装行）：异单位介词计费动词族与「块钱/元钱 + 异单位」一律拦截
+  for (const source of [
+    '甲店春卷500g 2袋，按套结算60元',
+    '甲店春卷500g 2袋，按套结账60元',
+    '甲店春卷500g 2袋，以箱计费60元',
+    '甲店春卷500g 2袋，按箱折算60元',
+    '甲店春卷500g 2袋，60块钱一箱',
+    '甲店春卷500g 2袋，60块钱/箱',
+    '甲店春卷500g 2袋，60元钱一套',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `异单位计费/块钱报价不得放行给袋装行: ${source}`);
+  }
+
+  // 2. 正向放行（同单位行）
+  for (const [source, row, expected] of [
+    ['甲店礼盒2套，按套结算60元', giftSet, [6000]],
+    ['甲店礼盒2套，60块钱一套', giftSet, [6000]],
+    ['甲店水饺2箱，60块钱一箱', dumplingBox, [6000]],
+    ['甲店水饺2箱，60块钱/箱', dumplingBox, [6000]],
+    ['甲店春卷2袋，6块钱一袋', springRollBag, [600]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), expected, `同单位报价应正常放行: ${source}`);
+  }
+
+  // 3. 否定报价拦截
+  for (const source of [
+    '甲店礼盒2套，不要按套结算60元',
+    '甲店礼盒2套，不按套计费60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, giftSet), [], `否定计费报价不得放行: ${source}`);
+  }
+});
+
+test('7.4-fix R8-P0-5 enforces single-line hard spec and leading customer guards on semicolon continuations even when rows are omitted', () => {
+  const row500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: true };
+  const row1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋', requireProductMention: true };
+  const rowOrig = { products: ['春卷'], customers: ['甲店'], specifications: ['原味'], unit: '袋', requireProductMention: true };
+  const rowSpicy = { products: ['春卷'], customers: ['甲店'], specifications: ['麻辣'], unit: '袋', requireProductMention: true };
+
+  // 1. 单候选漏行反向拦截（仅传 [row500]）：跨店与跨硬规格一律返回 []
+  for (const source of [
+    '甲店春卷500g 1袋；乙店1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；乙店500g 2袋，每袋60元',
+    '甲店春卷500g 1袋；1公斤 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row500, [row500]), [], `漏行单候选不得把后段报价串给前段 500g: ${source}`);
+  }
+
+  // 2. 正向对照：1kg（无论单候选还是双候选）放行 [6000]，500g 返回 []
+  for (const source of [
+    '甲店春卷500g 1袋；1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；甲店1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；再要1kg 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row1kg, [row1kg]), [6000], `单候选 1kg 应命中: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, row1kg, [row500, row1kg]), [6000], `双候选 1kg 应命中: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, row500, [row500, row1kg]), [], `500g 不得命中: ${source}`);
+  }
+
+  // 3. 口味文本规格豁免正向与漏行反向
+  const flavorSource = '甲店春卷原味 1袋；麻辣 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(flavorSource, rowSpicy, [rowOrig, rowSpicy]), [6000]);
+  assert.deepEqual(quotedLinePrices(flavorSource, rowSpicy, [rowSpicy]), [6000]);
+  assert.deepEqual(quotedLinePrices(flavorSource, rowOrig, [rowOrig, rowSpicy]), []);
+  assert.deepEqual(quotedLinePrices(flavorSource, rowOrig, [rowOrig]), []);
+});
+
+test('7.4-fix R9-P0-1 expands clauseConjunction via adverb-verb composition so appended items never steal earlier quotes', () => {
+  const springRoll500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const springRoll1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const yiSpringRoll = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋' };
+  const dumpling = { products: ['水饺'], customers: ['甲店'], specifications: [''], unit: '袋' };
+
+  // 1. 反向拦截：另要/还要/又加/另订/另拿/顺带/再配 接水饺、1公斤、乙店春卷 -> 前项春卷保留 [6000]，后置新货返回 []
+  for (const [source, appended] of [
+    ['甲店春卷500g 1袋，每袋60元另要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，60元一袋另要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元还要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元又加水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元另订水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元另拿水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元顺带水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元再配1公斤2袋', springRoll1kg],
+    ['甲店春卷500g 1袋，每袋60元另要1公斤2袋', springRoll1kg],
+    ['甲店春卷500g 1袋，每袋60元另要乙店春卷2袋', yiSpringRoll],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRoll500, [springRoll500, appended]), [6000], `前项春卷应保留报价: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, appended, [springRoll500, appended]), [], `后置追加新货不得抢走前项报价: ${source}`);
+  }
+
+  // 2. 正向对照：省略或带「的」前置报价仍归属后置目标项，其余返回 []
+  for (const [source, loser, winner] of [
+    ['甲店春卷500g 1袋，60元一袋水饺要2袋', springRoll500, dumpling],
+    ['甲店春卷500g 1袋，每袋60元水饺要2袋', springRoll500, dumpling],
+    ['甲店春卷500g 1袋，60元一袋1公斤要2袋', springRoll500, springRoll1kg],
+    ['甲店春卷500g 1袋，60元一袋乙店春卷要2袋', springRoll500, yiSpringRoll],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, loser, [loser, winner]), [], source);
+    assert.deepEqual(quotedLinePrices(source, winner, [loser, winner]), [6000], source);
+  }
+
+  const adnomPlusAppend = '甲店春卷500g 1袋，60元一袋的1公斤要2袋另要水饺2袋';
+  assert.deepEqual(quotedLinePrices(adnomPlusAppend, springRoll500, [springRoll500, springRoll1kg, dumpling]), []);
+  assert.deepEqual(quotedLinePrices(adnomPlusAppend, springRoll1kg, [springRoll500, springRoll1kg, dumpling]), [6000]);
+  assert.deepEqual(quotedLinePrices(adnomPlusAppend, dumpling, [springRoll500, springRoll1kg, dumpling]), []);
+});
+
+test('7.4-fix R9-P0-2 rejects combined-total phrases with chained limiting/modal adverbs while keeping explicit unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+
+  // 1. 反向拦截：多限定/语气副词连用的整笔合价一律不得当作单价
+  for (const source of [
+    '甲店春卷500g 2袋，2袋总共也就只收60元',
+    '甲店春卷2袋，2袋一共也就才算60元',
+    '甲店春卷2袋，2袋合起来全都是60元',
+    '甲店春卷2袋，总共2袋也就只收60元',
+    '甲店春卷2袋，总共2袋也就只60元',
+    '甲店春卷2袋，2袋加起来就是只给60元',
+    '甲店春卷2袋，2袋合计不过也就60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `叠加副词合价短语不得当作单价: ${source}`);
+  }
+
+  // 2. 正向放行：显式单位或单价标签不被合价规则误杀
+  for (const source of [
+    '甲店春卷2袋，2袋总共也就只30元/袋',
+    '甲店春卷2袋，2袋总共，每袋30元',
+    '甲店春卷2袋，2袋总共也就，每袋30元',
+    '甲店春卷2袋，2袋总共，单价30元',
+    '甲店春卷2袋，2袋总共也就，单价30元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价应正常放行: ${source}`);
+  }
+});
+
+test('7.4-fix R9-P0-3 expands priceLabelConnector with adverbs and payment verbs to block cross-unit quotes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  const dumplingBox = { products: ['水饺'], customers: ['甲店'], unit: '箱' };
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+
+  // 1. 反向拦截（袋装行）：每箱/每套/按套/以箱 叠加限定副词与收付动词，一律拦截
+  for (const source of [
+    '甲店春卷500g 2袋，每箱只收60元',
+    '甲店春卷500g 2袋，每箱就卖60元',
+    '甲店春卷500g 2袋，每箱收60元',
+    '甲店春卷500g 2袋，每套只要60元',
+    '甲店春卷500g 2袋，每箱也就只收60元',
+    '甲店春卷500g 2袋，按套只收60元',
+    '甲店春卷500g 2袋，以箱仅收60元',
+    '甲店春卷500g 2袋，每套的价格只收60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `异单位收付/限定副词报价不得穿透袋装行: ${source}`);
+  }
+
+  // 2. 正向放行（同单位行）与价格标签/尾部前瞻
+  for (const [source, row, expected] of [
+    ['甲店水饺2箱，每箱只收60元', dumplingBox, [6000]],
+    ['甲店水饺2箱，每箱就卖60元', dumplingBox, [6000]],
+    ['甲店礼盒2套，每套只要60元', giftSet, [6000]],
+    ['甲店礼盒2套，按套只收60元', giftSet, [6000]],
+    ['甲店春卷2袋，单价只收8元', springRollBag, [800]],
+    ['甲店春卷2袋，价格也就60元', springRollBag, [6000]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), expected, `同单位报价应正常放行: ${source}`);
+  }
+  assert.deepEqual(quotedLinePrices('甲店春卷2袋60元每箱只收80元', springRollBag), [6000]);
+
+  // 3. 否定报价拦截
+  for (const [source, row] of [
+    ['甲店水饺2箱，不要每箱只收60元', dumplingBox],
+    ['甲店礼盒2套，不要按套只收60元', giftSet],
+    ['甲店水饺2箱，不是只收60元', dumplingBox],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), [], `否定报价不得放行: ${source}`);
+  }
+});
+
+test('7.4-fix R9-P0-5 enforces segment-wide hard spec and leading customer guards even when product names repeat after boundaries', () => {
+  const row500Req = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: true };
+  const row500Opt = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: false };
+  const row1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋', requireProductMention: true };
+  const yi1kg = { products: ['春卷'], customers: ['乙店'], specifications: ['1kg'], unit: '袋', requireProductMention: true };
+  const rowNoSpec = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+
+  // 1. 单候选漏行反向拦截（无论 requireProductMention 为 true 或 false）：重复品名跨店/跨规格/句号边界均返回 []
+  for (const source of [
+    '甲店春卷500g 1袋；乙店春卷1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；乙店春卷500g 2袋，每袋60元',
+    '甲店春卷500g 1袋；春卷1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋。乙店春卷1kg 2袋，每袋60元',
+    '甲店春卷500g 1袋；乙店春卷1公斤 2袋，每袋60元',
+    '甲店春卷500g 1袋；乙店1kg 2袋，每袋60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row500Req, [row500Req]), [], `requireProductMention=true 漏行不得串价: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, row500Opt, [row500Opt]), [], `requireProductMention=false 漏行不得串价: ${source}`);
+  }
+
+  // 2. 正向对照：乙店 1kg（单候选与双候选）命中 [6000]，甲店 500g 返回 []
+  const crossStoreRepeat = '甲店春卷500g 1袋；乙店春卷1kg 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(crossStoreRepeat, yi1kg, [yi1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(crossStoreRepeat, yi1kg, [row500Req, yi1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(crossStoreRepeat, row500Req, [row500Req, yi1kg]), []);
+
+  // 同店重提品名不同规格：1kg 命中 [6000]，500g 返回 []
+  const sameStoreRepeat = '甲店春卷500g 1袋；春卷1kg 2袋，每袋60元';
+  assert.deepEqual(quotedLinePrices(sameStoreRepeat, row1kg, [row1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(sameStoreRepeat, row1kg, [row500Req, row1kg]), [6000]);
+  assert.deepEqual(quotedLinePrices(sameStoreRepeat, row500Req, [row500Req, row1kg]), []);
+
+  // 既有无 specifications 行不被误杀
+  assert.deepEqual(quotedLinePrices('甲店春卷500g 2袋，每袋30元', rowNoSpec), [3000]);
+});
+
+test('7.4-fix R10-P0-1 allows modal/auxiliary/colloquial buffers in clauseConjunction so 还想要/还需要/还得要/另帮我要 never steal earlier quotes', () => {
+  const springRoll500 = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋' };
+  const springRoll1kg = { products: ['春卷'], customers: ['甲店'], specifications: ['1kg'], unit: '袋' };
+  const yiSpringRoll = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋' };
+  const dumpling = { products: ['水饺'], customers: ['甲店'], specifications: [''], unit: '袋' };
+
+  // 1. 反向拦截：还想要/还需要/还得要/再想要/另帮我要/还准备加 接水饺、1公斤、乙店春卷 -> 前项春卷保留 [6000]，后置新货返回 []
+  for (const [source, appended] of [
+    ['甲店春卷500g 1袋，每袋60元还想要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元还需要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元还得要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元再想要1公斤2袋', springRoll1kg],
+    ['甲店春卷500g 1袋，每袋60元另帮我要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，60元一袋还想要水饺2袋', dumpling],
+    ['甲店春卷500g 1袋，每袋60元还准备加乙店春卷2袋', yiSpringRoll],
+    ['甲店春卷500g 1袋，每袋60元再给我加水饺2袋', dumpling],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRoll500, [springRoll500, appended]), [6000], `前项春卷应保留报价: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, appended, [springRoll500, appended]), [], `后置追加新货不得抢走前项报价: ${source}`);
+  }
+
+  // 2. 正向对照：无追加副词的前置报价仍归属后置目标项，其余返回 []
+  for (const [source, loser, winner] of [
+    ['甲店春卷500g 1袋，60元一袋水饺要2袋', springRoll500, dumpling],
+    ['甲店春卷500g 1袋，60元一袋想要水饺2袋', springRoll500, dumpling],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, loser, [loser, winner]), [], source);
+    assert.deepEqual(quotedLinePrices(source, winner, [loser, winner]), [6000], source);
+  }
+
+  const adnomPlusModalAppend = '甲店春卷500g 1袋，60元一袋的1公斤要2袋还想要水饺2袋';
+  assert.deepEqual(quotedLinePrices(adnomPlusModalAppend, springRoll500, [springRoll500, springRoll1kg, dumpling]), []);
+  assert.deepEqual(quotedLinePrices(adnomPlusModalAppend, springRoll1kg, [springRoll500, springRoll1kg, dumpling]), [6000]);
+  assert.deepEqual(quotedLinePrices(adnomPlusModalAppend, dumpling, [springRoll500, springRoll1kg, dumpling]), []);
+});
+
+test('7.4-fix R10-P0-2 enforces comma-clause combined-total invariant across discount modifiers while preserving explicit unit quotes and 共和店', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+  const gongheRollBag = { products: ['春卷'], customers: ['共和店'], unit: '袋' };
+  const sausageBox = { products: ['临时肠'], customers: ['甲店'], unit: '箱' };
+
+  // 1. 反向拦截：当前逗号子句出现多字合价词或单字共+折算词，夹带优惠后/折后/打折后/抹零后/满减后/减免等均拦截返回 []
+  for (const source of [
+    '甲店春卷500g 2袋，两袋一共优惠后60元',
+    '甲店春卷2袋，2袋总共折后60元',
+    '甲店春卷2袋，2袋合计打折后实收60元',
+    '甲店春卷2袋，总共2袋抹零后算下来也就60元',
+    '甲店春卷2袋，2袋加起来满减后只给60元',
+    '甲店春卷2袋，2袋共优惠后60元',
+    '甲店春卷2袋，总价减免10元后收60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `折算合价不得当作单价: ${source}`);
+  }
+
+  // 2. 正向放行：同子句带显式单价/单位、跨逗号单价、含单字「共」的店名均正常放行
+  for (const source of [
+    '甲店春卷2袋，2袋一共优惠后30元/袋',
+    '甲店春卷2袋，2袋一共优惠后每袋30元',
+    '甲店春卷2袋，2袋一共优惠后单价30元',
+    '甲店春卷2袋，总共2袋，每袋30元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [3000], `显式单价不得被误杀: ${source}`);
+  }
+  assert.deepEqual(quotedLinePrices('共和店春卷2袋，60元', gongheRollBag), [6000]);
+  assert.deepEqual(quotedLinePrices('甲店临时肠两箱，单价40元，一共八十元', sausageBox), [4000]);
+});
+
+test('7.4-fix R10-P0-3 expands priceLabelConnector and prepositionUnitSuffix with single-char quote verbs and discount/adjustment prefixes', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋', units: ['包', '袋'] };
+  const dumplingBox = { products: ['水饺'], customers: ['甲店'], unit: '箱' };
+  const giftSet = { products: ['礼盒'], customers: ['甲店'], unit: '套' };
+
+  // 1. 反向拦截（袋装行）：9 条异单位单字报价动词/折算/调价写法，均提取异单位 preUnit 并拦截返回 []
+  for (const source of [
+    '甲店春卷500g 2袋，每箱只报60元',
+    '甲店春卷500g 2袋，每箱标60元',
+    '甲店春卷500g 2袋，每箱开60元',
+    '甲店春卷500g 2袋，每箱出60元',
+    '甲店春卷500g 2袋，每套折60元',
+    '甲店春卷500g 2袋，每箱结60元',
+    '甲店春卷500g 2袋，每箱优惠后只报60元',
+    '甲店春卷500g 2袋，每箱降到60元',
+    '甲店春卷500g 2袋，按套只报60元',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `异单位单字报价动词不得穿透袋装行: ${source}`);
+  }
+
+  // 2. 正向放行（同单位行）：5 条同单位写法正常放行
+  for (const [source, row, expected] of [
+    ['甲店水饺2箱，每箱只报60元', dumplingBox, [6000]],
+    ['甲店水饺2箱，每箱优惠后只报60元', dumplingBox, [6000]],
+    ['甲店礼盒2套，按套只报60元', giftSet, [6000]],
+    ['甲店春卷2袋，单价只报8元', springRollBag, [800]],
+    ['甲店水饺2箱，每箱降到60元', dumplingBox, [6000]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), expected, `同单位单字报价动词应正常放行: ${source}`);
+  }
+
+  // 3. 尾部前瞻保底：不把后续「每箱只报80元」吃成前价的尾单位
+  assert.deepEqual(quotedLinePrices('甲店春卷2袋60元每箱只报80元', springRollBag), [6000]);
+});
+
+test('7.4-fix R10-P0-4 blocks negated quotes across controlled clause bridges without false positives on 不辣春卷 or comma clauses', () => {
+  const springRollBag = { products: ['春卷'], customers: ['甲店'], unit: '袋' };
+  const spicyRollBag = { products: ['不辣春卷', '春卷'], customers: ['甲店'], unit: '袋' };
+  const dumplingBox = { products: ['荠菜饺'], customers: ['甲店'], unit: '盒' };
+
+  // 1. 反向拦截：含缓冲词/受益对象的前置与后置否定报价一律返回 []
+  for (const source of [
+    '甲店春卷500g 2袋，不要给我按每袋60元',
+    '甲店春卷500g 2袋，不要给甲店按每袋60元',
+    '甲店春卷500g 2袋，别帮我按袋算60元',
+    '甲店春卷500g 2袋，不要随便每袋收60元',
+    '甲店春卷500g 2袋，不要给我报60元',
+    '甲店春卷500g 2袋，别给我算60元一袋',
+    '甲店春卷500g 2袋，不要给甲店单价60元',
+    '甲店春卷500g 2袋，不给甲店按每袋60元',
+    '甲店春卷500g 2袋，别给我60元一袋',
+    '甲店春卷500g 2袋，不要给我60元/袋',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, springRollBag), [], `含缓冲/对象的否定报价不得放行: ${source}`);
+  }
+
+  // 2. 正向不误伤：逗号分隔否定、产品名含「不辣」、肯定句「给我按每袋60元」与口语「按六块」均正常返回整数分
+  const unnamedRollBag = { products: ['春卷'], unit: '袋' };
+  for (const [source, row, expected] of [
+    ['不要辣，甲店春卷500g 2袋每袋60元', springRollBag, [6000]],
+    ['不要忘了，每袋60元', unnamedRollBag, [6000]],
+    ['甲店春卷500g 2袋，不要忘了，每袋60元', springRollBag, [6000]],
+    ['甲店不辣春卷500g 2袋每袋60元', spicyRollBag, [6000]],
+    ['不辣春卷每袋60元', spicyRollBag, [6000]],
+    ['甲店春卷500g 2袋，给我按每袋60元', springRollBag, [6000]],
+    ['甲店荠菜饺2盒按六块', dumplingBox, [600]],
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row), expected, `正向报价不得被否定桥接误伤: ${source}`);
+  }
+});
+
+test('7.4-fix R10-P0-6 tightens segment customer check to segment + effectiveClauseAfter so trailing comma clauses mentioning the original customer never cause cross-store leakage', () => {
+  const row500Req = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: true };
+  const row500Opt = { products: ['春卷'], customers: ['甲店'], specifications: ['500g'], unit: '袋', requireProductMention: false };
+  const yi500 = { products: ['春卷'], customers: ['乙店'], specifications: ['500g'], unit: '袋', requireProductMention: true };
+  const yiAny = { products: ['春卷'], customers: ['乙店'], specifications: [''], unit: '袋', requireProductMention: true };
+  const beltFish = { products: ['带鱼', '新到带鱼'], customers: ['王记餐饮'], unit: '箱' };
+
+  // 1. 单候选漏行反向拦截（requireProductMention 为 true 或 false）：报价后逗号新句或追加连词回提甲店绝不得跳过乙店领起校验
+  for (const source of [
+    '甲店春卷500g 1袋；乙店春卷500g 2袋，每袋60元，甲店那份照旧',
+    '甲店春卷500g 1袋；乙店春卷500g 2袋，每袋60元另要甲店水饺2袋',
+    '甲店春卷500g 1袋。乙店春卷500g 2袋，每袋60元，甲店那份照旧',
+    '甲店春卷500g 1袋；乙店春卷1kg 2袋，每袋60元，甲店那份照旧',
+  ]) {
+    assert.deepEqual(quotedLinePrices(source, row500Req, [row500Req]), [], `requireProductMention=true 漏行不得借后文逗号句串店: ${source}`);
+    assert.deepEqual(quotedLinePrices(source, row500Opt, [row500Opt]), [], `requireProductMention=false 漏行不得借后文逗号句串店: ${source}`);
+  }
+
+  // 2. 正向不回退：双候选下乙店拿 [6000]、甲店返回 []
+  const trailingRepeat = '甲店春卷500g 1袋；乙店春卷500g 2袋，每袋60元，甲店那份照旧';
+  assert.deepEqual(quotedLinePrices(trailingRepeat, yi500, [row500Req, yi500]), [6000]);
+  assert.deepEqual(quotedLinePrices(trailingRepeat, row500Req, [row500Req, yi500]), []);
+
+  // 前置报价 + 客户在 effectiveClauseAfter 内 -> 乙店命中 [6000]、甲店返回 []
+  const leadingYi = '甲店春卷500g 1袋，60元一袋的乙店春卷要2袋';
+  assert.deepEqual(quotedLinePrices(leadingYi, yiAny, [row500Req, yiAny]), [6000]);
+  assert.deepEqual(quotedLinePrices(leadingYi, row500Req, [row500Req, yiAny]), []);
+
+  // 多货品同段共享领起客户 -> 正常放行 [12000]
+  assert.deepEqual(
+    quotedLinePrices('王记餐饮两箱巧总管响铃卷、一箱德炎龙虾尾、新到带鱼一箱每箱120元、临时冻虾一箱', beltFish),
+    [12000],
+  );
+
+  // 分号后直接前置报价接逗号甲店 -> 不被领起客户校验误杀，正常放行 [6000]
+  assert.deepEqual(quotedLinePrices('甲店春卷500g 1袋；每袋60元，甲店春卷500g 2袋', row500Req), [6000]);
 });

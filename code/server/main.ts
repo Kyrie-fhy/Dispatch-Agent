@@ -33,7 +33,7 @@ import { buildVoiceVocabulary, configuredSpeechModel, configuredVoiceCorrector, 
 
 const bodyLimit = 512 * 1024;
 
-async function readJson(request: IncomingMessage, response: ServerResponse, limit = bodyLimit, message = '草稿请求过大'): Promise<unknown> {
+async function readJson(request: IncomingMessage, response: ServerResponse, limit = bodyLimit, message = '订单请求过大'): Promise<unknown> {
   if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     throw new HttpError(415, 'invalid_content_type', '请使用 JSON 请求');
   }
@@ -81,7 +81,7 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
   if (await handleAdmin(pool, adminToken, request, response, adminRuntime)) return;
   const host = request.headers.host ?? '';
   if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host)) {
-    throw new HttpError(400, 'invalid_host', '请通过本机地址访问草稿服务');
+    throw new HttpError(400, 'invalid_host', '请通过本机地址访问配送服务');
   }
   const method = request.method;
   const path = request.url?.split('?')[0] ?? '';
@@ -139,7 +139,7 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
   if (method === 'GET' && path === '/v1/agent/memory') {
     const id = new URL(request.url ?? path, 'http://127.0.0.1').searchParams.get('draftId');
     if (typeof id !== 'string' || !uuidPattern.test(id)) {
-      throw new HttpError(400, 'invalid_id', '请提供有效的草稿编号');
+      throw new HttpError(400, 'invalid_id', '请提供有效的本趟订单编号');
     }
     sendJson(response, 200, await memory.agentMemory(account, id));
     return;
@@ -236,7 +236,7 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
     if (typeof voiceDraftId !== 'string' || !uuidPattern.test(voiceDraftId)) throw missingDraft();
     const header = request.headers['x-draft-revision'];
     const revision = typeof header === 'string' && /^\d{1,10}$/.test(header) ? Number(header) : NaN;
-    if (!validRevision(revision)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
+    if (!validRevision(revision)) throw new HttpError(400, 'invalid_draft', '请提供有效的本趟订单版本');
     const contentType = request.headers['content-type']?.split(';')[0].trim().toLowerCase();
     if (contentType !== 'audio/wav' && contentType !== 'application/json') {
       throw new HttpError(415, 'invalid_content_type', '请以 JSON 或 WAV 发送录音');

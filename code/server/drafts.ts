@@ -1,16 +1,17 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
-import { matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
+import { disambiguateCatalogMatch, matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
+import { resolveCustomerMention } from '../miniprogram/core/memory';
 import { nullablePrice } from '../miniprogram/core/orders';
 import { clipSourceTextExcerpt, CustomerDraft, emptyTrip, mergePendingConflicts, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
-import { loadCatalog } from './catalog';
+import { isUngroundedUnitMismatch, loadCatalog } from './catalog';
 import { setAccount, transaction } from './database';
 import { itemIdentityChanged, reconcileManualItem, SaveDraftInput } from './draft-input';
 import { businessSession, disabledAccount, lockAccountActivity, missingDraft, readAccount, readParties, readWorkspace, workspaceDraft, writeAccount } from './account-workspace';
 import { checkDraft } from './agent/store';
 import { HttpError } from './http-error';
-import { readCustomerPrices, readHistoricalSales } from './memory';
+import { readCustomerPrices, readDirectory, readHistoricalSales } from './memory';
 import { readCommand, validRevision } from './request-input';
 import { isPlaceholder } from './text-orders';
 
@@ -147,7 +148,7 @@ export class DraftStore {
       const workspace = await readWorkspace(client, accountId);
       if (workspace.id !== draftId) throw missingDraft();
       if (workspace.currentTripId === draftId) throw new HttpError(409, 'draft_confirmed', '本趟已确认，请开始下一趟');
-      if (workspace.revision !== revision) throw new HttpError(409, 'draft_changed', '草稿已更新，请刷新后重新录音。');
+      if (workspace.revision !== revision) throw new HttpError(409, 'draft_changed', '本趟订单有变动，请刷新后重新录音。');
     });
   }
 
@@ -161,7 +162,7 @@ export class DraftStore {
         throw new HttpError(409, 'draft_confirmed', '本趟已确认，请开始下一趟');
       }
       if (current.revision !== draft.revision) {
-        throw new HttpError(409, 'draft_changed', '草稿已更新，请核对最新版本后再保存');
+        throw new HttpError(409, 'draft_changed', '本趟订单有变动，请核对后再保存');
       }
       const existingIds = draft.customers.flatMap(customer => customer.partyId ? [customer.partyId] : []);
       if (existingIds.length) {
@@ -200,6 +201,11 @@ export class DraftStore {
           if (!prior && item.sourceMaterialId && allowedMaterials.has(item.sourceMaterialId)) {
             nextItem.sourceMaterialId = item.sourceMaterialId;
           }
+          // 撤销删除恢复无价行时保留未核验单位拦截态，防止先删再撤销后选店套用熟客价。
+          if (!prior && nullablePrice(nextItem.price) === null && isUngroundedUnitMismatch(item)) {
+            nextItem.catalogStatus = item.catalogStatus;
+            nextItem.priceHint = item.priceHint;
+          }
           return nextItem;
         });
         const keptConflicts = reconcilePendingConflicts({ ...fields, items }, priorCustomer);
@@ -219,18 +225,49 @@ export class DraftStore {
           ...(sourceTextExcerpt ? { sourceTextExcerpt } : {}),
           ...(pendingConflicts ? { pendingConflicts } : {}), items };
       });
+      // 客户名从空补齐或变更且未指定 partyId 时，唯一命中熟客且同趟不冲突则自动绑定并纳入熟客价重查。
+      const autoLinkCandidates = customers.filter(customer => {
+        const priorCustomer = priorCustomersById.get(customer.id);
+        return Boolean(priorCustomer && customer.partyId === undefined
+          && customer.customer.trim() && priorCustomer.customer.trim() !== customer.customer.trim());
+      });
+      const autoLinkedIds = new Set<string>();
+      if (autoLinkCandidates.length) {
+        const directory = await readDirectory(client, accountId);
+        const boundPartyIds = new Set(customers.flatMap(customer => typeof customer.partyId === 'string' ? [customer.partyId] : []));
+        for (const customer of autoLinkCandidates) {
+          const mention = resolveCustomerMention(directory, customer.customer);
+          if (mention.status === 'resolved' && !boundPartyIds.has(mention.customerId)) {
+            customer.partyId = mention.customerId;
+            customer.customer = mention.canonicalName;
+            boundPartyIds.add(mention.customerId);
+            autoLinkedIds.add(customer.id);
+          }
+        }
+      }
       // 改单位/规格后仍未手填单价的老明细，服务端再查一次货品库、熟客价与成交价，
       // 唯一对上规格就自动带价；仍对不上则刷新最新的参考价提示。
       // 撤销删除恢复的行在服务端已不存在，只能凭客户端明确点名的 repriceLineIds 重查，
       // 且仍要求单价为空，新建手动行不因普通保存被自动配价。
+      // 补齐店名并自动关联熟客时，同步对该客户非手改/非原话单价的行重查熟客价。
       const repriceSet = new Set(repriceLineIds ?? []);
       const requery = customers.flatMap(customer => customer.items.flatMap((item, index) => {
         const prior = oldLines.get(item.id);
         if (!prior) {
-          return repriceSet.has(item.id) && nullablePrice(item.price) === null ? [{ customer, index }] : [];
+          return repriceSet.has(item.id) && nullablePrice(item.price) === null && !isUngroundedUnitMismatch(item)
+            ? [{ customer, index, autoLinked: false }] : [];
         }
-        if (!itemIdentityChanged(item, prior.item) || nullablePrice(item.price) !== null) return [];
-        return [{ customer, index }];
+        if (itemIdentityChanged(item, prior.item) && nullablePrice(item.price) === null) {
+          return [{ customer, index, autoLinked: false }];
+        }
+        if (autoLinkedIds.has(customer.id) && item.product.trim()
+          && !isUngroundedUnitMismatch(item)
+          && (item.priceSource === 'catalog' || item.priceSource === 'customer_history'
+            || item.priceSource === 'customer_price'
+            || (nullablePrice(item.price) === null && !item.priceSource))) {
+          return [{ customer, index, autoLinked: true }];
+        }
+        return [];
       }));
       if (requery.length) {
         const catalog = await loadCatalog(client, accountId);
@@ -238,18 +275,25 @@ export class DraftStore {
         const customerPrices = await readCustomerPrices(client, accountId, partyIds);
         if (catalog.length || customerPrices.length) {
           const sales = catalog.length ? await readHistoricalSales(client, accountId, partyIds) : [];
-          for (const { customer, index } of requery) {
+          for (const { customer, index, autoLinked } of requery) {
             const item = customer.items[index];
             const prior = oldLines.get(item.id);
-            const match = matchCatalogItem(item, catalog);
+            const baseMatch = matchCatalogItem(item, catalog);
+            const match = autoLinked
+              ? disambiguateCatalogMatch(item, baseMatch, customer.partyId, sales, customerPrices)
+              : baseMatch;
             // 撤销恢复时客户端可提名手选过的规格，但只能在服务端当前候选中核验后使用。
             const requested = !prior && repriceVariants ? repriceVariants[item.id] : undefined;
             const selected = requested ? catalog.find(variant => variant.variantId === requested) : undefined;
             const allowed = Boolean(selected) && (('variant' in match && match.variant.variantId === selected!.variantId)
               || (match.status === 'ambiguous' && match.candidates.some(candidate => candidate.variantId === selected!.variantId)));
-            customer.items[index] = resolveCatalogAutoPrice(item,
+            const next = resolveCatalogAutoPrice(item,
               allowed && selected ? matchCatalogChoice(item, selected) : match,
               customer.partyId, sales, customerPrices);
+            if (!autoLinked || item.catalogVariantId || next.priceSource === 'customer_price'
+              || (match.status === 'active' && match.customerDisambiguated)) {
+              customer.items[index] = next;
+            }
           }
         }
       }
@@ -263,7 +307,7 @@ export class DraftStore {
   async clear(accountId: string, draftId: string, value: unknown): Promise<TripDraft> {
     const body = readCommand(value);
     const { requestId, revision } = body;
-    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
+    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的本趟订单版本');
     return writeAccount(this.pool, accountId, requestId, { action: 'clear-draft', draftId, revision }, async (client, current) => {
       checkDraft(current, draftId, revision);
       const { rowCount } = await client.query(
@@ -291,7 +335,7 @@ export class DraftStore {
   async resolveConflict(accountId: string, draftId: string, conflictId: string, value: unknown): Promise<TripDraft> {
     const body = readCommand(value);
     const { requestId, revision, action } = body;
-    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的草稿版本');
+    if (!validRevision(revision, true)) throw new HttpError(400, 'invalid_draft', '请提供有效的本趟订单版本');
     if (action !== 'replace' && action !== 'add' && action !== 'keep') {
       throw new HttpError(400, 'invalid_conflict_action', '请选择有效的冲突处理方式');
     }

@@ -14,7 +14,7 @@ const columns = `id, request_id AS "requestId", draft_id AS "draftId", revision,
 
 export function readMaterialInput(value: unknown): MaterialSource {
   const body = readCommand(value);
-  const draftId = readId(body.draftId, '草稿编号');
+  const draftId = readId(body.draftId, '本趟订单编号');
   const { requestId, revision, size, digest } = body;
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   if (!validRevision(revision) || !name || name.length > 200 || /[\u0000-\u001f\u007f/\\]/.test(name)
@@ -43,7 +43,7 @@ export async function readOrderImage(client: PoolClient, accountId: string, draf
   const material = await findMaterial(client, accountId, id);
   if (material.draftId !== draftId) throw new HttpError(404, 'material_not_found', '这张图片不属于当前趟');
   if (material.received !== material.size) throw new HttpError(409, 'material_incomplete', '请先完成图片上传');
-  if (material.organized) throw new HttpError(409, 'duplicate_order_image', '这张图片已整理到本趟草稿，请核对原明细。');
+  if (material.organized) throw new HttpError(409, 'duplicate_order_image', '这张图片已记入本趟订单本，请核对原明细。');
   const { rows } = await client.query<{ content: Buffer }>(`
     SELECT content FROM dispatch.material_chunks WHERE account_id = $1 AND material_id = $2 ORDER BY byte_offset
   `, [accountId, id]);
@@ -83,7 +83,7 @@ export class MaterialStore {
       async (client, workspace) => {
         if (workspace.id !== draftId) throw missingDraft();
         if (workspace.revision !== revision || workspace.currentTripId === draftId) {
-          throw new HttpError(409, 'material_draft_changed', '草稿已更新或确认，请刷新草稿后重新选择文件');
+          throw new HttpError(409, 'material_draft_changed', '本趟订单有变动或已确认，请刷新后重新选择文件');
         }
         const id = randomUUID();
         await client.query(`INSERT INTO dispatch.materials (account_id, id, request_id, draft_id, revision, name, size, digest)

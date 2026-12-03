@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
-import type { CustomerLink, PlanStep, Question, StepState } from '../../miniprogram/core/agent';
+import type { CustomerLink, PlanStep, Question, RoundReceiptItem, RoundReceiptSummary, StepState } from '../../miniprogram/core/agent';
 import { isObject, nullablePrice } from '../../miniprogram/core/orders';
 import { normalizeMemoryText, resolveCustomerMention, type CustomerDirectory } from '../../miniprogram/core/memory';
 import { spokenNumbers } from '../../miniprogram/core/spoken-numbers';
@@ -25,6 +25,7 @@ import { runDelivery } from './delivery';
 import type { DeliveryModel } from './delivery-model';
 
 type RecognizedImage = Awaited<ReturnType<TextOrders['recognizeImage']>>;
+type FailedImage = { imageIndex: number; materialId: string; error: HttpError; phase: 'recognize' | 'import' };
 type ImportedImageSummary = { imageIndex: number; customer: string; added: number; unnamed: boolean };
 type CustomerTouch = { customerId: string; customer: string; added: number; unnamed: boolean };
 type CustomerMerge = { fromId: string; toId: string };
@@ -34,6 +35,19 @@ type Run = { key: TurnKey; input: Input; revision: number; signal: AbortSignal; 
   checkSession: () => Promise<unknown>; readRevision?: number; used: number; lines: string[]; questions: Question[];
   customerLinks: CustomerLink[]; justImportedFromImages: ImportedImageSummary[];
   roundCustomers: Map<string, RoundCustomerEntry>; latestCustomerNames: Map<string, string> };
+
+const isolatablePhase1Codes = new Set(['image_model_failed', 'invalid_image_result', 'image_model_unavailable']);
+const isolatablePhase2Codes = new Set(['invalid_image_result', 'image_model_failed']);
+
+function failedImageQuestion(failed: readonly FailedImage[]): Question | undefined {
+  if (!failed.length) return undefined;
+  const indexes = [...new Set(failed.map(entry => entry.imageIndex))].sort((a, b) => a - b);
+  return {
+    customer: '',
+    text: `第 ${indexes.join('、')} 张图暂未识别成功，已保留在底部缩略图，可点选后重发。`,
+    options: [],
+  };
+}
 
 function diffAddedByCustomer(before: TripDraft, after: TripDraft): CustomerTouch[] {
   const beforeItemIds = new Set(targetRows(before).filter(({ item }) => !isPlaceholder(item)).map(({ item }) => item.id));
@@ -47,33 +61,58 @@ function diffAddedByCustomer(before: TripDraft, after: TripDraft): CustomerTouch
   return touched;
 }
 
-function formatRoundSources(imageIndexes: number[], fromText: boolean): string {
+function formatRoundSources(imageIndexes: number[], fromText: boolean, separator = '、'): string {
   const parts: string[] = [];
   if (imageIndexes.length) {
     const sorted = [...new Set(imageIndexes)].sort((a, b) => a - b);
     parts.push(`图${sorted.join('、')}`);
   }
   if (fromText) parts.push('文字');
-  return parts.join('、');
+  return parts.join(separator);
 }
 
-function formatRoundReceipt(entries: readonly RoundCustomerEntry[], imageCount: number, hasText: boolean,
-  textDraft: boolean, textModified: boolean, latestNames: ReadonlyMap<string, string>): string {
-  if (!entries.length) return '';
+function buildRoundReceipt(entries: readonly RoundCustomerEntry[], imageCount: number, hasText: boolean,
+  textDraft: boolean, textModified: boolean, latestNames: ReadonlyMap<string, string>, failedImageCount = 0):
+  { text: string; summary: RoundReceiptSummary } | null {
+  if (!entries.length) return null;
+  const imageHead = failedImageCount > 0 ? `图 ${imageCount} 张（${failedImageCount} 张未识别）` : `图 ${imageCount} 张`;
   const sourceHeader = !hasText || !textDraft
-    ? `图 ${imageCount} 张`
+    ? (failedImageCount > 0 ? `图 ${imageCount} 张，${failedImageCount} 张未识别` : `图 ${imageCount} 张`)
     : textModified
-      ? `图 ${imageCount} 张 + 文字`
-      : `图 ${imageCount} 张，文字部分待确认`;
-  const items = entries.map(entry => {
+      ? `${imageHead} + 文字`
+      : `${imageHead}，文字部分待确认`;
+  const baseImageHeader = `图 ${imageCount} 张`;
+  const structuredSourceHeader = !hasText || !textDraft
+    ? baseImageHeader
+    : textModified
+      ? `${baseImageHeader} + 文字`
+      : `${baseImageHeader} · 文字待确认`;
+  const textItems: string[] = [];
+  const items: RoundReceiptItem[] = [];
+  for (const entry of entries) {
     const latest = latestNames.get(entry.customerId);
     const name = latest !== undefined ? latest : entry.customer;
     const unnamed = !name;
     const parts = [formatRoundSources(entry.imageIndexes, entry.fromText), `${entry.added}样`,
       ...(unnamed ? ['待补店名'] : [])];
-    return `${name || '未命名客户'}（${parts.join(' · ')}）`;
-  });
-  return `本轮共整理 ${entries.length} 家（${sourceHeader}）：${items.join('、')}`;
+    textItems.push(`${name || '未命名客户'}（${parts.join(' · ')}）`);
+    items.push({
+      customerId: entry.customerId,
+      customer: name,
+      unnamed,
+      sourceText: formatRoundSources(entry.imageIndexes, entry.fromText, ' + '),
+      added: entry.added,
+    });
+  }
+  return {
+    text: `本轮共整理 ${entries.length} 家（${sourceHeader}）：${textItems.join('、')}`,
+    summary: {
+      customerCount: entries.length,
+      sourceHeader: structuredSourceHeader,
+      failedImageCount,
+      items,
+    },
+  };
 }
 
 function recordRoundTouches(run: Run, touches: readonly CustomerTouch[],
@@ -144,10 +183,10 @@ function matchesConfirmation(question: Question, confirmation: NonNullable<Previ
 function plan(intent: Intent, imageCount: number, answering: boolean, received: string): PlanStep[] {
   const steps = [{ id: 'intent', text: received }];
   const add = (id: string, text: string) => { steps.push({ id, text }); };
-  if (intent.draft && !answering) add('read', '读当前草稿');
+  if (intent.draft && !answering) add('read', '看本趟订单');
   for (let i = 0; i < imageCount; i++) add(`image-${i}`, `识别第 ${i + 1} 张图`);
-  if (imageCount) add('merge', '合并进草稿');
-  if (intent.draft) add('edit', answering ? '按你的回答改草稿' : '整理进草稿');
+  if (imageCount) add('merge', '记入订单本');
+  if (intent.draft) add('edit', answering ? '按你的回答改订单' : '整理进订单本');
   if (intent.draft || imageCount) add('check', answering ? '核对剩下的问题' : '核对缺项');
   if (intent.draft) add('summary', '汇报');
   if (intent.query) {
@@ -206,11 +245,11 @@ export function imageConflictQuestions(conflicts: readonly ProductConflict[]): Q
     for (const option of options) usedOptions.add(option);
     if (canChange) {
       return { customer: conflict.customer,
-        text: `「${conflict.customer} · ${label}」草稿里已有 ${existingDesc}，新图是 ${incomingDesc}，要怎么处理？`,
+        text: `「${conflict.customer} · ${label}」订单本里已有 ${existingDesc}，新图是 ${incomingDesc}，要怎么处理？`,
         options };
     }
     return { customer: conflict.customer,
-      text: `「${conflict.customer} · ${label}」草稿里已有 ${existingDesc}，新图信息不完整或有差异（${incomingDesc}），请核对后直接修改或保留原明细。`,
+      text: `「${conflict.customer} · ${label}」订单本里已有 ${existingDesc}，新图信息不完整或有差异（${incomingDesc}），请核对后直接修改或保留原明细。`,
       options };
   });
 }
@@ -225,7 +264,7 @@ function imageSkippedDecisions(skipped: readonly SkippedDuplicate[] = []): Contr
     ruleId: 'edit.image_exact_duplicate_skipped',
     decision: 'modify',
     layer: 'edit',
-    reason: '续截图片与草稿已有明细完全一致，已自动跳过不阻断新货录入',
+    reason: '续截图片与订单本已有明细完全一致，已自动跳过不阻断新货录入',
     target: `${row.customer} ${row.product}`.trim(),
   }));
 }
@@ -412,6 +451,7 @@ export class AgentRuntime {
       const materialCount = input.materialIds.length;
       const outcomes: ({ id: string; imageIndex: number; recognized: RecognizedImage } | undefined)[] = new Array(materialCount);
       const imageQuestions: Question[][] = input.materialIds.map(() => []);
+      const phase1Failures: (FailedImage | undefined)[] = new Array(materialCount);
       const controller = new AbortController();
       const abortImages = () => controller.abort();
       signal.addEventListener('abort', abortImages, { once: true });
@@ -446,6 +486,16 @@ export class AgentRuntime {
               } catch (stepError) {
                 failImages(stepError);
               }
+            } else if (materialCount >= 2 && !signal.aborted && error instanceof HttpError
+              && isolatablePhase1Codes.has(error.code)) {
+              // 多图回合单张识别失败时仅隔离该图，不中止其余并发识别，并如实记录 tool 错误与 step 失败态。
+              phase1Failures[index] = { imageIndex: index + 1, materialId: id, error, phase: 'recognize' };
+              try {
+                await this.traceTool(run, 'import_image', { materialId: id }, { outcome: 'error', errorCode: error.code });
+                await step(stepId, 'failed', error.message);
+              } catch (stepError) {
+                failImages(stepError);
+              }
             } else {
               failImages(error);
             }
@@ -466,14 +516,28 @@ export class AgentRuntime {
         signal.removeEventListener('abort', abortImages);
       }
       if (fatal !== undefined) throw fatal;
+      const failedImages = phase1Failures.filter((item): item is FailedImage => item !== undefined);
+      if (materialCount >= 2 && failedImages.length === materialCount && !intent.draft) {
+        throw failedImages[0].error;
+      }
       for (const questions of imageQuestions) run.questions.push(...questions);
       const images = outcomes.filter((image): image is { id: string; imageIndex: number; recognized: RecognizedImage } => image !== undefined);
-      let allImagesSkipped = false;
+      const skippedImageIndices: number[] = [];
       if (input.materialIds.length) {
         await begin('merge');
         const imageConflicts: ProductConflict[] = [];
         for (const image of images) {
-          const result = await this.tool(run, 'import_image', { materialId: image.id }, image.recognized);
+          let result: Awaited<ReturnType<AgentRuntime['tool']>>;
+          try {
+            result = await this.tool(run, 'import_image', { materialId: image.id }, image.recognized);
+          } catch (error) {
+            if (materialCount >= 2 && !signal.aborted && error instanceof HttpError && isolatablePhase2Codes.has(error.code)) {
+              failedImages.push({ imageIndex: image.imageIndex, materialId: image.id, error, phase: 'import' });
+              await step(`image-${image.imageIndex - 1}`, 'failed', error.message);
+              continue;
+            }
+            throw error;
+          }
           if ('added' in result && typeof result.added === 'number') {
             if ('touched' in result && Array.isArray(result.touched) && result.touched.length) {
               for (const touch of result.touched as CustomerTouch[]) {
@@ -493,8 +557,7 @@ export class AgentRuntime {
                 run.lines.push(result.skippedHint);
               }
             } else if ('allSkipped' in result && result.allSkipped) {
-              run.lines.push('图片内容均已在草稿中，未重复录入');
-              allImagesSkipped = true;
+              skippedImageIndices.push(image.imageIndex);
             } else if ('skippedHint' in result && typeof result.skippedHint === 'string' && result.skippedHint) {
               run.lines.push(result.skippedHint);
             }
@@ -503,14 +566,33 @@ export class AgentRuntime {
             }
           } else if ('issues' in result) run.questions.push(...issueQuestions(result.issues));
         }
+        failedImages.sort((a, b) => a.imageIndex - b.imageIndex);
+        if (materialCount >= 2 && failedImages.length === materialCount && !intent.draft) {
+          throw failedImages[0].error;
+        }
+        if (skippedImageIndices.length > 0) {
+          skippedImageIndices.sort((a, b) => a - b);
+          if (failedImages.length === 0 && !run.lines.length && skippedImageIndices.length === materialCount) {
+            run.lines.push('图片内容本趟都已记过，未重复录入');
+          } else {
+            run.lines.push(`第 ${skippedImageIndices.join('、')} 张图内容本趟已记过，未重复录入`);
+          }
+        }
         run.questions.push(...imageConflictQuestions(imageConflicts));
-        await step('merge', run.questions.length ? 'needs_input' : 'done', run.lines.join('；') || '没有新增明细');
+        const failedQuestion = failedImageQuestion(failedImages);
+        if (failedQuestion) run.questions.push(failedQuestion);
+        const mergeLines = [
+          ...run.lines,
+          ...(failedImages.length ? [`${failedImages.length} 张图暂未识别成功`] : []),
+        ];
+        await step('merge', run.questions.length ? 'needs_input' : 'done', mergeLines.join('；') || '没有新增明细');
       }
 
       let textModifiedDraft = false;
       if (intent.draft) {
         await begin('edit');
         const beforeEdit = run.revision;
+        const beforeEditQuestions = run.questions.length;
         if (keepImageLine) {
           const customer = directAnswer !== '保留原明细' && matchedQuestion?.customer;
           const keepText = customer ? `已保留 ${customer}原明细` : '已保留原明细';
@@ -527,9 +609,10 @@ export class AgentRuntime {
           }
         }
         textModifiedDraft = run.revision !== beforeEdit;
-        const needsInput = run.questions.length > 0 && beforeEdit === run.revision;
+        const editQuestions = run.questions.length - beforeEditQuestions;
+        const needsInput = editQuestions > 0 && beforeEdit === run.revision;
         await step('edit', needsInput ? 'needs_input' : 'done',
-          needsInput ? `${run.questions.length} 处需要你确认` : run.lines.length ? run.lines.join('；') : '草稿没有变化');
+          needsInput ? `${editQuestions} 处需要你确认` : run.lines.length ? run.lines.join('；') : '订单本没有变化');
       }
 
       let questionSource: string | undefined;
@@ -565,14 +648,16 @@ export class AgentRuntime {
       }
       const isMultiOrMixed = input.materialIds.length >= 2
         || (input.materialIds.length >= 1 && Boolean(input.text.trim()));
-      const roundReceipt = isMultiOrMixed && run.roundCustomers.size > 0
-        ? formatRoundReceipt([...run.roundCustomers.values()], input.materialIds.length,
-          Boolean(input.text.trim()), intent.draft, textModifiedDraft, run.latestCustomerNames)
-        : '';
+      const builtReceipt = isMultiOrMixed && run.roundCustomers.size > 0
+        ? buildRoundReceipt([...run.roundCustomers.values()], input.materialIds.length,
+          Boolean(input.text.trim()), intent.draft, textModifiedDraft, run.latestCustomerNames, failedImages.length)
+        : null;
+      const roundReceipt = builtReceipt?.text ?? '';
+      const roundReceiptData = builtReceipt?.summary;
       if (roundReceipt) run.lines.unshift(roundReceipt);
       if (intent.draft) {
         await begin('summary');
-        await step('summary', 'done', run.lines.length ? run.lines.join('；') : '草稿没有变化');
+        await step('summary', 'done', run.lines.length ? run.lines.join('；') : '订单本没有变化');
       }
       if (intent.query) {
         await begin('query');
@@ -614,14 +699,21 @@ export class AgentRuntime {
         }
       }
       if (run.questions.length) await this.store.append(key, 'questions', { questions: run.questions, sourceText: questionSource });
-      const onlyImagesSkipped = allImagesSkipped && !input.text && input.materialIds.length > 0
-        && run.revision === input.revision && !run.questions.length;
+      const allImagesOnlySkipped = failedImages.length === 0 && skippedImageIndices.length === materialCount
+        && skippedImageIndices.length > 0 && !input.text && input.materialIds.length > 0
+        && run.revision === input.revision;
       const onlyKeptExisting = keepImageLine && run.lines.length === 1;
+      const failedIndicesText = failedImages.map(item => item.imageIndex).join('、');
       const summary = roundReceipt ? `${roundReceipt}。`
-        : onlyImagesSkipped ? '图片内容均已在草稿中，未重复录入。'
+        : allImagesOnlySkipped ? '图片内容本趟都已记过，未重复录入。'
         : onlyKeptExisting ? `${run.lines[0]}。`
-        : run.lines.length ? '草稿已更新。' : '草稿没有变化。';
-      await this.store.finish(key, 'completed', [replyText, summary].filter(Boolean).join('\n'));
+        : run.revision !== input.revision && run.lines.length ? '订单本已更新。'
+        : failedImages.length > 0 && run.revision === input.revision
+          ? (skippedImageIndices.length > 0
+            ? `第 ${skippedImageIndices.join('、')} 张图内容本趟已记过，第 ${failedIndicesText} 张图暂未识别成功，请重发失败图片。`
+            : `第 ${failedIndicesText} 张图暂未识别成功，请重发失败图片。`)
+        : '订单本没有变化。';
+      await this.store.finish(key, 'completed', [replyText, summary].filter(Boolean).join('\n'), undefined, roundReceiptData);
     } catch (error) {
       const code = signal.aborted ? 'agent_timeout' : error instanceof HttpError ? error.code : 'agent_failed';
       const message = signal.aborted ? '这轮处理超时，可以重试。' :
@@ -761,6 +853,10 @@ export class AgentRuntime {
     const reply = await this.complete(run, agentPrompt, { text: input.text, numbers, customers, pendingPrices: draft.pendingPrices,
       ...(run.justImportedFromImages.length ? { justImportedFromImages: run.justImportedFromImages } : {}),
       previous: run.previous ? { text: run.previous.payload.sourceText ?? run.previous.text, questions: run.previous.payload.questions } : null }, draftTools);
+    const mergedOperations: unknown[] = [];
+    const editQuestions: Question[] = [];
+    const askUserCalls: Question[][] = [];
+    let hasEditDraft = false;
     for (const call of reply.tool_calls ?? []) {
       const name = call?.function?.name;
       if (!draftTools.some(tool => tool === name) || typeof call.id !== 'string') invalidTool();
@@ -768,16 +864,24 @@ export class AgentRuntime {
       try { args = JSON.parse(call.function.arguments); } catch { invalidTool(); }
       if (!isObject(args)) invalidTool();
       if (name === 'edit_draft') {
-        await this.applyEdit(run, args.operations);
-        if (Array.isArray(args.questions) && args.questions.length) run.questions.push(...readQuestions(args));
+        if (!Array.isArray(args.operations) || !args.operations.length) invalidTool();
+        hasEditDraft = true;
+        mergedOperations.push(...args.operations);
+        if (Array.isArray(args.questions) && args.questions.length) editQuestions.push(...readQuestions(args));
       } else {
-        this.reserveTool(run);
-        const questions = readQuestions(args);
-        run.questions.push(...questions);
-        await this.store.append(key, 'tool', { name: 'ask_user', promptVersion: agentPromptVersion,
-          arguments: { questions: summarizeQuestions(questions) },
-          result: { outcome: 'questions', questionCount: questions.length } });
+        askUserCalls.push(readQuestions(args));
       }
+    }
+    if (hasEditDraft) {
+      await this.applyEdit(run, mergedOperations);
+      if (editQuestions.length) run.questions.push(...editQuestions);
+    }
+    for (const questions of askUserCalls) {
+      this.reserveTool(run);
+      run.questions.push(...questions);
+      await this.store.append(key, 'tool', { name: 'ask_user', promptVersion: agentPromptVersion,
+        arguments: { questions: summarizeQuestions(questions) },
+        result: { outcome: 'questions', questionCount: questions.length } });
     }
     if (!reply.tool_calls?.length) {
       run.questions.push({ customer: '', text: '请说清楚客户、货品和要录入或修改的内容。', options: [] });
@@ -957,7 +1061,7 @@ export class AgentRuntime {
     try {
       if (name === 'preview_trip') {
         if (run.readRevision !== run.revision) {
-          const result = { issues: ['请先读取当前修订的草稿并核对必填项。'] };
+          const result = { issues: ['请先核对当前版本的本趟订单和必填项。'] };
           await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues });
           return result;
         }
@@ -1124,7 +1228,7 @@ export class AgentRuntime {
           await this.traceTool(run, name, args, { outcome: 'skipped',
             skippedDuplicates: result.skippedDuplicates?.length ?? 0,
             ...(decisions.length ? { decisions } : {}) });
-          return { added: 0, allSkipped: true, skippedHint: '图片内容均已在草稿中，未重复录入' };
+          return { added: 0, allSkipped: true, skippedHint: '图片内容本趟都已记过，未重复录入' };
         }
         if (result.conflicts?.length) {
           await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,

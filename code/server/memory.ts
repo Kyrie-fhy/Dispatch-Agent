@@ -11,7 +11,7 @@ import { checkDraft } from './agent/store';
 import { clearCatalogIdentity, itemIdentityChanged, readSaveDraft } from './draft-input';
 import { HttpError } from './http-error';
 import { readCommand, readId, readPreviewInput, uuidPattern, validSheetKey } from './request-input';
-import { catalogPriceUpdate, loadCatalog, suggestCatalogChoices, summarizeCatalog, type CatalogPriceUpdate } from './catalog';
+import { catalogPriceUpdate, isUngroundedUnitMismatch, loadCatalog, suggestCatalogChoices, summarizeCatalog, type CatalogPriceUpdate } from './catalog';
 import { catalogKey, customerPriceKey, disambiguateCatalogMatch, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { sameOrSimilarProduct } from './text-orders';
 import { mergePendingConflicts, mergeSourceMaterialIds, type CustomerDraft } from '../miniprogram/core/trips';
@@ -514,6 +514,7 @@ export class MemoryStore {
         })),
         draftId, revision: workspace.revision, confirmed,
         customers: directory.customers.map(({ id, name }) => ({ id, name })),
+        aliases: directory.aliases.map(({ customerId, alias, normalizedAlias }) => ({ customerId, alias, normalizedAlias })),
         mentions: confirmed ? [] : suggestDraftCustomerMentions(draft.customers, directory),
         prices: confirmed ? [] : await suggestPrices(client, accountId, draftCustomersForPriceSuggestions(draft.customers)),
       };
@@ -532,7 +533,7 @@ export class MemoryStore {
       if (running.rowCount) throw new HttpError(429, 'agent_busy', '助手正在处理上一条消息，请稍后再选。');
       const draft = workspaceDraft(workspace);
       const customer = draft.customers.find(entry => entry.id === draftCustomerId);
-      if (!customer) throw new HttpError(404, 'draft_customer_not_found', '未找到草稿里的这位客户');
+      if (!customer) throw new HttpError(404, 'draft_customer_not_found', '未找到订单本里的这位客户');
       const customers = await readParties(client, accountId);
       const alreadyLinked = typeof customer.partyId === 'string';
       let remembered: boolean | null = null;
@@ -552,7 +553,7 @@ export class MemoryStore {
           throw new HttpError(409, 'customer_merge_review', `「${party.name}」已有同款或相似明细（${names}），请选择如何合并。`);
         }
         if (!overlap.length && input.merge) {
-          throw new HttpError(409, 'draft_changed', '待合并的明细已变化，请核对草稿后重新选择。');
+          throw new HttpError(409, 'draft_changed', '待合并的明细已变化，请核对订单本后重新选择。');
         }
         if (sibling) {
           const items = input.merge === 'keep_existing' ? customer.items.filter(item => !overlap.includes(item)) : customer.items;
@@ -605,8 +606,9 @@ export class MemoryStore {
         const customerPrices = choice === 'existing' ? await readCustomerPrices(client, accountId, [input.customerId!]) : [];
         pricedCustomer.items = pricedCustomer.items.map(item => {
           let updated = item;
-          if (choice === 'existing' && (item.priceSource === 'catalog' || item.priceSource === 'customer_history'
-            || item.priceSource === 'customer_price' || (!item.price && !item.priceSource))) {
+          if (choice === 'existing' && !isUngroundedUnitMismatch(item)
+            && (item.priceSource === 'catalog' || item.priceSource === 'customer_history'
+              || item.priceSource === 'customer_price' || (!item.price && !item.priceSource))) {
             const match = disambiguateCatalogMatch(item, matchCatalogItem(item, catalog), input.customerId, sales, customerPrices);
             const next = resolveCatalogAutoPrice(item, match, input.customerId, sales, customerPrices);
             if (item.catalogVariantId || next.priceSource === 'customer_price'
@@ -651,7 +653,7 @@ export class MemoryStore {
       const draft = workspaceDraft(workspace);
       const customer = draft.customers.find(entry => entry.id === draftCustomerId);
       const item = customer?.items.find(entry => entry.id === lineId);
-      if (!customer || !item?.product.trim()) throw new HttpError(404, 'draft_line_not_found', '未找到这条草稿明细');
+      if (!customer || !item?.product.trim()) throw new HttpError(404, 'draft_line_not_found', '未找到订单本里的这条明细');
       if (rememberRegular && (typeof customer.partyId !== 'string'
         || !(await client.query('SELECT 1 FROM dispatch.parties WHERE account_id = $1 AND id = $2',
           [accountId, customer.partyId])).rowCount)) {

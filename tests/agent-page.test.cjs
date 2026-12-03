@@ -2095,7 +2095,12 @@ test('6.5-10 fills only pending prices in the drawer and keeps typed input on fa
   page.editPriceDrawerField({ ...tap({ line: 'line-ref', field: 'unit' }), detail: { value: '袋' } });
 
   page.editPriceDrawerPrice({ ...tap({ line: 'line-ref' }), detail: { value: '8' } });
+  page.selectPriceDrawerRow(tap({ line: 'line-plain' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'line-plain' }), detail: { value: '12' } });
+  // 7.4-3 起有店名待填价默认勾选建档记住；本用例验证纯保存草稿单价，先手动取消勾选。
+  assert.equal(page.data.activePriceRow.rememberRegular, true);
+  page.toggleQuickPriceRemember();
+  assert.equal(page.data.activePriceRow.rememberRegular, false);
   await page.savePriceDrawer();
   assert.equal(puts.length, 1);
   assert.ok(puts[0].requestId);
@@ -3329,7 +3334,7 @@ test('7.1-3 removes manual form shortcuts, personalizes the welcome and keeps th
   for (const banned of ['手动填表', '手动改单', 'openWorkspaceFromSheet', 'bindtap="openWorkspace"']) {
     assert.equal(agentWxml.includes(banned), false, `助手页不得再出现 ${banned}`);
   }
-  assert.ok(profileWxml.includes('bindtap="openWorkspace"') && profileWxml.includes('打开表单手动改草稿'),
+  assert.ok(profileWxml.includes('bindtap="openWorkspace"') && profileWxml.includes('打开表单手动改订单'),
     '「我的」页保留唯一应急手动表单入口');
   for (const token of ['点一下开始说', '点一下结束', '嗨！老白，直接传截图，剩下交给我',
     '批量传订单截图（一次最多 9 张）', '直接说话报单', '继续跟助手说', 'fillSamplePrompt', 'previewThumb',
@@ -3783,7 +3788,9 @@ test('7.1-4 compares catalog and customer prices, dismisses the guide, and saves
   page.openPriceEditSheet(tap({ line: 'line-dumpling', customer: customer.id }));
   assert.equal(page.data.priceEditSheet.partyId, 'party-1');
   assert.equal(page.data.priceEditSheet.catalogPriceCents, 19000);
-  assert.equal(page.data.priceEditSheet.remember, false);
+  assert.equal(page.data.priceEditSheet.remember, true, '7.4-3 已关联熟客改单价默认勾选记住熟客价');
+  page.togglePriceModalRemember();
+  assert.equal(page.data.priceEditSheet.remember, false, '允许手动取消仅本单特价');
   page.togglePriceModalRemember();
   assert.equal(page.data.priceEditSheet.remember, true);
   page.editPriceModalInput({ detail: { value: '175' } });
@@ -3849,6 +3856,7 @@ test('7.1 P0 locks the price sheet to the revision it was opened on', async t =>
   await page.login();
   page.openPriceEditSheet(tap({ line: lineId, customer: customer.id }));
   assert.equal(page.data.priceEditSheet.openedRevision, 2);
+  page.togglePriceModalCreateAndRemember();
   page.editPriceModalInput({ detail: { value: '175' } });
 
   setDraft({ ...structuredClone(draft), revision: 3 });
@@ -4811,6 +4819,9 @@ test('7.1-fix-4B shows the price guide for any filled row and remembers prices f
   page.openPriceDrawer(tap({ line: 'line-quick' }));
   page.selectPriceDrawerRow(tap({ line: 'line-quick' }));
   page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'line-quick' } }, detail: { value: '75' } });
+  assert.equal(page.data.activePriceRow.rememberRegular, true, '7.4-3 熟客待填价默认勾选记住熟客价');
+  page.toggleQuickPriceRemember();
+  assert.equal(page.data.activePriceRow.rememberRegular, false);
   page.toggleQuickPriceRemember();
   assert.equal(page.data.activePriceRow.rememberRegular, true);
   assert.equal(page.data.priceDrawerRows[0].rememberRegular, true);
@@ -4858,6 +4869,8 @@ test('7.1-fix-4B creates the customer before remembering a price from the single
   await page.login();
   page.openPriceEditSheet(tap({ line: 'line-new', customer: customer.id }));
   assert.equal(page.data.priceEditSheet.partyId, null);
+  assert.equal(page.data.priceEditSheet.createAndRemember, true, '7.4-3 有店名未建档熟客默认勾选先建为熟客并记住');
+  page.togglePriceModalCreateAndRemember();
   assert.equal(page.data.priceEditSheet.createAndRemember, false);
   page.togglePriceModalCreateAndRemember();
   assert.equal(page.data.priceEditSheet.createAndRemember, true);
@@ -5439,6 +5452,7 @@ test('7.1-polish-2A clears the price edit input, keeps the keyboard focus, and s
   await new Promise(resolve => setTimeout(resolve, 330));
   assert.equal(page.data.priceEditFocus, true, '300ms 后自动聚焦');
 
+  page.togglePriceModalCreateAndRemember();
   page.clearPriceEditInput();
   assert.equal(page.data.priceEditSheet.price, '');
   assert.equal(page.data.priceEditFocus, true, '一键清除后保持键盘焦点');
@@ -5536,19 +5550,21 @@ test('7.1-polish-2A clears the delivery price, promotes the delivery buttons and
 
   const changes = Array.from({ length: 8 }, (_, index) => event('change', { lines: [`老王 货品${index} +1 箱`] }));
   const turn = { id: 'long-turn', text: '记了八样', materialIds: [], revision: draft.revision, status: 'completed',
-    events: [...changes, event('end', { status: 'completed', text: '草稿已更新。', revision: draft.revision })] };
+    events: [...changes, event('end', { status: 'completed', text: '订单本已更新。', revision: draft.revision })] };
   setTurns([turn]);
   await page.onShow();
   await page.login();
-  assert.equal(page.data.turns[0].collapsibleChanges, false, '录单态不折叠');
+  assert.equal(page.data.turns[0].collapsibleChanges, true, '7.4-fix-2 录单态默认收起整理过程明细');
+  assert.equal(page.data.turns[0].canUndo, true, '收起态仍保留撤回能力');
+  assert.equal(page.data.expandedChangeTurns['long-turn'], undefined, '默认未展开');
+  page.toggleTurnChanges(tap({ turn: 'long-turn' }));
+  assert.equal(page.data.expandedChangeTurns['long-turn'], true, '点击可展开整理过程明细');
+  page.toggleTurnChanges(tap({ turn: 'long-turn' }));
+  assert.equal(page.data.expandedChangeTurns['long-turn'], false, '再次点击可收起明细');
+
   setConfirmed(true);
   await page.onShow();
-  assert.equal(page.data.turns[0].collapsibleChanges, true, '出单后超 6 行默认折叠');
-  assert.equal(page.data.expandedChangeTurns['long-turn'], undefined);
-  page.toggleTurnChanges(tap({ turn: 'long-turn' }));
-  assert.equal(page.data.expandedChangeTurns['long-turn'], true);
-  page.toggleTurnChanges(tap({ turn: 'long-turn' }));
-  assert.equal(page.data.expandedChangeTurns['long-turn'], false);
+  assert.equal(page.data.turns[0].collapsibleChanges, true, '出单后同样默认收起');
 
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const agentWxml = read('pages/agent/index.wxml');
@@ -5561,8 +5577,10 @@ test('7.1-polish-2A clears the delivery price, promotes the delivery buttons and
     '空对话送货引导卡未全部送达时去送货单为主色');
   assert.ok(agentWxml.includes('class="card-btn-primary" bindtap="openDelivery" disabled="{{busy}}">去送货单</button>'),
     '对话流送货动作卡去送货单为主色');
-  assert.ok(agentWxml.includes('本轮录单明细（共 {{turn.changes.length}} 条 · 展开）'));
-  assert.ok(agentWxml.includes('收起明细'));
+  assert.ok(agentWxml.includes('整理过程明细（共 {{turn.changes.length}} 条）'));
+  assert.ok(agentWxml.includes('展开 ▾'));
+  assert.ok(agentWxml.includes('收起 ▴'));
+  assert.ok(agentWxml.includes('收起明细 ▴'));
   assert.ok(agentWxml.includes('bindtap="toggleTurnChanges"'));
   assert.ok(deliveryWxml.includes('focus="{{deliveryPriceFocus}}"'));
   assert.ok(deliveryWxml.includes('bindblur="onDeliveryPriceBlur"'));
@@ -6890,10 +6908,11 @@ test('7.3-fix P0-1 clears stale unsaved drawer price and regular flag when unit 
   page.openPriceDrawer(tap({}));
   page.selectPriceDrawerRow(tap({ line: 'p-fish' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'p-fish' }), detail: { value: '20' } });
-  page.toggleQuickPriceRemember();
-  // 同页另一行也填未保存价格 35，后续必须不受影响
+  assert.equal(page.data.activePriceRow.rememberRegular, true);
+  // 同页另一行也填未保存价格 35（取消默认记住以隔离鱼卷断言），后续必须不受影响
   page.selectPriceDrawerRow(tap({ line: 'p-other' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'p-other' }), detail: { value: '35' } });
+  page.toggleQuickPriceRemember();
   page.selectPriceDrawerRow(tap({ line: 'p-fish' }));
   assert.equal(page.data.priceDrawerRows[0].price, '20');
   assert.equal(page.data.priceDrawerRows[0].rememberRegular, true);
@@ -7011,10 +7030,11 @@ test('7.3-fix R2-P0-1 clears stale unsaved drawer price and regular flag when un
   page.openPriceDrawer(tap({}));
   page.selectPriceDrawerRow(tap({ line: 'p-fish' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'p-fish' }), detail: { value: '20' } });
-  page.toggleQuickPriceRemember();
-  // 同页另一行填入未保存价格 35，后续不得受鱼卷改单位影响
+  assert.equal(page.data.activePriceRow.rememberRegular, true);
+  // 同页另一行填入未保存价格 35（取消默认记住以隔离鱼卷断言），后续不得受鱼卷改单位影响
   page.selectPriceDrawerRow(tap({ line: 'p-other' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'p-other' }), detail: { value: '35' } });
+  page.toggleQuickPriceRemember();
   page.selectPriceDrawerRow(tap({ line: 'p-fish' }));
   assert.equal(page.data.priceDrawerFilledCount, 2);
   assert.equal(page.data.activePriceInput, '20');
@@ -7050,4 +7070,703 @@ test('7.3-fix R2-P0-1 clears stale unsaved drawer price and regular flag when un
   assert.equal(savedFish.price, null, 'R2-P0-1: 绝不把旧袋价 ¥20 当箱价落入草稿');
   assert.equal(savedOther.price, '35');
   assert.equal(pricePosts.length, 0, 'R2-P0-1: 绝不把旧袋价当箱价写入熟客价');
+});
+
+test('7.4-2 marks 件 as bulk in cold-storage picking and formats cross-tier mismatch hints with reference prices', () => {
+  const { formalTripView } = require('../code/dist/pages/workspace/trip-view');
+  const { catalogHintText, catalogReferencePrices } = require('../code/dist/pages/order-view');
+
+  const draft = order();
+  draft.customers[0].items = [
+    { id: 'u-box', product: '虾滑', brand: '', specification: '', unit: '箱', quantity: '2', price: '180' },
+    { id: 'u-jian', product: '鱼豆腐', brand: '', specification: '', unit: '件', quantity: '1', price: '88' },
+    { id: 'u-bag', product: '丸子', brand: '', specification: '', unit: '袋', quantity: '3', price: '12' },
+    { id: 'u-board', product: '活珠子', brand: '', specification: '30个/板', unit: '板', quantity: '2', price: '37' },
+  ];
+  const summary = previewTrip(draft, true);
+  const formal = {
+    trip: {
+      id: draft.id, origin: 's2',
+      versions: [{ ...summary, version: 1, savedAt: '2026-12-01T00:00:00Z' }],
+      statuses: statusesFor(summary.customers, 'pending'), statusRevision: 0,
+    },
+    picking: pickingList(summary.customers), deliveryEdits: {}, sheets: [],
+  };
+  const view = formalTripView(formal);
+  assert.equal(view.pickingRows.find(row => row.unit === '箱').isBox, true);
+  assert.equal(view.pickingRows.find(row => row.unit === '件').isBox, true, '冷库取货单中「件」须归入整件绿色标识');
+  assert.equal(view.pickingRows.find(row => row.unit === '袋').isBox, false);
+  assert.equal(view.pickingRows.find(row => row.unit === '板').isBox, false);
+
+  assert.equal(catalogHintText('原报整件「件」 · 库内仅记 袋 ¥6.00', false), '原报整件「件」，库里只有 袋 ¥6');
+  assert.equal(catalogHintText('原报散件「袋」 · 库内仅记 箱 ¥88.00', false), '原报散件「袋」，库里只有 箱 ¥88');
+  assert.equal(catalogHintText('已下架，请核实库存。 原报整件「件」 · 库内仅记 袋 ¥4.50', true),
+    '原报整件「件」，库里只有 袋 ¥4.50');
+  assert.equal(catalogHintText('原报整件「件」 · 库内仅记 袋 ¥6.00 · 图片疑似标价 ¥49（未自动填入，请核对）', false),
+    '原报整件「件」，库里只有 袋 ¥6 · 图片疑似标价 ¥49（未自动填入，请核对）');
+
+  assert.deepEqual(catalogReferencePrices('原报整件「件」 · 库内仅记 袋 ¥6.00'), [{ value: '6', label: '用 ¥6' }]);
+  assert.deepEqual(catalogReferencePrices('原报整件「件」 · 库内仅记 袋 ¥6.00 / 盒 ¥8.50'), [
+    { value: '6', label: '用 ¥6（袋）' },
+    { value: '8.5', label: '用 ¥8.5（盒）' },
+  ]);
+  assert.deepEqual(catalogReferencePrices('原报整件「件」 · 库内仅记 袋 ¥6.00 · 图片疑似标价 ¥49（未自动填入，请核对）'),
+    [{ value: '6', label: '用 ¥6' }]);
+});
+
+// ---- 7.4-3 熟客自动认人与熟客价全链路继承 ----
+
+test('7.4-3 renders customer party badge and in-place link sheet, refreshes regular prices, and saves alias matches directly', async t => {
+  const draft = order();
+  const baseLine = { ...draft.customers[0].items[0], brand: '安井', specification: '2.5kg', unit: '箱', quantity: '1' };
+  draft.customers = [
+    { id: 'c-linked', customer: '老王餐饮', partyId: 'p-wang', items: [{ ...baseLine, id: 'l-wang', product: '水饺', price: '180.00', priceSource: 'customer_price' }] },
+    { id: 'c-unlinked', customer: '宏伟水产', items: [{ ...baseLine, id: 'l-hw', product: '鱼豆腐', price: '190.00', priceSource: 'catalog' }] },
+    { id: 'c-unnamed', customer: '', items: [{ ...baseLine, id: 'l-un', product: '虾滑', price: '160.00', priceSource: 'catalog' }] },
+  ];
+  let current = structuredClone(draft);
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(current);
+  const toasts = [];
+  const choicePosts = [];
+  global.wx.showToast = options => toasts.push(options);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({
+        draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [{ id: 'p-wang', name: '老王餐饮' }, { id: 'p-hw', name: '宏伟' }],
+        aliases: [{ customerId: 'p-hw', alias: '老宏', normalizedAlias: '老宏' }],
+        mentions: current.customers
+          .filter(c => c.partyId === undefined && c.customer.trim())
+          .map(c => ({
+            draftCustomerId: c.id,
+            resolution: { status: 'candidate_only', customerId: null, candidates: [{ customerId: 'p-hw', canonicalName: '宏伟' }] },
+          })),
+        prices: [],
+      });
+      return true;
+    }
+    if (request.path === '/agent/customer-choice') {
+      choicePosts.push(request.data);
+      const targetParty = request.data.customerId === 'p-hw' ? '宏伟' : '老王餐饮';
+      current = {
+        ...current, revision: current.revision + 1,
+        customers: current.customers.map(c => c.id === request.data.draftCustomerId
+          ? { ...c, customer: targetParty, partyId: request.data.customerId,
+            items: c.items.map(i => ({ ...i, price: '168.00', priceSource: 'customer_price' })) }
+          : c),
+      };
+      setDraft(current);
+      request.ok({
+        revision: current.revision, remembered: request.data.remember,
+        priceUpdates: [{ draftCustomerId: request.data.draftCustomerId, lineId: 'l-hw', product: '鱼豆腐',
+          beforePrice: '190.00', beforeSource: 'catalog', price: '168.00', priceSource: 'customer_price',
+          text: '鱼豆腐：库内价 ¥190.00 → 熟客价 ¥168.00' }],
+      });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+
+  const [linkedView, unlinkedView, unnamedView] = page.data.draftSummary.customers;
+  assert.equal(linkedView.linkedParty, true);
+  assert.equal(linkedView.canLinkParty, false);
+  assert.equal(unlinkedView.linkedParty, false);
+  assert.equal(unlinkedView.canLinkParty, true);
+  assert.equal(unlinkedView.hasCandidateParty, true);
+  assert.equal(unnamedView.linkedParty, false);
+  assert.equal(unnamedView.canLinkParty, false);
+
+  // 点击门店抬头「待关联熟客 ›」打开就地关联弹层并选定「宏伟」
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openLinkPartySheet(tap({ customer: 'c-unlinked' }));
+  assert.equal(page.data.linkPartySheet.spoken, '宏伟水产');
+  assert.equal(page.data.linkPartySheet.remember, true);
+  assert.deepEqual(page.data.linkPartySheet.candidates, [{ id: 'p-hw', name: '宏伟' }]);
+  await page.selectLinkParty(tap({ party: 'p-hw' }));
+  assert.equal(choicePosts.length, 1);
+  assert.equal(choicePosts[0].choice, 'existing');
+  assert.equal(choicePosts[0].customerId, 'p-hw');
+  assert.equal(choicePosts[0].remember, true);
+  assert.equal(page.data.linkPartySheet, null);
+  assert.equal(page.data.draftSummary.customers.find(c => c.id === 'c-unlinked').linkedParty, true);
+  assert.match(toasts.at(-1).title, /已关联熟客，更新 1 样熟客价/);
+
+  // 补店名输入已记叫法「老宏」或带群人数后缀「老宏(3)」直接走 existing 关联并刷新熟客价
+  await page.saveCustomerName('c-unnamed', '老宏(3)', () => {});
+  assert.equal(choicePosts.length, 2);
+  assert.equal(choicePosts[1].draftCustomerId, 'c-unnamed');
+  assert.equal(choicePosts[1].choice, 'existing');
+  assert.equal(choicePosts[1].customerId, 'p-hw');
+  assert.equal(choicePosts[1].remember, false);
+});
+
+test('7.4-3 defaults price edit remember checkboxes to true, skips noop catalog writes, and creates party from quick-price drawer', async t => {
+  const draft = order();
+  draft.customers = [
+    {
+      id: 'c-linked', customer: '宏伟', partyId: 'p-hw',
+      items: [{ id: 'l-cat', product: '水饺', brand: '', specification: '', unit: '箱', quantity: '1', price: '190.00', priceSource: 'catalog', catalogVariantId: 'v-1' }],
+    },
+    {
+      id: 'c-named', customer: '新旺店', partyId: null,
+      items: [
+        { id: 'l-p1', product: '鱼豆腐', brand: '', specification: '', unit: '件', quantity: '2', price: null, priceSource: null },
+        { id: 'l-p2', product: '开花肠', brand: '', specification: '', unit: '袋', quantity: '3', price: null, priceSource: null },
+      ],
+    },
+  ];
+  let current = structuredClone(draft);
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(current);
+  const calls = [];
+  const pricePosts = [];
+  const toasts = [];
+  global.wx.showToast = options => toasts.push(options);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({
+        draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [{ id: 'p-hw', name: '宏伟' }], aliases: [], mentions: [], prices: [],
+        catalogPrices: [{ draftCustomerId: 'c-linked', lineId: 'l-cat', variantId: 'v-1', priceCents: 19000, unit: '箱', status: 'active' }],
+      });
+      return true;
+    }
+    if (request.path === `/drafts/${current.id}` && request.method === 'PUT') {
+      calls.push('put-draft');
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    if (request.path === '/customers' && request.method === 'POST') {
+      calls.push(`create:${request.data.name}`);
+      request.ok({ customer: { id: 'p-new', name: request.data.name }, aliases: [] }, 201);
+      return true;
+    }
+    if (request.path === '/agent/customer-choice') {
+      calls.push(`choice:${request.data.customerId}`);
+      current = {
+        ...current, revision: current.revision + 1,
+        customers: current.customers.map(c => c.id === request.data.draftCustomerId ? { ...c, partyId: request.data.customerId } : c),
+      };
+      setDraft(current);
+      request.ok({ revision: current.revision, remembered: false, priceUpdates: [] });
+      return true;
+    }
+    if (request.path === '/customers/p-new/prices' && request.method === 'POST') {
+      calls.push(`price:${request.data.product}`);
+      pricePosts.push(request.data);
+      request.ok({ price: { id: `rp-${pricePosts.length}` } });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+
+  // 1. 打开库内原价弹窗，未改价且未显式点击记住复选框时直接保存 -> 不污染 customer_prices
+  page.openPriceEditSheet(tap({ line: 'l-cat', customer: 'c-linked' }));
+  assert.equal(page.data.priceEditSheet.remember, true);
+  await page.savePriceEditSheet();
+  assert.deepEqual(calls, [], '库内原价未改且未点勾选时不应无意义写熟客价');
+  assert.equal(page.data.priceEditSheet, null);
+  assert.equal(toasts.at(-1).title, '单价未变化');
+
+  // 2. 待填价速填条对有店名未建档客户默认勾选建档记住，两行同店仅建档并关联一次，随后写入两项熟客价
+  page.openPriceDrawer(tap({ line: 'l-p1' }));
+  page.selectPriceDrawerRow(tap({ line: 'l-p1' }));
+  assert.equal(page.data.activePriceRow.rememberRegular, true);
+  assert.equal(page.data.activePriceRow.partyId, null);
+  page.editPriceDrawerPrice({ ...tap({ line: 'l-p1' }), detail: { value: '168' } });
+  page.selectPriceDrawerRow(tap({ line: 'l-p2' }));
+  assert.equal(page.data.activePriceRow.rememberRegular, true);
+  page.editPriceDrawerPrice({ ...tap({ line: 'l-p2' }), detail: { value: '22' } });
+  await page.savePriceDrawer();
+
+  assert.deepEqual(calls, ['put-draft', 'create:新旺店', 'choice:p-new', 'price:鱼豆腐', 'price:开花肠']);
+  assert.deepEqual(pricePosts.map(item => [item.product, item.unit, item.unitPriceCents]), [
+    ['鱼豆腐', '件', 16800],
+    ['开花肠', '袋', 2200],
+  ]);
+  assert.equal(toasts.at(-1).title, '已保存并记住 2 项熟客价');
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('openLinkPartySheet'));
+  assert.ok(wxml.includes('默认记住下次自动带出；仅本单特价请取消勾选'));
+  assert.ok(wxml.includes('先将「'));
+});
+
+test('7.4-4 removes user-visible draft and receipt-book jargon across courier pages', () => {
+  const path = require('node:path');
+  const root = path.resolve(__dirname, '..');
+  const stripComments = source => source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|[^:])\/\/.*$/gm, '$1')
+    .replace(/<!--[\s\S]*?-->/g, '');
+  const courierDirs = ['agent', 'profile', 'trip-picking', 'trip-delivery', 'history', 'customers', 'workspace'];
+  const allowedCompatPatterns = [
+    /text === '草稿已更新。'/,
+    /reply === '草稿已更新。'/,
+  ];
+
+  for (const dir of courierDirs) {
+    const absDir = path.join(root, 'code/miniprogram/pages', dir);
+    for (const file of fs.readdirSync(absDir)) {
+      if (!file.endsWith('.wxml') && !file.endsWith('.ts')) continue;
+      const content = stripComments(fs.readFileSync(path.join(absDir, file), 'utf8'));
+      const lines = content.split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (!/草稿|单据本/.test(line)) continue;
+        const isCompat = file === 'index.ts' && (dir === 'agent' || dir === 'history')
+          && allowedCompatPatterns.some(pattern => pattern.test(line));
+        assert.ok(isCompat, `配送员端页面 ${dir}/${file}:${i + 1} 残留旧术语：${line.trim()}`);
+      }
+    }
+  }
+
+  const distAgentWxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const distProfileWxml = fs.readFileSync(require.resolve('../code/dist/pages/profile/index.wxml'), 'utf8');
+  for (const token of ['订单本 ›', '打开订单本', '已汇总进顶部「订单本」 ›', '去订单本定位 ›']) {
+    assert.ok(distAgentWxml.includes(token), `助手页缺少统一术语：${token}`);
+  }
+  assert.ok(distProfileWxml.includes('打开表单手动改订单'), '「我的」页应急入口应使用「打开表单手动改订单」');
+  assert.equal(/单据本|草稿/.test(distAgentWxml), false, '助手页构建产物不得残留单据本/草稿');
+  assert.equal(/单据本|草稿/.test(distProfileWxml), false, '「我的」页构建产物不得残留单据本/草稿');
+});
+
+test('7.4-4 collapses both legacy and new generic update replies in agent and history pages and updates courier copy', async t => {
+  const baseDraft = order();
+  const draft = structuredClone(baseDraft);
+  draft.customers[0].pendingConflicts = [{
+    id: 'cf-1', lineId: draft.customers[0].items[0].id, product: '水饺', brand: '安井', specification: '500g',
+    unit: '箱', quantity: '3', existingQuantity: '2', existingUnit: '箱',
+  }];
+  const { page, pageFor, event, handle, setDraft, setTurns } = setup(t, baseDraft);
+  const profile = pageFor('profile');
+  const history = pageFor('history');
+  setDraft(draft);
+  const summary = previewTrip(baseDraft, true);
+  const tripSummary = {
+    id: 'trip-legacy', issuedAt: '2026-12-01T08:00:00.000Z', customers: 1, lines: 1,
+    totalCents: summary.totalCents, pricedLines: 1, pendingPrices: 0, delivered: 1, current: false,
+  };
+  const formalTrip = {
+    trip: { id: 'trip-legacy', versions: [{ version: 1, customers: summary.customers, totalCents: summary.totalCents,
+      savedAt: '2026-12-01T08:00:00.000Z' }], statuses: { [draft.customers[0].id]: 'delivered' }, statusRevision: 1 },
+    picking: [{ product: '水饺', brand: '安井', specification: '500g', unit: '箱', quantity: 2 }],
+    deliveryEdits: {},
+    sheets: [{ sheetId: draft.customers[0].id, reviewed: true, deliveryCompleted: true }],
+  };
+  handle(request => {
+    if (request.path === '/workspace') {
+      request.ok({ draft, parties: [], draftConfirmed: false, currentTrip: null });
+      return true;
+    }
+    if (request.path === '/trips') {
+      request.ok({ trips: [tripSummary], nextBefore: null });
+      return true;
+    }
+    if (request.path === '/trips/trip-legacy') {
+      request.ok(formalTrip);
+      return true;
+    }
+    if (request.path === '/trips/trip-legacy/turns') {
+      request.ok({
+        tripId: 'trip-legacy',
+        turns: [
+          {
+            id: 'h-legacy', status: 'completed', revision: 0, materialIds: [], text: '老王两箱水饺',
+            events: [
+              { seq: 1, kind: 'change', payload: { lines: ['新增 1 行'] } },
+              { seq: 2, kind: 'end', payload: { status: 'completed', text: '草稿已更新。', revision: 1 } },
+            ],
+          },
+          {
+            id: 'h-new', status: 'completed', revision: 1, materialIds: [], text: '再加一箱虾滑',
+            events: [
+              { seq: 1, kind: 'change', payload: { lines: ['新增 1 行'] } },
+              { seq: 2, kind: 'end', payload: { status: 'completed', text: '订单本已更新。', revision: 2 } },
+            ],
+          },
+          {
+            id: 'h-custom', status: 'completed', revision: 2, materialIds: [], text: '还有什么',
+            events: [
+              { seq: 1, kind: 'end', payload: { status: 'completed', text: '订单本没有变化。', revision: 2 } },
+            ],
+          },
+        ],
+      });
+      return true;
+    }
+    return false;
+  });
+
+  const legacyTurn = {
+    id: 'turn-legacy', text: '老王两箱水饺', materialIds: [], revision: 0, status: 'completed',
+    events: [
+      event('change', { lines: ['新增 1 行'] }),
+      event('end', { status: 'completed', text: '草稿已更新。', revision: 1 }),
+    ],
+  };
+  const newTurn = {
+    id: 'turn-new', text: '再加一箱虾滑', materialIds: [], revision: 1, status: 'completed',
+    events: [
+      event('change', { lines: ['新增 1 行'] }),
+      event('end', { status: 'completed', text: '订单本已更新。', revision: 2 }),
+    ],
+  };
+  setTurns([legacyTurn, newTurn]);
+
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.turns[0].reply, '', '历史「草稿已更新。」在有变更列表时仍静默折叠');
+  assert.equal(page.data.turns[0].summaryText, '已记上 1 样货');
+  assert.equal(page.data.turns[1].reply, '', '新文案「订单本已更新。」在有变更列表时同样静默折叠');
+  assert.equal(page.data.turns[1].summaryText, '已记上 1 样货');
+  assert.match(page.data.draftSummary.pendingConflicts[0].text, /订单本里已有/);
+  assert.equal(page.data.draftSummary.pendingConflicts[0].text.includes('草稿'), false);
+
+  await profile.onShow();
+  assert.equal(profile.data.tripDetail, '本趟待出单 1 家 1 行');
+
+  await history.onShow();
+  await history.openTrip(tap({ id: 'trip-legacy' }));
+  await history.switchHistoryTab(tap({ tab: 'turns' }));
+  assert.equal(history.data.tripTurns.length, 3);
+  assert.equal(history.data.tripTurns[0].reply, '', '历史页兼容折叠旧回合「草稿已更新。」');
+  assert.equal(history.data.tripTurns[1].reply, '', '历史页同步折叠新回合「订单本已更新。」');
+  assert.equal(history.data.tripTurns[2].reply, '订单本没有变化。', '非泛化更新摘要保留正常显示');
+});
+
+test('7.4-fix R1-P1 refuses to blindly pick first duplicate same-name party on customer_already_exists in both price edit sheet and quick drawer', async t => {
+  const makeDraft = () => {
+    const draft = order();
+    draft.customers = [{
+      id: 'c-dup', customer: '宏伟', partyId: null,
+      items: [
+        { id: 'l-edit', product: '水饺', brand: '', specification: '', unit: '箱', quantity: '1', price: '190.00', priceSource: 'catalog' },
+        { id: 'l-pending', product: '鱼豆腐', brand: '', specification: '', unit: '件', quantity: '2', price: null, priceSource: null },
+      ],
+    }];
+    return draft;
+  };
+  let current = makeDraft();
+  let serverCustomers = [{ id: 'p-hw-1', name: '宏伟' }, { id: 'p-hw-2', name: ' 宏伟 ' }];
+  const choiceCalls = [];
+  const priceCalls = [];
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(current);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({
+        draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [], aliases: [], mentions: [], prices: [], catalogPrices: [],
+      });
+      return true;
+    }
+    if (request.path === '/customers' && request.method === 'POST') {
+      request.ok({ error: 'customer_already_exists', message: '客户名称已存在' }, 409);
+      return true;
+    }
+    if (request.path === '/customers' && request.method === 'GET') {
+      request.ok({ customers: serverCustomers });
+      return true;
+    }
+    if (request.path === `/drafts/${current.id}` && request.method === 'PUT') {
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    if (request.path === '/agent/customer-choice') {
+      choiceCalls.push(request.data);
+      current = {
+        ...current, revision: current.revision + 1,
+        customers: current.customers.map(c => c.id === request.data.draftCustomerId ? { ...c, partyId: request.data.customerId } : c),
+      };
+      setDraft(current);
+      request.ok({ revision: current.revision, remembered: false, priceUpdates: [] });
+      return true;
+    }
+    if (request.path === '/agent/customer-price' || /^\/customers\/[^/]+\/prices$/.test(request.path)) {
+      priceCalls.push({ path: request.path, data: request.data });
+      request.ok({ revision: current.revision + 1, price: { id: 'rp-1' } });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+
+  // 1a. 存在 2 个同名熟客时，改单价弹窗绝不盲选第一条，展示手动关联提示
+  page.openPriceEditSheet(tap({ line: 'l-edit', customer: 'c-dup' }));
+  page.editPriceModalInput({ detail: { value: '175' } });
+  await page.savePriceEditSheet();
+  assert.deepEqual(choiceCalls, [], '存在多个同名熟客时改单价弹窗不得盲绑第一条');
+  assert.deepEqual(priceCalls, [], '存在多个同名熟客时改单价弹窗不得写入熟客价');
+  assert.match(page.data.priceEditSheet.error, /存在多个同名熟客.*关联熟客/);
+  page.closePriceEditSheet();
+
+  // 1b. 存在 2 个同名熟客时，待填价速填条同样不盲选第一条，保持未绑定并提示手动关联
+  page.openPriceDrawer(tap({ line: 'l-pending' }));
+  page.selectPriceDrawerRow(tap({ line: 'l-pending' }));
+  page.editPriceDrawerPrice({ ...tap({ line: 'l-pending' }), detail: { value: '168' } });
+  await page.savePriceDrawer();
+  assert.deepEqual(choiceCalls, [], '存在多个同名熟客时速填条不得盲绑第一条');
+  assert.deepEqual(priceCalls, [], '存在多个同名熟客时速填条不得写入熟客价');
+  assert.equal(current.customers[0].partyId, null);
+  assert.match(page.data.priceDrawerError, /存在多个同名熟客.*关联熟客/);
+
+  // 2. 仅有 1 个同名熟客时，改单价弹窗与速填条均正常自动绑定
+  serverCustomers = [{ id: 'p-hw-only', name: '宏伟' }];
+  page.openPriceEditSheet(tap({ line: 'l-edit', customer: 'c-dup' }));
+  page.editPriceModalInput({ detail: { value: '172' } });
+  await page.savePriceEditSheet();
+  assert.equal(choiceCalls.length, 1);
+  assert.equal(choiceCalls[0].customerId, 'p-hw-only');
+  assert.equal(priceCalls.length, 1);
+  assert.equal(priceCalls[0].path, '/agent/customer-price');
+
+  // 速填条在仅有 1 个同名熟客（未关联草稿）下也能正常自动绑定并记住熟客价
+  current = makeDraft();
+  setDraft(current);
+  await page.onShow();
+  page.openPriceDrawer(tap({ line: 'l-pending' }));
+  page.selectPriceDrawerRow(tap({ line: 'l-pending' }));
+  page.editPriceDrawerPrice({ ...tap({ line: 'l-pending' }), detail: { value: '166' } });
+  await page.savePriceDrawer();
+  assert.equal(choiceCalls.length, 2);
+  assert.equal(choiceCalls[1].customerId, 'p-hw-only');
+  assert.equal(priceCalls.at(-1).path, '/customers/p-hw-only/prices');
+});
+
+test('7.4-fix-1 keeps core/units zero-dependency and blocks any miniprogram page from transitively requiring core/catalog or core/pinyin', t => {
+  const path = require('node:path');
+  const distRoot = path.resolve(__dirname, '../code/dist');
+  const pagesRoot = path.join(distRoot, 'pages');
+  const collectJsFiles = dir => {
+    const files = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) files.push(...collectJsFiles(full));
+      else if (entry.name.endsWith('.js')) files.push(full);
+    }
+    return files;
+  };
+  const extractRequires = filePath => {
+    const source = fs.readFileSync(filePath, 'utf8');
+    const matches = [];
+    const pattern = /\brequire\(\s*(['"])([^'"]+)\1\s*\)/g;
+    let match;
+    while ((match = pattern.exec(source))) matches.push(match[2]);
+    return matches;
+  };
+  const resolveLocalModule = (fromFile, specifier) => {
+    if (!specifier.startsWith('.')) return null;
+    const base = path.resolve(path.dirname(fromFile), specifier);
+    for (const candidate of [base, `${base}.js`, path.join(base, 'index.js')]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    }
+    return null;
+  };
+  const transitiveDeps = entryFile => {
+    const visited = new Set();
+    const queue = [entryFile];
+    while (queue.length) {
+      const current = queue.shift();
+      for (const spec of extractRequires(current)) {
+        const resolved = resolveLocalModule(current, spec);
+        if (!resolved || visited.has(resolved)) continue;
+        visited.add(resolved);
+        queue.push(resolved);
+      }
+    }
+    return visited;
+  };
+
+  // 1. core/units.js 零依赖且不调用 normalize('NFKC')
+  const unitsFile = path.join(distRoot, 'core/units.js');
+  assert.equal(fs.existsSync(unitsFile), true, '编译产物应包含 core/units.js');
+  assert.deepEqual(extractRequires(unitsFile), [], 'core/units.js 不得有任何 require 依赖');
+  assert.equal(/\.normalize\s*\(/.test(fs.readFileSync(unitsFile, 'utf8')), false, 'core/units.js 不得调用 String.prototype.normalize');
+  const unitsMod = require(unitsFile);
+  assert.equal(unitsMod.unitTier('箱'), 'bulk');
+  assert.equal(unitsMod.unitTier(' 件 '), 'bulk');
+  assert.equal(unitsMod.unitTier('袋'), 'piece');
+  assert.equal(unitsMod.unitTier('盒'), 'piece');
+  assert.equal(unitsMod.unitTier('板'), 'exact');
+  assert.equal(unitsMod.sameUnitTier('件', '箱'), true);
+  assert.equal(unitsMod.sameUnitTier('包', '袋'), true);
+  assert.equal(unitsMod.sameUnitTier('ＫＧ', 'kg'), true);
+  assert.equal(unitsMod.sameUnitTier('件', '袋'), false);
+
+  // 2. 递归扫描全部页面 JS 与 app.js，禁止传递引入 core/catalog 或 core/pinyin
+  const forbidden = new Set([
+    path.join(distRoot, 'core/catalog.js'),
+    path.join(distRoot, 'core/pinyin.js'),
+  ]);
+  const entries = [path.join(distRoot, 'app.js'), ...collectJsFiles(pagesRoot)];
+  assert.ok(entries.length > 5, '应扫描到全部小程序页面 JS');
+  for (const entry of entries) {
+    const deps = transitiveDeps(entry);
+    for (const target of forbidden) {
+      assert.equal(deps.has(target), false,
+        `${path.relative(distRoot, entry)} 不得传递引入 ${path.relative(distRoot, target)}`);
+    }
+  }
+
+  // 3. 取货 / 送货 / 历史三页在未出单空态下可正常注册 Page 并渲染空态数据
+  const { pageFor } = setup(t, order());
+  for (const name of ['trip-picking', 'trip-delivery', 'history']) {
+    const tabPage = pageFor(name);
+    assert.ok(tabPage && typeof tabPage.onShow === 'function', `${name} 应正常注册 Page`);
+  }
+});
+
+test('7.4-fix-2 collapses change details by default during drafting while keeping undone notice, order-sheet link, and undo exposed', async t => {
+  const draft = order();
+  const { page, event, setTurns, handle } = setup(t, draft);
+  const undoCalls = [];
+  const shortTurn = {
+    id: 'short-turn', text: '老王 2 箱水饺', materialIds: [], revision: draft.revision, status: 'completed',
+    events: [
+      event('change', { lines: ['老王 水饺 +2 箱'] }),
+      event('end', { status: 'completed', text: '订单本已更新。', revision: draft.revision }),
+    ],
+  };
+  setTurns([shortTurn]);
+  handle(request => {
+    if (request.path === '/agent/turns/short-turn/undo') {
+      undoCalls.push(request.data);
+      shortTurn.events.push(event('undo', { revision: draft.revision + 1 }));
+      draft.revision += 1;
+      request.ok({ revision: draft.revision });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+
+  // 录单态哪怕只有 1 条记录也默认收起，且订单本与撤回仍可用
+  assert.equal(page.data.turns[0].showChangeList, true);
+  assert.equal(page.data.turns[0].collapsibleChanges, true);
+  assert.equal(page.data.expandedChangeTurns['short-turn'], undefined);
+  assert.equal(page.data.turns[0].canUndo, true);
+
+  // 未展开明细即可打开订单本
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(page.data.orderSheetOpen, true);
+  page.closeOrderSheet();
+
+  // 展开与收起切换正常
+  page.toggleTurnChanges(tap({ turn: 'short-turn' }));
+  assert.equal(page.data.expandedChangeTurns['short-turn'], true);
+  page.toggleTurnChanges(tap({ turn: 'short-turn' }));
+  assert.equal(page.data.expandedChangeTurns['short-turn'], false);
+
+  // 收起态直接点撤回生效
+  await page.undo(tap({ id: 'short-turn' }));
+  assert.equal(undoCalls.length, 1);
+  assert.equal(page.data.turns[0].undone, true);
+  assert.equal(page.data.turns[0].canUndo, false);
+
+  // 模板结构守卫：已撤回提示与底部订单本/撤回栏均在折叠分支之外
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const deltaStart = wxml.indexOf('class="delta-card"');
+  const collapseIf = wxml.indexOf('turn.collapsibleChanges && !expandedChangeTurns[turn.id]', deltaStart);
+  const collapseElse = wxml.indexOf('<block wx:else>', collapseIf);
+  const collapseEnd = wxml.indexOf('</block>', collapseElse);
+  const undoneTag = wxml.indexOf('这一步已撤回 · 改动未生效', deltaStart);
+  const deltaFoot = wxml.indexOf('class="delta-foot"', deltaStart);
+  assert.ok(deltaStart > 0 && undoneTag > deltaStart && undoneTag < collapseIf,
+    '已撤回状态提示必须在折叠分支之前渲染，收起态也可见');
+  assert.ok(deltaFoot > collapseEnd, 'delta-foot（订单本入口与撤回）必须在折叠块之外始终外露');
+});
+
+test('7.4-fix-3 renders structured roundReceipt header and per-store list with legacy fallback and undone handling', async t => {
+  const draft = order();
+  const { page, event, setTurns } = setup(t, draft);
+  const receipt = {
+    customerCount: 3,
+    sourceHeader: '图 5 张',
+    failedImageCount: 1,
+    items: [
+      { customerId: 'c-1', customer: '宏伟(福客多)572车小孤山', unnamed: false, sourceText: '图1、2', added: 24 },
+      { customerId: 'c-2', customer: '3店', unnamed: false, sourceText: '图3 + 文字', added: 9 },
+      { customerId: 'c-3', customer: '', unnamed: true, sourceText: '图4', added: 6 },
+    ],
+  };
+  const structuredTurn = {
+    id: 'turn-receipt', text: '', materialIds: ['m1', 'm2', 'm3', 'm4', 'm5'], revision: draft.revision, status: 'completed',
+    events: [
+      event('change', { lines: ['图片新增 24 行', '图片新增 9 行', '图片新增 6 行'] }),
+      event('end', {
+        status: 'completed',
+        text: '本轮共整理 3 家（图 5 张，1 张未识别）：宏伟(福客多)572车小孤山（图1、2 · 24样）、3店（图3、文字 · 9样）、未命名客户（图4 · 6样 · 待补店名）。',
+        revision: draft.revision,
+        elapsedMs: 11000,
+        roundReceipt: receipt,
+      }),
+    ],
+  };
+  const legacyTurn = {
+    id: 'turn-legacy', text: '老王改两箱', materialIds: [], revision: draft.revision, status: 'completed',
+    events: [
+      event('change', { lines: ['老王 水饺 1 → 2 箱'] }),
+      event('end', { status: 'completed', text: '已更新老王的水饺数量。', revision: draft.revision, elapsedMs: 2000 }),
+    ],
+  };
+  const undoneReceiptTurn = {
+    ...structuredTurn,
+    id: 'turn-receipt-undone',
+    events: [...structuredTurn.events, event('undo', { revision: draft.revision + 1 })],
+  };
+  setTurns([structuredTurn, legacyTurn, undoneReceiptTurn]);
+  await page.onShow();
+  await page.login();
+
+  // 1. 结构化 roundReceipt 正确映射总览抬头、失败张数与逐店对齐信息
+  const t0 = page.data.turns[0];
+  assert.ok(t0.roundReceipt, '带 roundReceipt 的回合应生成结构化回执视图');
+  assert.equal(t0.roundReceipt.customerCount, 3);
+  assert.equal(t0.roundReceipt.sourceHeader, '图 5 张');
+  assert.equal(t0.roundReceipt.failedImageCount, 1);
+  assert.equal(t0.elapsed, '用时 11 秒');
+  assert.deepEqual(t0.roundReceipt.items.map(({ name, unnamed, metaText }) => ({ name, unnamed, metaText })), [
+    { name: '宏伟(福客多)572车小孤山', unnamed: false, metaText: '图1、2 · 24 样' },
+    { name: '3店', unnamed: false, metaText: '图3 + 文字 · 9 样' },
+    { name: '未命名客户', unnamed: true, metaText: '图4 · 6 样' },
+  ]);
+
+  // 2. 不带 roundReceipt 的旧/单句回合正常回退到 summaryText
+  const t1 = page.data.turns[1];
+  assert.equal(t1.roundReceipt, null);
+  assert.equal(t1.summaryText, '已更新老王的水饺数量。');
+
+  // 3. 已撤回的回合隐藏结构化回执并明确显示「这一步已撤回」
+  const t2 = page.data.turns[2];
+  assert.equal(t2.roundReceipt, null);
+  assert.equal(t2.summaryText, '这一步已撤回');
+
+  // 4. 模板与样式静态守卫
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const wxss = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxss'), 'utf8');
+  const wxssNoComments = wxss.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.ok(wxml.includes('class="round-receipt"'));
+  assert.ok(wxml.includes('本轮共整理 {{turn.roundReceipt.customerCount}} 家'));
+  assert.ok(wxml.includes('class="receipt-source-pill num"'));
+  assert.ok(wxml.includes('class="receipt-fail-pill num"'));
+  assert.ok(wxml.includes('class="receipt-unnamed-badge">待补店名</text>'));
+  assert.ok(wxml.includes('class="receipt-meta num">{{shop.metaText}}</text>'));
+  assert.ok(wxss.includes('.receipt-shop-name') && wxss.includes('overflow-wrap: anywhere;'));
+  assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 *');
 });

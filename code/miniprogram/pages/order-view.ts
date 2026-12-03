@@ -41,8 +41,8 @@ export function priceSourceLabel(source: ItemInput['priceSource']): string {
   return '';
 }
 
-// 把「库内仅记 ¥6.00（未标箱价）」这类程序员提示换成配送员能直接读懂的大白话。
-function plainHint(text: string): string {
+// 把「库内仅记 ¥6.00（未标箱价）」与跨层提示换成配送员能直接读懂的大白话。
+function plainCatalogRun(text: string): string {
   return text.split(' / ').map(segment => {
     const item = segment.trim();
     if (!item) return '';
@@ -56,7 +56,22 @@ function plainHint(text: string): string {
     const printedUnit = /^库内仅记\s+([^\s¥]+)\s+¥([\d.]+)/.exec(item);
     if (printedUnit) return `库里只有 ${printedUnit[1]} ¥${printedUnit[2]}`;
     return item.replace(/^库内仅记\s*/, '库里只记 ');
-  }).filter(Boolean).join(' / ').replace(/¥(\d+)\.00(?!\d)/g, '¥$1');
+  }).filter(Boolean).join(' / ');
+}
+
+function plainHint(text: string): string {
+  const parts = text.split(' · ').map(part => part.trim()).filter(Boolean);
+  const rendered: string[] = [];
+  for (let index = 0; index < parts.length; index++) {
+    const current = parts[index];
+    if (/^原报(?:整件|散件)「[^」]+」$/.test(current) && index + 1 < parts.length && /^库内仅记/.test(parts[index + 1])) {
+      rendered.push(`${current}，${plainCatalogRun(parts[index + 1])}`);
+      index += 1;
+      continue;
+    }
+    rendered.push(plainCatalogRun(current));
+  }
+  return rendered.join(' · ').replace(/¥(\d+)\.00(?!\d)/g, '¥$1');
 }
 
 export function catalogHintText(priceHint: string | null | undefined, discontinued: boolean): string {
@@ -76,24 +91,17 @@ export function catalogReferencePrices(priceHint: string | null | undefined): { 
     return /^\d+(?:\.\d+)?$/.test(value) && Number(value) > 0 ? value : '';
   };
   const found: { value: string; unit?: string }[] = [];
-  let inCatalogRun = false;
-  for (const raw of text.split(/ \/ | · /)) {
-    const segment = raw.trim();
-    if (!segment) continue;
-    const start = /^库内仅记\s*(.+)$/.exec(segment);
-    if (start) {
-      inCatalogRun = true;
-      const priced = /^([^\s¥]+)\s*¥([\d.]+)/.exec(start[1]);
+  for (const rawClause of text.split(' · ')) {
+    const clause = rawClause.trim();
+    const start = /^库内仅记\s*(.+)$/.exec(clause);
+    if (!start) continue;
+    for (const rawSegment of start[1].split(' / ')) {
+      const segment = rawSegment.trim();
+      const priced = /^([^\s¥]+)\s*¥([\d.]+)/.exec(segment);
       if (priced) { found.push({ value: amountValue(priced[2]), unit: priced[1] }); continue; }
-      const bare = /^¥([\d.]+)/.exec(start[1]);
-      if (bare) { found.push({ value: amountValue(bare[1]) }); continue; }
-      inCatalogRun = false;
-      continue;
+      const bare = /^¥([\d.]+)/.exec(segment);
+      if (bare) found.push({ value: amountValue(bare[1]) });
     }
-    if (!inCatalogRun) continue;
-    const priced = /^([^\s¥]+)\s*¥([\d.]+)/.exec(segment);
-    if (!priced) { inCatalogRun = false; continue; }
-    found.push({ value: amountValue(priced[2]), unit: priced[1] });
   }
   const valid = found.filter(entry => entry.value);
   const withUnit = valid.length > 1;

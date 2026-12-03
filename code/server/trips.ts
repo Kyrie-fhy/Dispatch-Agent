@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
 import { DeliveryEdits, deliveryLines, deliverySummary } from '../miniprogram/core/delivery-execution';
+import { normalizeMemoryText } from '../miniprogram/core/memory';
 import { Account, Party } from '../miniprogram/core/settlement';
 import {
   emptyTrip, latest, PickingLine, pickingList, previewTrip, resolveCustomerChoices, statusesFor,
@@ -29,11 +30,28 @@ type TripRow = {
 type VersionRow = Omit<TripVersion, 'totalCents' | 'savedAt' | 'amendmentId'> & { totalCents: string; savedAt: Date; amendmentId: string | null };
 
 function draftChanged(): HttpError {
-  return new HttpError(409, 'draft_changed', '草稿已变化，请按最新草稿重新预览');
+  return new HttpError(409, 'draft_changed', '本趟订单有变动，请重新预览');
 }
 
 function missingTrip(): HttpError {
   return new HttpError(404, 'trip_not_found', '未找到正式送货单');
+}
+
+function checkDuplicateUnboundCustomers(
+  customers: readonly { customer: string }[],
+  choices: readonly (Party | null)[],
+): void {
+  const unboundNames = new Set<string>();
+  for (let index = 0; index < customers.length; index++) {
+    if (choices[index] !== null) continue;
+    const name = customers[index].customer.trim();
+    const key = normalizeMemoryText(name);
+    if (!key) continue;
+    if (unboundNames.has(key)) {
+      throw new HttpError(400, 'invalid_draft', `本趟有两张同名未关联客户（${name}），请先合并到同一门店或区分店名后再预览`);
+    }
+    unboundNames.add(key);
+  }
 }
 
 export class TripStore {
@@ -112,9 +130,10 @@ export class TripStore {
         summary = previewTrip(draft, true);
         choices = resolveCustomerChoices(draft, parties);
       } catch (error) {
-        const message = error instanceof Error ? error.message : '请检查草稿内容';
+        const message = error instanceof Error ? error.message : '请检查本趟订单内容';
         throw new HttpError(400, 'invalid_draft', message);
       }
+      checkDuplicateUnboundCustomers(summary.customers, choices);
       const preview = { previewId: randomUUID(), draftId, revision, ...summary, choices };
       await client.query(`
         INSERT INTO dispatch.trip_previews (account_id, id, draft_id, draft_revision, preview)
@@ -144,7 +163,7 @@ export class TripStore {
   async nextDraft(accountId: string, { requestId, draftId }: ReturnType<typeof readNextInput>): Promise<TripDraft> {
     return writeAccount(this.pool, accountId, requestId, { action: 'next-draft', draftId }, async (client, workspace) => {
       if (workspace.id !== draftId || workspace.currentTripId !== draftId) {
-        throw new HttpError(409, 'draft_open', '请先确认当前草稿，再开始下一趟');
+        throw new HttpError(409, 'draft_open', '请先确认本趟订单，再开始下一趟');
       }
       const draft = workspaceDraft({ ...emptyTrip(randomUUID), currentTripId: workspace.currentTripId });
       await client.query(`
@@ -157,6 +176,7 @@ export class TripStore {
 
   private async createTrip(client: PoolClient, accountId: string, preview: TripPreview): Promise<void> {
     const { draftId, previewId, customers, totalCents } = preview;
+    checkDuplicateUnboundCustomers(customers, preview.choices);
     const statuses = statusesFor(customers, 'pending');
     await client.query(`
       INSERT INTO dispatch.trips (account_id, id, source_preview_id, statuses)
@@ -167,11 +187,28 @@ export class TripStore {
       VALUES ($1, $2, 1, $3, $4)
     `, [accountId, draftId, JSON.stringify(customers), totalCents]);
 
+    const existingParties = await readParties(client, accountId);
+    const partiesByName = new Map<string, Party[]>();
+    for (const party of existingParties) {
+      const key = normalizeMemoryText(party.name);
+      if (!key) continue;
+      const list = partiesByName.get(key);
+      if (list) list.push(party);
+      else partiesByName.set(key, [party]);
+    }
+    const usedPartyIds = new Set<string>(preview.choices.flatMap(choice => choice ? [choice.id] : []));
     const newParties: Party[] = [];
     const linkedIds = customers.map((customer, index) => {
       const existing = preview.choices[index];
       if (existing) return existing.id;
+      const key = normalizeMemoryText(customer.customer);
+      const matches = key ? partiesByName.get(key) : undefined;
+      if (matches?.length === 1 && !usedPartyIds.has(matches[0].id)) {
+        usedPartyIds.add(matches[0].id);
+        return matches[0].id;
+      }
       const party = { id: randomUUID(), name: customer.customer };
+      usedPartyIds.add(party.id);
       newParties.push(party);
       return party.id;
     });

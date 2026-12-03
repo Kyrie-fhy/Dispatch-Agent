@@ -207,3 +207,44 @@ test('one-character canonical names and aliases match only exact mentions', () =
     assert.deepEqual(resolveCustomerMention(shortNames, input), { status: 'new_customer', customerId: null });
   }
 });
+
+test('7.4-3 strips trailing WeChat group count suffixes without touching branch numbers or text parentheses', () => {
+  const wechatDirectory = {
+    customers: [
+      { id: 'c-hw', name: '宏伟' },
+      { id: 'c-lw', name: '丽湾海景3店' },
+      { id: 'c-east', name: '宏伟(东区)' },
+      { id: 'c-lit', name: '老张(5)' },
+    ],
+    aliases: [
+      { customerId: 'c-hw', alias: '老宏', normalizedAlias: '老宏' },
+    ],
+  };
+
+  for (const input of ['宏伟(3)', '宏伟（12）', '宏伟 (3)', '宏伟（３）']) {
+    assert.deepEqual(resolveCustomerMention(wechatDirectory, input), {
+      status: 'resolved', customerId: 'c-hw', canonicalName: '宏伟', matchedBy: 'canonical', matchedAlias: null,
+    }, input);
+  }
+  assert.deepEqual(resolveCustomerMention(wechatDirectory, '老宏(6)'), {
+    status: 'resolved', customerId: 'c-hw', canonicalName: '宏伟', matchedBy: 'alias', matchedAlias: '老宏',
+  });
+  // 原串完全一致时优先直接命中，不被尾缀剥离劫持。
+  assert.deepEqual(resolveCustomerMention(wechatDirectory, '老张(5)'), {
+    status: 'resolved', customerId: 'c-lit', canonicalName: '老张(5)', matchedBy: 'canonical', matchedAlias: null,
+  });
+  // 分店编号与文字括号绝不被误剥离。
+  assert.deepEqual(resolveCustomerMention(wechatDirectory, '丽湾海景3店'), {
+    status: 'resolved', customerId: 'c-lw', canonicalName: '丽湾海景3店', matchedBy: 'canonical', matchedAlias: null,
+  });
+  assert.equal(resolveCustomerMention({ customers: [{ id: 'c-lw0', name: '丽湾海景' }], aliases: [] }, '丽湾海景3店').status,
+    'candidate_only');
+  assert.deepEqual(resolveCustomerMention(wechatDirectory, '宏伟(东区)'), {
+    status: 'resolved', customerId: 'c-east', canonicalName: '宏伟(东区)', matchedBy: 'canonical', matchedAlias: null,
+  });
+  assert.equal(resolveCustomerMention({ customers: [{ id: 'c-hw', name: '宏伟' }], aliases: [] }, '宏伟(东区)').status,
+    'candidate_only');
+  assert.equal(resolveCustomerMention({ customers: [{ id: 'c-hw', name: '宏伟' }], aliases: [] }, '宏伟(3店)').status,
+    'candidate_only');
+  assert.deepEqual(resolveCustomerMention(wechatDirectory, '(3)'), { status: 'new_customer', customerId: null });
+});

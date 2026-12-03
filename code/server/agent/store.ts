@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
 import { deliveryLines, deliverySummary } from '../../miniprogram/core/delivery-execution';
-import type { AgentEvent, AgentStatus, AgentTurn, DeliveryCardState, DeliveryProposal, DirectIntent } from '../../miniprogram/core/agent';
+import type { AgentEvent, AgentStatus, AgentTurn, DeliveryCardState, DeliveryProposal, DirectIntent, RoundReceiptSummary } from '../../miniprogram/core/agent';
 import { isObject } from '../../miniprogram/core/orders';
 import { textOrderLimit } from '../../miniprogram/core/text-order';
 import { latest, type TripDraft } from '../../miniprogram/core/trips';
@@ -64,10 +64,10 @@ type StoredTurn = {
 
 export function checkDraft(workspace: Workspace, draftId: string, revision: number, increment = false) {
   if (workspace.id !== draftId || workspace.revision !== revision) {
-    throw new HttpError(409, 'draft_changed', '草稿已更新或换趟，请核对最新草稿后重试。');
+    throw new HttpError(409, 'draft_changed', '本趟订单有变动或已换趟，请核对最新订单本后重试。');
   }
   if (workspace.currentTripId === draftId) throw new HttpError(409, 'draft_confirmed', '本趟已确认，请查看正式单。');
-  if (increment && !validRevision(revision, true)) throw new HttpError(409, 'draft_revision_limit', '草稿已达到修订上限');
+  if (increment && !validRevision(revision, true)) throw new HttpError(409, 'draft_revision_limit', '本趟订单修改次数已达上限');
 }
 
 export async function event(client: PoolClient, key: TurnKey, kind: string, payload: object) {
@@ -134,11 +134,12 @@ async function turnsForDraft(client: PoolClient, account: string, draftId: strin
   return turns;
 }
 
-async function endTurn(client: PoolClient, key: TurnKey, status: Exclude<AgentStatus, 'running'>, text: string, errorCode?: string) {
+async function endTurn(client: PoolClient, key: TurnKey, status: Exclude<AgentStatus, 'running'>, text: string,
+  errorCode?: string, roundReceipt?: RoundReceiptSummary) {
   const turn = await getTurn(client, key.account, key.id, true);
   if (turn.status !== 'running') return;
   const changed = turn.endRevision !== turn.startRevision;
-  const message = status === 'completed' ? text : `${text}${changed ? '已保存的草稿改动仍在。' : '草稿没有变化。'}`;
+  const message = status === 'completed' ? text : `${text}${changed ? '已记下的订单内容仍在。' : '订单本没有变化。'}`;
   await client.query('UPDATE dispatch.agent_turns SET status = $3 WHERE account_id = $1 AND id = $2',
     [key.account, key.id, status]);
   await client.query(`INSERT INTO dispatch.agent_messages (account_id, turn_id, role, content)
@@ -146,7 +147,10 @@ async function endTurn(client: PoolClient, key: TurnKey, status: Exclude<AgentSt
   const { rows: [timing] } = await client.query<{ elapsedMs: number }>(
     'SELECT greatest(0, round(extract(epoch FROM clock_timestamp() - created_at) * 1000))::float8 AS "elapsedMs" FROM dispatch.agent_turns WHERE account_id = $1 AND id = $2',
     [key.account, key.id]);
-  await event(client, key, 'end', { status, text: message, revision: turn.endRevision, errorCode, elapsedMs: timing.elapsedMs });
+  await event(client, key, 'end', {
+    status, text: message, revision: turn.endRevision, errorCode, elapsedMs: timing.elapsedMs,
+    ...(roundReceipt ? { roundReceipt } : {}),
+  });
 }
 
 export async function interruptAccountTurns(client: PoolClient, account: string, reason: string,
@@ -283,11 +287,12 @@ export class AgentStore {
     });
   }
 
-  finish(key: TurnKey, status: Exclude<AgentStatus, 'running'>, text: string, errorCode?: string) {
+  finish(key: TurnKey, status: Exclude<AgentStatus, 'running'>, text: string, errorCode?: string,
+    roundReceipt?: RoundReceiptSummary) {
     return transaction(this.pool, async client => {
       await setAccount(client, key.account);
       await requireActiveAccount(client, key.account);
-      await endTurn(client, key, status, text, errorCode);
+      await endTurn(client, key, status, text, errorCode, roundReceipt);
     });
   }
 

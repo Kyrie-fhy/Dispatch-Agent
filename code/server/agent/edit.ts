@@ -1,4 +1,5 @@
 import { clearCatalogIdentity, itemIdentityChanged } from '../draft-input';
+import { isUngroundedUnitMismatch } from '../catalog';
 import { randomUUID } from 'node:crypto';
 import { isObject } from '../../miniprogram/core/orders';
 import { CustomerDirectory, normalizeMemoryText, resolveCustomerMention } from '../../miniprogram/core/memory';
@@ -220,6 +221,7 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
   let conflicts: ReturnType<typeof mergeOrder>['conflicts'] = [];
   const confirmations: string[] = [];
   let deleting = false;
+  let confirmedUngroundedCount = 0;
   const names = new Set(parties.map(party => normalized(party.name)));
   const response = normalized(source);
   const priorText = previous?.payload.sourceText ?? previous?.text;
@@ -287,14 +289,14 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
         ruleId: 'edit.duplicate_product_ambiguity',
         decision: 'confirm',
         layer: 'edit',
-        reason: '草稿已有同款货品，需确认修改数量还是保留原明细',
+        reason: '订单本已有同款货品，需确认修改数量还是保留原明细',
         ...(target ? { target } : {}),
       });
       if (operations.length === 1 && originalRow && quantity !== undefined && quantity === Number(conflict.quantity)) {
         questions.push(...quantityQuestion(originalRow, quantity).questions);
       } else {
         questions.push({ customer: conflict.customer,
-          text: `「${conflict.customer} · ${label}」草稿里已有同款，需要修改已有数量还是保留原明细？`, options: [] });
+          text: `「${conflict.customer} · ${label}」订单本里已有同款，需要修改已有数量还是保留原明细？`, options: [] });
       }
     }
   }
@@ -379,7 +381,10 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
     const fields = safeFields(op, invalidTool);
     const unitChanged = fields.unit !== undefined && fields.unit !== row.item.unit;
     const productChanged = fields.product !== undefined && fields.product !== row.item.product;
-    if (checkRepeat && fields.quantity && (!fields.unit || normalized(fields.unit) === normalized(old.item.unit))) {
+    const confirmingUngroundedUnit = isUngroundedUnitMismatch(old.item)
+      && typeof fields.unit === 'string' && fields.unit === old.item.unit;
+    const sameQtyConfirm = confirmingUngroundedUnit && (!fields.quantity || fields.quantity === old.item.quantity);
+    if (checkRepeat && !sameQtyConfirm && fields.quantity && (!fields.unit || normalized(fields.unit) === normalized(old.item.unit))) {
       const quantity = repeatedQuantity(response, normalized(old.item.unit));
       if (quantity !== undefined &&
           (Number(fields.quantity) === quantity || Number(fields.quantity) === Number(old.item.quantity) + quantity)) {
@@ -427,7 +432,8 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
       if (field === 'price' && catalogEnabled) row.item.priceSource = 'spoken';
     }
     const identityChanged = itemIdentityChanged(row.item, old.item);
-    if (identityChanged) clearCatalogIdentity(row.item);
+    if (identityChanged || confirmingUngroundedUnit) clearCatalogIdentity(row.item);
+    if (confirmingUngroundedUnit && !identityChanged) confirmedUngroundedCount++;
     if (!fields.price && (unitChanged || productChanged || (identityChanged
       && (row.item.priceSource === 'catalog' || row.item.priceSource === 'customer_history')))) {
       row.item.price = null;
@@ -472,9 +478,9 @@ export function prepareEdits(draft: TripDraft, value: unknown, parties: Party[],
   }
   if (added) lines.unshift(`新增 ${added} 行`);
   if (JSON.stringify(next.customers) === JSON.stringify(draft.customers)) {
-    return questions.length ? withDecisions({ questions, conflicts }) : issues('草稿已有相同内容，请核对明细。');
+    return questions.length ? withDecisions({ questions, conflicts }) : issues('本趟订单已有相同内容，请核对明细。');
   }
-  if (!lines.length) lines.push('已补充客户或货品信息');
+  if (!lines.length && !confirmedUngroundedCount) lines.push('已补充客户或货品信息');
   return withDecisions({ draft: { ...next, revision: draft.revision + 1 }, lines, added,
     ...(questions.length ? { questions, conflicts } : {}) });
 }

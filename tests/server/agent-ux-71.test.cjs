@@ -5,6 +5,7 @@ const { imageConflictQuestions, turnTimeoutMs } = require('../../code/server-dis
 const { exportCatalogCsv } = require('../../code/server-dist/miniprogram/core/catalog');
 const { emptyTrip } = require('../../code/server-dist/miniprogram/core/trips');
 const { CatalogStore } = require('../../code/server-dist/server/catalog');
+const { HttpError } = require('../../code/server-dist/server/http-error');
 const { mergeOrder } = require('../../code/server-dist/server/text-orders');
 const { prepareEdits } = require('../../code/server-dist/server/agent/edit');
 const { isolatedDatabase, start, login, read, agentInput, waitForAgent } = require('./harness-cases.test.cjs');
@@ -510,7 +511,7 @@ test('7.1-fix-1 treats an all-duplicate continued screenshot as a gentle no-op',
       assert.equal(turn.events.some(event => event.kind === 'questions' && event.payload.questions.length), false);
       const after = await read(api, token);
       assert.equal(after.revision, before.revision, '整图重复不应递增修订');
-      assert.match(JSON.stringify(turn.events), /图片内容均已在草稿中，未重复录入/);
+      assert.match(JSON.stringify(turn.events), /图片内容本趟都已记过，未重复录入/);
     } finally {
       await api.stop();
     }
@@ -987,3 +988,257 @@ test('7.1 Round 2 P0-3 rejects spec numbers inside prefixed image conflict optio
     [], option, previous);
   assert.equal(validQty.draft?.customers[0].items[0].quantity, '3');
 });
+
+test('7.4-1 Phase 1 multi-image isolation keeps healthy images saved when 3rd fails, records traces, and leaves 3rd unorganized',
+  { timeout: 120_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    const shops = ['宏伟', '3店', '丽湾海景', '一生平安惠亿家'];
+    const imageModel = async (image, hooks) => {
+      const marker = /#(\d+)\s*$/.exec(image.content.toString('latin1'));
+      const index = Number(marker?.[1] ?? 0);
+      if (index === 2) {
+        hooks?.trace?.({ tool: 'extract_image', model: 'fixture-image', promptVersion: 's7d-image-v5',
+          outcome: 'invalid_schema', elapsedMs: 12, attempt: 1, inputTokens: 100, outputTokens: 20 });
+        hooks?.trace?.({ tool: 'extract_image', model: 'fixture-image', promptVersion: 's7d-image-v5',
+          outcome: 'invalid_schema', elapsedMs: 15, attempt: 2, inputTokens: 100, outputTokens: 22 });
+        throw new HttpError(502, 'image_model_failed', '图片识别暂未完成。图片已保留，可以重试或手动填写。');
+      }
+      if (index === 3) await pause(120);
+      hooks?.trace?.({ tool: 'extract_image', model: 'fixture-image', promptVersion: 's7d-image-v5',
+        outcome: 'received_json', elapsedMs: 10, attempt: 1, inputTokens: 100, outputTokens: 30 });
+      return {
+        operations: [{
+          action: 'add', customer: shops[index], product: `货品${index + 1}`, brand: '',
+          specification: '500g', unit: '箱', quantity: '2', price: '',
+        }],
+        question: '',
+      };
+    };
+    const api = await start(db, { imageModel });
+    try {
+      const token = await login(api, 'a');
+      const draft = await read(api, token);
+      const materials = [];
+      for (let i = 0; i < 4; i += 1) {
+        materials.push(await upload(api, token, draft, imageBytes(i), `${shops[i]}.png`));
+      }
+      const submitted = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(draft, ''), materialIds: materials } });
+      assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+      const turn = await waitForAgent(api, token, submitted.data.turnId);
+      assert.equal(turn.status, 'completed', JSON.stringify(turn.events));
+
+      const after = await read(api, token);
+      assert.deepEqual(after.customers.map(c => c.customer), ['宏伟', '3店', '一生平安惠亿家']);
+
+      const endEvent = turn.events.find(event => event.kind === 'end');
+      assert.match(endEvent.payload.text, /本轮共整理 3 家/);
+      assert.match(endEvent.payload.text, /宏伟（图1 · 1样）/);
+      assert.match(endEvent.payload.text, /3店（图2 · 1样）/);
+      assert.match(endEvent.payload.text, /一生平安惠亿家（图4 · 1样）/);
+      assert.deepEqual(endEvent.payload.roundReceipt, {
+        customerCount: 3,
+        sourceHeader: '图 4 张',
+        failedImageCount: 1,
+        items: [
+          { customerId: after.customers[0].id, customer: '宏伟', unnamed: false, sourceText: '图1', added: 1 },
+          { customerId: after.customers[1].id, customer: '3店', unnamed: false, sourceText: '图2', added: 1 },
+          { customerId: after.customers[2].id, customer: '一生平安惠亿家', unnamed: false, sourceText: '图4', added: 1 },
+        ],
+      });
+
+      const questionEvent = [...turn.events].reverse().find(event => event.kind === 'questions');
+      assert.ok(questionEvent?.payload.questions.some(q =>
+        q.text === '第 3 张图暂未识别成功，已保留在底部缩略图，可点选后重发。'), JSON.stringify(questionEvent));
+
+      const latestStep = id => [...turn.events].reverse().find(event => event.kind === 'step' && event.payload.id === id)?.payload;
+      assert.equal(latestStep('image-0')?.state, 'done');
+      assert.equal(latestStep('image-1')?.state, 'done');
+      assert.equal(latestStep('image-2')?.state, 'failed');
+      assert.equal(latestStep('image-3')?.state, 'done');
+      assert.equal(latestStep('merge')?.state, 'needs_input');
+
+      const listed = (await api.request('/v1/materials', { token })).data.materials;
+      const byId = new Map(listed.map(item => [item.id, item]));
+      assert.equal(byId.get(materials[0]).organized, true);
+      assert.equal(byId.get(materials[1]).organized, true);
+      assert.equal(byId.get(materials[2]).organized, false, '失败的第 3 张图应保持 organized = false 留在底部缩略图');
+      assert.equal(byId.get(materials[3]).organized, true);
+
+      const account = await accountId(db);
+      const { rows: dbEvents } = await db.owner.query(
+        'SELECT kind, payload FROM dispatch.agent_events WHERE account_id = $1 AND turn_id = $2 ORDER BY seq',
+        [account, submitted.data.turnId]);
+      const modelEvents = dbEvents.filter(row => row.kind === 'model');
+      assert.ok(modelEvents.some(row => row.payload.attempt === 1 && row.payload.outcome === 'invalid_schema'));
+      assert.ok(modelEvents.some(row => row.payload.attempt === 2 && row.payload.outcome === 'invalid_schema'));
+      const toolEvents = dbEvents.filter(row => row.kind === 'tool' && row.payload.name === 'import_image');
+      assert.ok(toolEvents.some(row => row.payload.arguments?.materialId === materials[2]
+        && row.payload.result?.outcome === 'error' && row.payload.result?.errorCode === 'image_model_failed'),
+      JSON.stringify(toolEvents));
+    } finally {
+      await api.stop();
+    }
+  });
+
+test('7.4-1 Phase 2 multi-image isolation keeps 4th image when 3rd fails with invalid_image_result',
+  { timeout: 120_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    const shops = ['宏伟', '3店', '丽湾海景', '一生平安惠亿家'];
+    const imageModel = async image => {
+      const marker = /#(\d+)\s*$/.exec(image.content.toString('latin1'));
+      const index = Number(marker?.[1] ?? 10) - 10;
+      if (index === 2) {
+        return {
+          operations: [{
+            action: 'update', customer: shops[index], product: '水饺', brand: '',
+            specification: '', unit: '箱', quantity: '1', price: '',
+          }],
+          question: '',
+        };
+      }
+      return {
+        operations: [{
+          action: 'add', customer: shops[index], product: `货品${index + 1}`, brand: '',
+          specification: '', unit: '箱', quantity: '1', price: '',
+        }],
+        question: '',
+      };
+    };
+    const api = await start(db, { imageModel });
+    try {
+      const token = await login(api, 'a');
+      const draft = await read(api, token);
+      const materials = [];
+      for (let i = 0; i < 4; i += 1) {
+        materials.push(await upload(api, token, draft, imageBytes(10 + i), `${shops[i]}.png`));
+      }
+      const submitted = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(draft, ''), materialIds: materials } });
+      assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+      const turn = await waitForAgent(api, token, submitted.data.turnId);
+      assert.equal(turn.status, 'completed', JSON.stringify(turn.events));
+
+      const after = await read(api, token);
+      assert.deepEqual(after.customers.map(c => c.customer), ['宏伟', '3店', '一生平安惠亿家'],
+        '第 3 张在 Phase 2 报 invalid_image_result 时，第 4 张不得被连坐丢弃');
+
+      const questionEvent = [...turn.events].reverse().find(event => event.kind === 'questions');
+      assert.ok(questionEvent?.payload.questions.some(q =>
+        q.text === '第 3 张图暂未识别成功，已保留在底部缩略图，可点选后重发。'), JSON.stringify(questionEvent));
+
+      const latestStep = id => [...turn.events].reverse().find(event => event.kind === 'step' && event.payload.id === id)?.payload;
+      assert.equal(latestStep('image-2')?.state, 'failed');
+      assert.equal(latestStep('merge')?.state, 'needs_input');
+
+      const listed = (await api.request('/v1/materials', { token })).data.materials;
+      const byId = new Map(listed.map(item => [item.id, item]));
+      assert.equal(byId.get(materials[0]).organized, true);
+      assert.equal(byId.get(materials[1]).organized, true);
+      assert.equal(byId.get(materials[2]).organized, false);
+      assert.equal(byId.get(materials[3]).organized, true);
+
+      const account = await accountId(db);
+      const { rows: toolRows } = await db.owner.query(
+        `SELECT payload FROM dispatch.agent_events WHERE account_id = $1 AND turn_id = $2
+          AND kind = 'tool' AND payload->>'name' = 'import_image' ORDER BY seq`,
+        [account, submitted.data.turnId]);
+      assert.ok(toolRows.some(row => row.payload.arguments?.materialId === materials[2]
+        && row.payload.result?.outcome === 'error' && row.payload.result?.errorCode === 'invalid_image_result'),
+      JSON.stringify(toolRows));
+    } finally {
+      await api.stop();
+    }
+  });
+
+test('7.4-1 all-failed multi-image and single-image turns remain failed, while mixed text+failed-images completes with text saved',
+  { timeout: 120_000 }, async t => {
+    const db = await isolatedDatabase(t);
+    let mode = 'all-fail';
+    const imageModel = async image => {
+      const marker = /#(\d+)\s*$/.exec(image.content.toString('latin1'));
+      const index = Number(marker?.[1] ?? 0);
+      if (mode === 'all-fail') {
+        if (index % 2 === 0) {
+          throw new HttpError(502, 'image_model_failed', '图片识别暂未完成。图片已保留，可以重试或手动填写。');
+        }
+        return { operations: [{ action: 'update', customer: '坏图', product: '水饺', unit: '箱', quantity: '1' }] };
+      }
+      if (mode === 'single-phase1') {
+        throw new HttpError(502, 'image_model_failed', '图片识别暂未完成。图片已保留，可以重试或手动填写。');
+      }
+      if (mode === 'single-phase2') {
+        return { operations: [{ action: 'delete', customer: '坏图', product: '水饺' }] };
+      }
+      throw new HttpError(502, 'image_model_failed', '图片识别暂未完成。图片已保留，可以重试或手动填写。');
+    };
+    const agentModel = async () => ({
+      content: null,
+      tool_calls: [{
+        id: 'tc-text-1', type: 'function',
+        function: {
+          name: 'edit_draft',
+          arguments: JSON.stringify({
+            operations: [{ action: 'add', customer: '老王', product: '春卷', unit: '箱', quantity: '2' }],
+          }),
+        },
+      }],
+    });
+    const intentModel = async () => ({ draft: true, query: false, preview: false, answering: false });
+    const api = await start(db, { imageModel, agentModel, intentModel });
+    try {
+      const token = await login(api, 'a');
+      const draft = await read(api, token);
+
+      // 1. 4 images all fail (2 in Phase 1 + 2 in Phase 2), no text -> failed
+      mode = 'all-fail';
+      const batch4 = [];
+      for (let i = 0; i < 4; i += 1) {
+        batch4.push(await upload(api, token, draft, imageBytes(20 + i), `全败${i}.png`));
+      }
+      const turnAllFail = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(draft, ''), materialIds: batch4 } });
+      assert.equal(turnAllFail.status, 202);
+      const doneAllFail = await waitForAgent(api, token, turnAllFail.data.turnId);
+      assert.equal(doneAllFail.status, 'failed', JSON.stringify(doneAllFail.events));
+      assert.equal(doneAllFail.events.find(e => e.kind === 'end')?.payload.errorCode, 'image_model_failed');
+      assert.equal((await read(api, token)).revision, draft.revision);
+
+      // 2. Single image fails in Phase 1 -> failed
+      mode = 'single-phase1';
+      const single1 = await upload(api, token, draft, imageBytes(30), '单图1.png');
+      const tSingle1 = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(draft, ''), materialIds: [single1] } });
+      assert.equal(tSingle1.status, 202);
+      const doneSingle1 = await waitForAgent(api, token, tSingle1.data.turnId);
+      assert.equal(doneSingle1.status, 'failed');
+      assert.equal(doneSingle1.events.find(e => e.kind === 'end')?.payload.errorCode, 'image_model_failed');
+
+      // 3. Single image fails in Phase 2 -> failed
+      mode = 'single-phase2';
+      const single2 = await upload(api, token, draft, imageBytes(31), '单图2.png');
+      const tSingle2 = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(draft, ''), materialIds: [single2] } });
+      assert.equal(tSingle2.status, 202);
+      const doneSingle2 = await waitForAgent(api, token, tSingle2.data.turnId);
+      assert.equal(doneSingle2.status, 'failed');
+      assert.equal(doneSingle2.events.find(e => e.kind === 'end')?.payload.errorCode, 'invalid_image_result');
+
+      // 4. 2 images fail + accompanying text succeeds -> completed with text saved and failed image prompt
+      mode = 'mixed-text-wins';
+      const mix1 = await upload(api, token, draft, imageBytes(32), '图文1.png');
+      const mix2 = await upload(api, token, draft, imageBytes(33), '图文2.png');
+      const tMixed = await api.request('/v1/agent/turns', { method: 'POST', token,
+        body: { ...agentInput(draft, '老王两箱春卷'), materialIds: [mix1, mix2] } });
+      assert.equal(tMixed.status, 202);
+      const doneMixed = await waitForAgent(api, token, tMixed.data.turnId);
+      assert.equal(doneMixed.status, 'completed', JSON.stringify(doneMixed.events));
+      const afterMixed = await read(api, token);
+      assert.deepEqual(afterMixed.customers.map(c => [c.customer, c.items.map(i => i.product)]), [['老王', ['春卷']]]);
+      const mixedQuestions = [...doneMixed.events].reverse().find(e => e.kind === 'questions');
+      assert.ok(mixedQuestions?.payload.questions.some(q =>
+        q.text === '第 1、2 张图暂未识别成功，已保留在底部缩略图，可点选后重发。'), JSON.stringify(mixedQuestions));
+    } finally {
+      await api.stop();
+    }
+  });

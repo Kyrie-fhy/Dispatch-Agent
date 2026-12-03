@@ -46,6 +46,42 @@ export function configuredImageModel(env: NodeJS.ProcessEnv, record?: (trace: Mo
   ], options));
 }
 
+const imageCoreKeys = ['customer', 'product', 'brand', 'specification', 'unit', 'quantity', 'price'] as const;
+const imageStringKeys = ['customer', 'product', 'brand', 'specification', 'unit'] as const;
+
+function isReadableText(value: unknown, limit: number): value is string {
+  return typeof value === 'string' && value.length <= limit && !value.includes('\0') && Buffer.from(value).toString() === value;
+}
+
+export function isUsableImageResult(value: unknown): boolean {
+  if (!isObject(value) || !Array.isArray(value.operations)) return false;
+  if (value.question !== undefined && value.question !== null && !isReadableText(value.question, 250)) return false;
+  for (const op of value.operations) {
+    if (!isObject(op)) return false;
+    if (op.action !== undefined && op.action !== null && op.action !== 'add') return false;
+    if ((op.action === undefined || op.action === null)
+      && !imageCoreKeys.some(key => op[key] !== undefined && op[key] !== null)) {
+      return false;
+    }
+    if (op.target !== undefined && op.target !== null) return false;
+    for (const key of imageStringKeys) {
+      const field = op[key];
+      if (field !== undefined && field !== null && !isReadableText(field, 200)) return false;
+    }
+    for (const key of ['quantity', 'price'] as const) {
+      const field = op[key];
+      if (field === undefined || field === null) continue;
+      if (typeof field !== 'number' && !isReadableText(field, 200)) return false;
+    }
+    for (const field of Object.values(op)) {
+      if (typeof field === 'string' && (!isReadableText(field, 1000) || /[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(field))) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 function configuredModel(env: NodeJS.ProcessEnv, tool: ModelTrace['tool'], promptVersion: string, model: string, system: string,
   record?: (trace: ModelTrace) => void, retryOptions?: RetryOptions) {
   const key = env.DISPATCH_TEXT_MODEL_KEY?.trim();
@@ -89,6 +125,10 @@ function configuredModel(env: NodeJS.ProcessEnv, tool: ModelTrace['tool'], promp
             throw new RetryableError('invalid_response');
           }
           const value = parseJsonRetryable(choice.message.content, 'invalid_response');
+          if (tool === 'extract_image' && !isUsableImageResult(value)) {
+            trace.outcome = 'invalid_schema';
+            throw new RetryableError('invalid_schema');
+          }
           trace.outcome = 'received_json';
           return value;
         } finally {

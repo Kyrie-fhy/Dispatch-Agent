@@ -1,3 +1,4 @@
+import { unitTier } from '../../core/units';
 import { deliveryLines, deliverySummary } from '../../core/delivery-execution';
 import { money } from '../../core/orders';
 import { deliveredBalance } from '../../core/settlement';
@@ -56,7 +57,7 @@ export function formalTripView({ trip, picking, deliveryEdits, sheets = [] }: Fo
       ...row,
       title: row.brand ? `${row.brand} ${row.product}` : row.product,
       specMeta: [row.specification, shopCount > 0 ? `${shopCount} 家要货` : ''].filter(Boolean).join(' · '),
-      isBox: row.unit.trim() === '箱',
+      isBox: unitTier(row.unit) === 'bulk',
     };
   });
   const pickingTotalQty = picking.reduce((sum, row) => sum + row.quantity, 0);

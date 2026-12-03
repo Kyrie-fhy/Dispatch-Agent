@@ -2349,7 +2349,7 @@ test('A1 restarts interrupted turns and keeps original messages', { timeout: 25_
   const history = await agentHistory(api, token);
   assert.equal(history.data.turns[0].text, '保存原文');
   assert.equal(history.data.turns[0].status, 'interrupted');
-  assert.match(history.data.turns[0].events.at(-1).payload.text, /已中断.*草稿没有变化/);
+  assert.match(history.data.turns[0].events.at(-1).payload.text, /已中断.*订单本没有变化/);
 });
 
 const a1Live = process.env.DISPATCH_A1_EVAL_LIVE === '1';
@@ -2404,8 +2404,8 @@ function checklist(result, intent, { image, answering, direct, needs, unresolved
   assert.equal(plan[0].payload.steps[0].text, direct ? '已收到你的选择' : '看懂你的意思');
   if (intent.includes('draft')) {
     const labels = Object.fromEntries(plan[0].payload.steps.map(step => [step.id, step.text]));
-    assert.equal(labels.read, answering ? undefined : '读当前草稿');
-    assert.equal(labels.edit, answering ? '按你的回答改草稿' : '整理进草稿');
+    assert.equal(labels.read, answering ? undefined : '看本趟订单');
+    assert.equal(labels.edit, answering ? '按你的回答改订单' : '整理进订单本');
     assert.equal(labels.check, answering ? '核对剩下的问题' : '核对缺项');
     assert.equal(labels.summary, '汇报');
   }
@@ -3904,7 +3904,7 @@ test('7.3-2 reports text pending honestly when images succeed but text asks back
   assert.equal(done1.status, 'completed');
   const end1 = done1.events.find(event => event.kind === 'end').payload.text;
   assert.match(end1, /本轮共整理 1 家（图 1 张，文字部分待确认）：兴隆（图1 · 1样）/);
-  assert.notEqual(end1, '草稿已更新。');
+  assert.notEqual(end1, '订单本已更新。');
 
   // 2. 单段纯文本录入 30 样无店名大单不再触发 invalid_agent_tool，全部归入同一个未命名客户并安全截断含 emoji 的 sourceTextExcerpt
   draft = await read(api, token);

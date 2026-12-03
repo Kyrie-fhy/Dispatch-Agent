@@ -7323,7 +7323,7 @@ test('7.4-4 removes user-visible draft and receipt-book jargon across courier pa
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         if (!/草稿|单据本/.test(line)) continue;
-        const isCompat = file === 'index.ts' && (dir === 'agent' || dir === 'history')
+        const isCompat = ((dir === 'agent' && file === 'view-model.ts') || (dir === 'history' && file === 'index.ts'))
           && allowedCompatPatterns.some(pattern => pattern.test(line));
         assert.ok(isCompat, `配送员端页面 ${dir}/${file}:${i + 1} 残留旧术语：${line.trim()}`);
       }

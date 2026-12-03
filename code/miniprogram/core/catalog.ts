@@ -2,6 +2,9 @@ import { lookupDeliveredPrice, normalizeMemoryText, type CustomerPriceRecord, ty
 import { spokenNumbers } from './spoken-numbers';
 import { money, nullablePrice, yuanToCents, type ItemInput } from './orders';
 import { pinyinSimilarity, toFuzzyPinyinTokens, toPinyinTokens } from './pinyin';
+import { bulkUnits, pieceUnits, sameUnitTier, unitTier, type UnitTier } from './units';
+
+export { bulkUnits, pieceUnits, sameUnitTier, unitTier, type UnitTier };
 
 export const catalogCsvColumns = [
   '总商品号', '规格序号', '分类', '原商品名', '品牌', '标准品名', '包装规格', '售卖规格', '计价单位',
@@ -34,27 +37,6 @@ export interface CatalogVariant extends CatalogRow {
 
 export function catalogKey(value: string | null | undefined): string {
   return normalizeMemoryText(value?.normalize('NFKC')).replace(/\s+/g, '').replace(/[‐‑–—－]/g, '-');
-}
-
-export type UnitTier = 'bulk' | 'piece' | 'exact';
-
-export const bulkUnits = new Set(['箱', '件']);
-export const pieceUnits = new Set(['袋', '包', '盒', '个']);
-
-export function unitTier(unit: string | null | undefined): UnitTier {
-  const key = catalogKey(unit);
-  if (bulkUnits.has(key)) return 'bulk';
-  if (pieceUnits.has(key)) return 'piece';
-  return 'exact';
-}
-
-export function sameUnitTier(left: string | null | undefined, right: string | null | undefined): boolean {
-  const a = catalogKey(left);
-  const b = catalogKey(right);
-  if (!a || !b) return false;
-  if (a === b) return true;
-  const tier = unitTier(a);
-  return tier !== 'exact' && tier === unitTier(b);
 }
 
 export function normalizeCatalogSpec(value: string): string {

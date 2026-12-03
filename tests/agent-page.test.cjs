@@ -7542,3 +7542,86 @@ test('7.4-fix R1-P1 refuses to blindly pick first duplicate same-name party on c
   assert.equal(choiceCalls[1].customerId, 'p-hw-only');
   assert.equal(priceCalls.at(-1).path, '/customers/p-hw-only/prices');
 });
+
+test('7.4-fix-1 keeps core/units zero-dependency and blocks any miniprogram page from transitively requiring core/catalog or core/pinyin', t => {
+  const path = require('node:path');
+  const distRoot = path.resolve(__dirname, '../code/dist');
+  const pagesRoot = path.join(distRoot, 'pages');
+  const collectJsFiles = dir => {
+    const files = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) files.push(...collectJsFiles(full));
+      else if (entry.name.endsWith('.js')) files.push(full);
+    }
+    return files;
+  };
+  const extractRequires = filePath => {
+    const source = fs.readFileSync(filePath, 'utf8');
+    const matches = [];
+    const pattern = /\brequire\(\s*(['"])([^'"]+)\1\s*\)/g;
+    let match;
+    while ((match = pattern.exec(source))) matches.push(match[2]);
+    return matches;
+  };
+  const resolveLocalModule = (fromFile, specifier) => {
+    if (!specifier.startsWith('.')) return null;
+    const base = path.resolve(path.dirname(fromFile), specifier);
+    for (const candidate of [base, `${base}.js`, path.join(base, 'index.js')]) {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) return candidate;
+    }
+    return null;
+  };
+  const transitiveDeps = entryFile => {
+    const visited = new Set();
+    const queue = [entryFile];
+    while (queue.length) {
+      const current = queue.shift();
+      for (const spec of extractRequires(current)) {
+        const resolved = resolveLocalModule(current, spec);
+        if (!resolved || visited.has(resolved)) continue;
+        visited.add(resolved);
+        queue.push(resolved);
+      }
+    }
+    return visited;
+  };
+
+  // 1. core/units.js 零依赖且不调用 normalize('NFKC')
+  const unitsFile = path.join(distRoot, 'core/units.js');
+  assert.equal(fs.existsSync(unitsFile), true, '编译产物应包含 core/units.js');
+  assert.deepEqual(extractRequires(unitsFile), [], 'core/units.js 不得有任何 require 依赖');
+  assert.equal(/\.normalize\s*\(/.test(fs.readFileSync(unitsFile, 'utf8')), false, 'core/units.js 不得调用 String.prototype.normalize');
+  const unitsMod = require(unitsFile);
+  assert.equal(unitsMod.unitTier('箱'), 'bulk');
+  assert.equal(unitsMod.unitTier(' 件 '), 'bulk');
+  assert.equal(unitsMod.unitTier('袋'), 'piece');
+  assert.equal(unitsMod.unitTier('盒'), 'piece');
+  assert.equal(unitsMod.unitTier('板'), 'exact');
+  assert.equal(unitsMod.sameUnitTier('件', '箱'), true);
+  assert.equal(unitsMod.sameUnitTier('包', '袋'), true);
+  assert.equal(unitsMod.sameUnitTier('ＫＧ', 'kg'), true);
+  assert.equal(unitsMod.sameUnitTier('件', '袋'), false);
+
+  // 2. 递归扫描全部页面 JS 与 app.js，禁止传递引入 core/catalog 或 core/pinyin
+  const forbidden = new Set([
+    path.join(distRoot, 'core/catalog.js'),
+    path.join(distRoot, 'core/pinyin.js'),
+  ]);
+  const entries = [path.join(distRoot, 'app.js'), ...collectJsFiles(pagesRoot)];
+  assert.ok(entries.length > 5, '应扫描到全部小程序页面 JS');
+  for (const entry of entries) {
+    const deps = transitiveDeps(entry);
+    for (const target of forbidden) {
+      assert.equal(deps.has(target), false,
+        `${path.relative(distRoot, entry)} 不得传递引入 ${path.relative(distRoot, target)}`);
+    }
+  }
+
+  // 3. 取货 / 送货 / 历史三页在未出单空态下可正常注册 Page 并渲染空态数据
+  const { pageFor } = setup(t, order());
+  for (const name of ['trip-picking', 'trip-delivery', 'history']) {
+    const tabPage = pageFor(name);
+    assert.ok(tabPage && typeof tabPage.onShow === 'function', `${name} 应正常注册 Page`);
+  }
+});

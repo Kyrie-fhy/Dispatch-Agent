@@ -334,8 +334,8 @@ function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boole
     else if (turn.status === 'failed' || turn.status === 'interrupted') summaryText = '这一步没跑完，可以把原消息放回输入框重试';
   }
   const showChangeList = Boolean(changes.length) && turn.status !== 'running';
-  // 7.1-polish-2A 6D：出单后历史超长录单日志默认折叠，首屏聚焦送货进度。
-  const collapsibleChanges = Boolean(confirmed && changes.length > 6);
+  // 7.4-fix-2：整理过程明细默认一律收起（无论是否已出单或条数多少），按需点击展开。
+  const collapsibleChanges = Boolean(changes.length > 0);
   const materialIds = turn.materialIds ?? [];
   const pictureItems: PictureView[] = materialIds.map((id, index) =>
     ({ id, label: `图 ${index + 1}`, thumbPath: thumbs[id] ?? '' }));

@@ -253,18 +253,24 @@
               <text class="running-text">{{turn.runningStepText}}</text>
             </view>
             <view wx:if="{{turn.showChangeList && turn.status !== 'running'}}" class="delta-card">
+              <text wx:if="{{turn.undone}}" class="delta-state">这一步已撤回 · 改动未生效</text>
               <view wx:if="{{turn.collapsibleChanges && !expandedChangeTurns[turn.id]}}" class="delta-collapse-btn"
                 data-turn="{{turn.id}}" bindtap="toggleTurnChanges">
-                <text class="delta-collapse-text">本轮录单明细（共 {{turn.changes.length}} 条 · 展开）</text>
+                <text class="delta-collapse-text">整理过程明细（共 {{turn.changes.length}} 条）</text>
+                <text class="delta-collapse-toggle">展开 ▾</text>
               </view>
               <block wx:else>
+                <view wx:if="{{turn.collapsibleChanges}}" class="delta-collapse-btn"
+                  data-turn="{{turn.id}}" bindtap="toggleTurnChanges">
+                  <text class="delta-collapse-text">整理过程明细（共 {{turn.changes.length}} 条）</text>
+                  <text class="delta-collapse-toggle">收起 ▴</text>
+                </view>
                 <view class="change-list">
-                  <text wx:if="{{turn.undone}}" class="delta-state">这一步已撤回 · 改动未生效</text>
                   <text wx:for="{{turn.changes}}" wx:key="*this" class="change-item num">{{item}}</text>
                 </view>
-                <view wx:if="{{turn.collapsibleChanges}}" class="delta-collapse-btn delta-collapse-close"
+                <view wx:if="{{turn.collapsibleChanges && turn.changes.length > 4}}" class="delta-collapse-btn delta-collapse-close"
                   data-turn="{{turn.id}}" bindtap="toggleTurnChanges">
-                  <text class="delta-collapse-text">收起明细</text>
+                  <text class="delta-collapse-text">收起明细 ▴</text>
                 </view>
               </block>
               <view wx:if="{{!turn.undone && !confirmed}}" class="delta-foot">

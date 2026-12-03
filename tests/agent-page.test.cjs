@@ -5550,19 +5550,21 @@ test('7.1-polish-2A clears the delivery price, promotes the delivery buttons and
 
   const changes = Array.from({ length: 8 }, (_, index) => event('change', { lines: [`老王 货品${index} +1 箱`] }));
   const turn = { id: 'long-turn', text: '记了八样', materialIds: [], revision: draft.revision, status: 'completed',
-    events: [...changes, event('end', { status: 'completed', text: '草稿已更新。', revision: draft.revision })] };
+    events: [...changes, event('end', { status: 'completed', text: '订单本已更新。', revision: draft.revision })] };
   setTurns([turn]);
   await page.onShow();
   await page.login();
-  assert.equal(page.data.turns[0].collapsibleChanges, false, '录单态不折叠');
+  assert.equal(page.data.turns[0].collapsibleChanges, true, '7.4-fix-2 录单态默认收起整理过程明细');
+  assert.equal(page.data.turns[0].canUndo, true, '收起态仍保留撤回能力');
+  assert.equal(page.data.expandedChangeTurns['long-turn'], undefined, '默认未展开');
+  page.toggleTurnChanges(tap({ turn: 'long-turn' }));
+  assert.equal(page.data.expandedChangeTurns['long-turn'], true, '点击可展开整理过程明细');
+  page.toggleTurnChanges(tap({ turn: 'long-turn' }));
+  assert.equal(page.data.expandedChangeTurns['long-turn'], false, '再次点击可收起明细');
+
   setConfirmed(true);
   await page.onShow();
-  assert.equal(page.data.turns[0].collapsibleChanges, true, '出单后超 6 行默认折叠');
-  assert.equal(page.data.expandedChangeTurns['long-turn'], undefined);
-  page.toggleTurnChanges(tap({ turn: 'long-turn' }));
-  assert.equal(page.data.expandedChangeTurns['long-turn'], true);
-  page.toggleTurnChanges(tap({ turn: 'long-turn' }));
-  assert.equal(page.data.expandedChangeTurns['long-turn'], false);
+  assert.equal(page.data.turns[0].collapsibleChanges, true, '出单后同样默认收起');
 
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const agentWxml = read('pages/agent/index.wxml');
@@ -5575,8 +5577,10 @@ test('7.1-polish-2A clears the delivery price, promotes the delivery buttons and
     '空对话送货引导卡未全部送达时去送货单为主色');
   assert.ok(agentWxml.includes('class="card-btn-primary" bindtap="openDelivery" disabled="{{busy}}">去送货单</button>'),
     '对话流送货动作卡去送货单为主色');
-  assert.ok(agentWxml.includes('本轮录单明细（共 {{turn.changes.length}} 条 · 展开）'));
-  assert.ok(agentWxml.includes('收起明细'));
+  assert.ok(agentWxml.includes('整理过程明细（共 {{turn.changes.length}} 条）'));
+  assert.ok(agentWxml.includes('展开 ▾'));
+  assert.ok(agentWxml.includes('收起 ▴'));
+  assert.ok(agentWxml.includes('收起明细 ▴'));
   assert.ok(agentWxml.includes('bindtap="toggleTurnChanges"'));
   assert.ok(deliveryWxml.includes('focus="{{deliveryPriceFocus}}"'));
   assert.ok(deliveryWxml.includes('bindblur="onDeliveryPriceBlur"'));
@@ -7624,4 +7628,66 @@ test('7.4-fix-1 keeps core/units zero-dependency and blocks any miniprogram page
     const tabPage = pageFor(name);
     assert.ok(tabPage && typeof tabPage.onShow === 'function', `${name} 应正常注册 Page`);
   }
+});
+
+test('7.4-fix-2 collapses change details by default during drafting while keeping undone notice, order-sheet link, and undo exposed', async t => {
+  const draft = order();
+  const { page, event, setTurns, handle } = setup(t, draft);
+  const undoCalls = [];
+  const shortTurn = {
+    id: 'short-turn', text: '老王 2 箱水饺', materialIds: [], revision: draft.revision, status: 'completed',
+    events: [
+      event('change', { lines: ['老王 水饺 +2 箱'] }),
+      event('end', { status: 'completed', text: '订单本已更新。', revision: draft.revision }),
+    ],
+  };
+  setTurns([shortTurn]);
+  handle(request => {
+    if (request.path === '/agent/turns/short-turn/undo') {
+      undoCalls.push(request.data);
+      shortTurn.events.push(event('undo', { revision: draft.revision + 1 }));
+      draft.revision += 1;
+      request.ok({ revision: draft.revision });
+      return true;
+    }
+    return false;
+  });
+
+  await page.onShow();
+  await page.login();
+
+  // 录单态哪怕只有 1 条记录也默认收起，且订单本与撤回仍可用
+  assert.equal(page.data.turns[0].showChangeList, true);
+  assert.equal(page.data.turns[0].collapsibleChanges, true);
+  assert.equal(page.data.expandedChangeTurns['short-turn'], undefined);
+  assert.equal(page.data.turns[0].canUndo, true);
+
+  // 未展开明细即可打开订单本
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(page.data.orderSheetOpen, true);
+  page.closeOrderSheet();
+
+  // 展开与收起切换正常
+  page.toggleTurnChanges(tap({ turn: 'short-turn' }));
+  assert.equal(page.data.expandedChangeTurns['short-turn'], true);
+  page.toggleTurnChanges(tap({ turn: 'short-turn' }));
+  assert.equal(page.data.expandedChangeTurns['short-turn'], false);
+
+  // 收起态直接点撤回生效
+  await page.undo(tap({ id: 'short-turn' }));
+  assert.equal(undoCalls.length, 1);
+  assert.equal(page.data.turns[0].undone, true);
+  assert.equal(page.data.turns[0].canUndo, false);
+
+  // 模板结构守卫：已撤回提示与底部订单本/撤回栏均在折叠分支之外
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const deltaStart = wxml.indexOf('class="delta-card"');
+  const collapseIf = wxml.indexOf('turn.collapsibleChanges && !expandedChangeTurns[turn.id]', deltaStart);
+  const collapseElse = wxml.indexOf('<block wx:else>', collapseIf);
+  const collapseEnd = wxml.indexOf('</block>', collapseElse);
+  const undoneTag = wxml.indexOf('这一步已撤回 · 改动未生效', deltaStart);
+  const deltaFoot = wxml.indexOf('class="delta-foot"', deltaStart);
+  assert.ok(deltaStart > 0 && undoneTag > deltaStart && undoneTag < collapseIf,
+    '已撤回状态提示必须在折叠分支之前渲染，收起态也可见');
+  assert.ok(deltaFoot > collapseEnd, 'delta-foot（订单本入口与撤回）必须在折叠块之外始终外露');
 });

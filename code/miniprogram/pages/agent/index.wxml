@@ -242,9 +242,9 @@
             </view>
           </view>
         </view>
-        <view class="assistant-row" wx:if="{{turn.runningStepText || turn.summaryText || turn.changes.length || turn.links.length || turn.questions.length || turn.preview || turn.delivery || turn.canRetry || turn.showDeliveryFooter}}">
+        <view class="assistant-row" wx:if="{{turn.runningStepText || turn.summaryText || turn.roundReceipt || turn.changes.length || turn.links.length || turn.questions.length || turn.preview || turn.delivery || turn.canRetry || turn.showDeliveryFooter}}">
           <view class="assistant-content">
-            <view class="turn-head">
+            <view wx:if="{{!turn.roundReceipt}}" class="turn-head">
               <text wx:if="{{turn.summaryText}}" class="turn-summary">{{turn.summaryText}}</text>
               <text wx:if="{{turn.elapsed}}" class="turn-elapsed num">{{turn.elapsed}}</text>
             </view>
@@ -252,31 +252,52 @@
               <view class="step-icon"></view>
               <text class="running-text">{{turn.runningStepText}}</text>
             </view>
-            <view wx:if="{{turn.showChangeList && turn.status !== 'running'}}" class="delta-card">
-              <text wx:if="{{turn.undone}}" class="delta-state">这一步已撤回 · 改动未生效</text>
-              <view wx:if="{{turn.collapsibleChanges && !expandedChangeTurns[turn.id]}}" class="delta-collapse-btn"
-                data-turn="{{turn.id}}" bindtap="toggleTurnChanges">
-                <text class="delta-collapse-text">整理过程明细（共 {{turn.changes.length}} 条）</text>
-                <text class="delta-collapse-toggle">展开 ▾</text>
+            <view wx:if="{{(turn.roundReceipt || turn.showChangeList) && turn.status !== 'running'}}" class="delta-card">
+              <view wx:if="{{turn.roundReceipt}}" class="round-receipt">
+                <view class="receipt-head">
+                  <view class="receipt-head-main">
+                    <text class="receipt-title num">本轮共整理 {{turn.roundReceipt.customerCount}} 家</text>
+                    <text wx:if="{{turn.roundReceipt.sourceHeader}}" class="receipt-source-pill num">{{turn.roundReceipt.sourceHeader}}</text>
+                    <text wx:if="{{turn.roundReceipt.failedImageCount > 0}}" class="receipt-fail-pill num">{{turn.roundReceipt.failedImageCount}} 张未识别</text>
+                  </view>
+                  <text wx:if="{{turn.elapsed}}" class="turn-elapsed num">{{turn.elapsed}}</text>
+                </view>
+                <view class="receipt-list">
+                  <view wx:for="{{turn.roundReceipt.items}}" wx:for-item="shop" wx:key="key" class="receipt-row">
+                    <view class="receipt-shop">
+                      <text class="receipt-shop-name {{shop.unnamed ? 'is-unnamed' : ''}}">{{shop.name}}</text>
+                      <text wx:if="{{shop.unnamed}}" class="receipt-unnamed-badge">待补店名</text>
+                    </view>
+                    <text class="receipt-meta num">{{shop.metaText}}</text>
+                  </view>
+                </view>
               </view>
-              <block wx:else>
-                <view wx:if="{{turn.collapsibleChanges}}" class="delta-collapse-btn"
+              <view wx:if="{{turn.showChangeList}}" class="delta-changes {{turn.roundReceipt ? 'has-receipt-divider' : ''}}">
+                <text wx:if="{{turn.undone}}" class="delta-state">这一步已撤回 · 改动未生效</text>
+                <view wx:if="{{turn.collapsibleChanges && !expandedChangeTurns[turn.id]}}" class="delta-collapse-btn"
                   data-turn="{{turn.id}}" bindtap="toggleTurnChanges">
                   <text class="delta-collapse-text">整理过程明细（共 {{turn.changes.length}} 条）</text>
-                  <text class="delta-collapse-toggle">收起 ▴</text>
+                  <text class="delta-collapse-toggle">展开 ▾</text>
                 </view>
-                <view class="change-list">
-                  <text wx:for="{{turn.changes}}" wx:key="*this" class="change-item num">{{item}}</text>
+                <block wx:else>
+                  <view wx:if="{{turn.collapsibleChanges}}" class="delta-collapse-btn"
+                    data-turn="{{turn.id}}" bindtap="toggleTurnChanges">
+                    <text class="delta-collapse-text">整理过程明细（共 {{turn.changes.length}} 条）</text>
+                    <text class="delta-collapse-toggle">收起 ▴</text>
+                  </view>
+                  <view class="change-list">
+                    <text wx:for="{{turn.changes}}" wx:key="*this" class="change-item num">{{item}}</text>
+                  </view>
+                  <view wx:if="{{turn.collapsibleChanges && turn.changes.length > 4}}" class="delta-collapse-btn delta-collapse-close"
+                    data-turn="{{turn.id}}" bindtap="toggleTurnChanges">
+                    <text class="delta-collapse-text">收起明细 ▴</text>
+                  </view>
+                </block>
+                <view wx:if="{{!turn.undone && !confirmed}}" class="delta-foot">
+                  <text class="delta-link" data-tab="all" bindtap="openOrderSheet">已汇总进顶部「订单本」 ›</text>
+                  <button wx:if="{{turn.canUndo}}" class="delta-undo" disabled="{{busy || polling}}"
+                    data-id="{{turn.id}}" bindtap="undo">撤回</button>
                 </view>
-                <view wx:if="{{turn.collapsibleChanges && turn.changes.length > 4}}" class="delta-collapse-btn delta-collapse-close"
-                  data-turn="{{turn.id}}" bindtap="toggleTurnChanges">
-                  <text class="delta-collapse-text">收起明细 ▴</text>
-                </view>
-              </block>
-              <view wx:if="{{!turn.undone && !confirmed}}" class="delta-foot">
-                <text class="delta-link" data-tab="all" bindtap="openOrderSheet">已汇总进顶部「订单本」 ›</text>
-                <button wx:if="{{turn.canUndo}}" class="delta-undo" disabled="{{busy || polling}}"
-                  data-id="{{turn.id}}" bindtap="undo">撤回</button>
               </view>
             </view>
 

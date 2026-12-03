@@ -7691,3 +7691,82 @@ test('7.4-fix-2 collapses change details by default during drafting while keepin
     '已撤回状态提示必须在折叠分支之前渲染，收起态也可见');
   assert.ok(deltaFoot > collapseEnd, 'delta-foot（订单本入口与撤回）必须在折叠块之外始终外露');
 });
+
+test('7.4-fix-3 renders structured roundReceipt header and per-store list with legacy fallback and undone handling', async t => {
+  const draft = order();
+  const { page, event, setTurns } = setup(t, draft);
+  const receipt = {
+    customerCount: 3,
+    sourceHeader: '图 5 张',
+    failedImageCount: 1,
+    items: [
+      { customerId: 'c-1', customer: '宏伟(福客多)572车小孤山', unnamed: false, sourceText: '图1、2', added: 24 },
+      { customerId: 'c-2', customer: '3店', unnamed: false, sourceText: '图3 + 文字', added: 9 },
+      { customerId: 'c-3', customer: '', unnamed: true, sourceText: '图4', added: 6 },
+    ],
+  };
+  const structuredTurn = {
+    id: 'turn-receipt', text: '', materialIds: ['m1', 'm2', 'm3', 'm4', 'm5'], revision: draft.revision, status: 'completed',
+    events: [
+      event('change', { lines: ['图片新增 24 行', '图片新增 9 行', '图片新增 6 行'] }),
+      event('end', {
+        status: 'completed',
+        text: '本轮共整理 3 家（图 5 张，1 张未识别）：宏伟(福客多)572车小孤山（图1、2 · 24样）、3店（图3、文字 · 9样）、未命名客户（图4 · 6样 · 待补店名）。',
+        revision: draft.revision,
+        elapsedMs: 11000,
+        roundReceipt: receipt,
+      }),
+    ],
+  };
+  const legacyTurn = {
+    id: 'turn-legacy', text: '老王改两箱', materialIds: [], revision: draft.revision, status: 'completed',
+    events: [
+      event('change', { lines: ['老王 水饺 1 → 2 箱'] }),
+      event('end', { status: 'completed', text: '已更新老王的水饺数量。', revision: draft.revision, elapsedMs: 2000 }),
+    ],
+  };
+  const undoneReceiptTurn = {
+    ...structuredTurn,
+    id: 'turn-receipt-undone',
+    events: [...structuredTurn.events, event('undo', { revision: draft.revision + 1 })],
+  };
+  setTurns([structuredTurn, legacyTurn, undoneReceiptTurn]);
+  await page.onShow();
+  await page.login();
+
+  // 1. 结构化 roundReceipt 正确映射总览抬头、失败张数与逐店对齐信息
+  const t0 = page.data.turns[0];
+  assert.ok(t0.roundReceipt, '带 roundReceipt 的回合应生成结构化回执视图');
+  assert.equal(t0.roundReceipt.customerCount, 3);
+  assert.equal(t0.roundReceipt.sourceHeader, '图 5 张');
+  assert.equal(t0.roundReceipt.failedImageCount, 1);
+  assert.equal(t0.elapsed, '用时 11 秒');
+  assert.deepEqual(t0.roundReceipt.items.map(({ name, unnamed, metaText }) => ({ name, unnamed, metaText })), [
+    { name: '宏伟(福客多)572车小孤山', unnamed: false, metaText: '图1、2 · 24 样' },
+    { name: '3店', unnamed: false, metaText: '图3 + 文字 · 9 样' },
+    { name: '未命名客户', unnamed: true, metaText: '图4 · 6 样' },
+  ]);
+
+  // 2. 不带 roundReceipt 的旧/单句回合正常回退到 summaryText
+  const t1 = page.data.turns[1];
+  assert.equal(t1.roundReceipt, null);
+  assert.equal(t1.summaryText, '已更新老王的水饺数量。');
+
+  // 3. 已撤回的回合隐藏结构化回执并明确显示「这一步已撤回」
+  const t2 = page.data.turns[2];
+  assert.equal(t2.roundReceipt, null);
+  assert.equal(t2.summaryText, '这一步已撤回');
+
+  // 4. 模板与样式静态守卫
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const wxss = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxss'), 'utf8');
+  const wxssNoComments = wxss.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.ok(wxml.includes('class="round-receipt"'));
+  assert.ok(wxml.includes('本轮共整理 {{turn.roundReceipt.customerCount}} 家'));
+  assert.ok(wxml.includes('class="receipt-source-pill num"'));
+  assert.ok(wxml.includes('class="receipt-fail-pill num"'));
+  assert.ok(wxml.includes('class="receipt-unnamed-badge">待补店名</text>'));
+  assert.ok(wxml.includes('class="receipt-meta num">{{shop.metaText}}</text>'));
+  assert.ok(wxss.includes('.receipt-shop-name') && wxss.includes('overflow-wrap: anywhere;'));
+  assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 *');
+});

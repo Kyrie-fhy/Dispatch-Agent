@@ -1036,6 +1036,16 @@ test('7.4-1 Phase 1 multi-image isolation keeps healthy images saved when 3rd fa
       assert.match(endEvent.payload.text, /宏伟（图1 · 1样）/);
       assert.match(endEvent.payload.text, /3店（图2 · 1样）/);
       assert.match(endEvent.payload.text, /一生平安惠亿家（图4 · 1样）/);
+      assert.deepEqual(endEvent.payload.roundReceipt, {
+        customerCount: 3,
+        sourceHeader: '图 4 张',
+        failedImageCount: 1,
+        items: [
+          { customerId: after.customers[0].id, customer: '宏伟', unnamed: false, sourceText: '图1', added: 1 },
+          { customerId: after.customers[1].id, customer: '3店', unnamed: false, sourceText: '图2', added: 1 },
+          { customerId: after.customers[2].id, customer: '一生平安惠亿家', unnamed: false, sourceText: '图4', added: 1 },
+        ],
+      });
 
       const questionEvent = [...turn.events].reverse().find(event => event.kind === 'questions');
       assert.ok(questionEvent?.payload.questions.some(q =>

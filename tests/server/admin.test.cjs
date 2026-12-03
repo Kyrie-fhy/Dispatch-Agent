@@ -1114,3 +1114,95 @@ test('7.0-1 mistake redaction preserves ruleId/decision/layer, redacts store nam
     await api.stop();
   }
 });
+
+test('7.4-fix-3 writes structured roundReceipt alongside legacy end.payload.text and redacts store names on mistake export', async t => {
+  const db = await isolatedDatabase(t);
+  const adminToken = 'admin-round-receipt-token-0123456789';
+  const pngBytes = marker => Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]),
+    Buffer.from(`IHDR-receipt-${marker}`),
+  ]);
+  const api = await start(db, {
+    adminToken,
+    imageModel: async image => {
+      const marker = image.content.toString('latin1');
+      if (marker.includes('#0')) {
+        return {
+          operations: [{ action: 'add', customer: '宏伟(福客多)572车小孤山', product: '水饺', brand: '', specification: '500g', unit: '箱', quantity: '2', price: '' }],
+          question: '',
+        };
+      }
+      return {
+        operations: [{ action: 'add', customer: '', product: '虾滑', brand: '', specification: '1kg', unit: '袋', quantity: '3', price: '' }],
+        question: '',
+      };
+    },
+  });
+  try {
+    const token = await login(api, 'a');
+    const draft = (await api.request('/v1/workspace', { token })).data.draft;
+    const uploadImg = async (bytes, name) => {
+      const init = await api.request('/v1/materials', {
+        method: 'POST', token,
+        body: { draftId: draft.id, revision: draft.revision, requestId: randomUUID(), name, size: bytes.length, digest: createHash('sha256').update(bytes).digest('hex') },
+      });
+      assert.equal(init.status, 201, JSON.stringify(init.data));
+      const put = await fetch(`${api.origin}/v1/materials/${init.data.material.id}/chunks`, {
+        method: 'PUT',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/octet-stream', 'x-material-offset': '0' },
+        body: bytes,
+      });
+      assert.equal(put.status, 200, await put.text());
+      return init.data.material.id;
+    };
+    const m1 = await uploadImg(pngBytes('#0'), 'shop1.png');
+    const m2 = await uploadImg(pngBytes('#1'), 'shop2.png');
+
+    const submitted = await api.request('/v1/agent/turns', {
+      method: 'POST', token,
+      body: { ...agentInput(draft, ''), materialIds: [m1, m2] },
+    });
+    assert.equal(submitted.status, 202, JSON.stringify(submitted.data));
+    const turn = await waitForAgent(api, token, submitted.data.turnId);
+    assert.equal(turn.status, 'completed', JSON.stringify(turn.events));
+
+    const endEvent = turn.events.find(event => event.kind === 'end');
+    assert.match(endEvent.payload.text, /本轮共整理 2 家（图 2 张）：宏伟\(福客多\)572车小孤山（图1 · 1样）、未命名客户（图2 · 1样 · 待补店名）。/);
+    assert.equal(endEvent.payload.roundReceipt.customerCount, 2);
+    assert.equal(endEvent.payload.roundReceipt.sourceHeader, '图 2 张');
+    assert.equal(endEvent.payload.roundReceipt.failedImageCount, 0);
+    assert.deepEqual(
+      endEvent.payload.roundReceipt.items.map(({ customer, unnamed, sourceText, added }) => ({ customer, unnamed, sourceText, added })),
+      [
+        { customer: '宏伟(福客多)572车小孤山', unnamed: false, sourceText: '图1', added: 1 },
+        { customer: '', unnamed: true, sourceText: '图2', added: 1 },
+      ],
+    );
+
+    // 清空本趟草稿后再导出错题，验证仍能基于 end.payload.roundReceipt 完整脱敏真实店名
+    const afterTurn = await read(api, token);
+    const cleared = await api.request(`/v1/drafts/${draft.id}/clear`, {
+      method: 'POST', token, body: { requestId: randomUUID(), revision: afterTurn.revision },
+    });
+    assert.equal(cleared.status, 200, JSON.stringify(cleared.data));
+
+    const { rows: [account] } = await db.owner.query('SELECT id FROM dispatch.accounts LIMIT 1');
+    const auth = adminAuth(adminToken);
+    const created = await fetch(`${api.origin}/admin/api/accounts/${account.id}/mistakes`, {
+      method: 'POST',
+      headers: { authorization: auth, origin: api.origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ turnId: submitted.data.turnId, category: '客户认错', expectedOutcome: '店名脱敏验证', includeCatalog: false }),
+    });
+    assert.equal(created.status, 200);
+    const mistake = await created.json();
+    const exported = await api.request(`/admin/api/accounts/${account.id}/mistakes/${submitted.data.turnId}/export`, { authorization: auth });
+    assert.equal(exported.status, 200);
+    for (const payload of [mistake.caseJson, exported.data]) {
+      const serialized = JSON.stringify(payload);
+      assert.equal(serialized.includes('宏伟(福客多)572车小孤山'), false, '脱敏导出不得泄露 roundReceipt 中的真实店名');
+      assert.match(payload.observed.assistantText, /本轮共整理 2 家（图 2 张）：门店甲\d+（图1 · 1样）/);
+    }
+  } finally {
+    await api.stop();
+  }
+});

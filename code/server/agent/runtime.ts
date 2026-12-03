@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
-import type { CustomerLink, PlanStep, Question, StepState } from '../../miniprogram/core/agent';
+import type { CustomerLink, PlanStep, Question, RoundReceiptItem, RoundReceiptSummary, StepState } from '../../miniprogram/core/agent';
 import { isObject, nullablePrice } from '../../miniprogram/core/orders';
 import { normalizeMemoryText, resolveCustomerMention, type CustomerDirectory } from '../../miniprogram/core/memory';
 import { spokenNumbers } from '../../miniprogram/core/spoken-numbers';
@@ -61,34 +61,58 @@ function diffAddedByCustomer(before: TripDraft, after: TripDraft): CustomerTouch
   return touched;
 }
 
-function formatRoundSources(imageIndexes: number[], fromText: boolean): string {
+function formatRoundSources(imageIndexes: number[], fromText: boolean, separator = '、'): string {
   const parts: string[] = [];
   if (imageIndexes.length) {
     const sorted = [...new Set(imageIndexes)].sort((a, b) => a - b);
     parts.push(`图${sorted.join('、')}`);
   }
   if (fromText) parts.push('文字');
-  return parts.join('、');
+  return parts.join(separator);
 }
 
-function formatRoundReceipt(entries: readonly RoundCustomerEntry[], imageCount: number, hasText: boolean,
-  textDraft: boolean, textModified: boolean, latestNames: ReadonlyMap<string, string>, failedImageCount = 0): string {
-  if (!entries.length) return '';
+function buildRoundReceipt(entries: readonly RoundCustomerEntry[], imageCount: number, hasText: boolean,
+  textDraft: boolean, textModified: boolean, latestNames: ReadonlyMap<string, string>, failedImageCount = 0):
+  { text: string; summary: RoundReceiptSummary } | null {
+  if (!entries.length) return null;
   const imageHead = failedImageCount > 0 ? `图 ${imageCount} 张（${failedImageCount} 张未识别）` : `图 ${imageCount} 张`;
   const sourceHeader = !hasText || !textDraft
     ? (failedImageCount > 0 ? `图 ${imageCount} 张，${failedImageCount} 张未识别` : `图 ${imageCount} 张`)
     : textModified
       ? `${imageHead} + 文字`
       : `${imageHead}，文字部分待确认`;
-  const items = entries.map(entry => {
+  const baseImageHeader = `图 ${imageCount} 张`;
+  const structuredSourceHeader = !hasText || !textDraft
+    ? baseImageHeader
+    : textModified
+      ? `${baseImageHeader} + 文字`
+      : `${baseImageHeader} · 文字待确认`;
+  const textItems: string[] = [];
+  const items: RoundReceiptItem[] = [];
+  for (const entry of entries) {
     const latest = latestNames.get(entry.customerId);
     const name = latest !== undefined ? latest : entry.customer;
     const unnamed = !name;
     const parts = [formatRoundSources(entry.imageIndexes, entry.fromText), `${entry.added}样`,
       ...(unnamed ? ['待补店名'] : [])];
-    return `${name || '未命名客户'}（${parts.join(' · ')}）`;
-  });
-  return `本轮共整理 ${entries.length} 家（${sourceHeader}）：${items.join('、')}`;
+    textItems.push(`${name || '未命名客户'}（${parts.join(' · ')}）`);
+    items.push({
+      customerId: entry.customerId,
+      customer: name,
+      unnamed,
+      sourceText: formatRoundSources(entry.imageIndexes, entry.fromText, ' + '),
+      added: entry.added,
+    });
+  }
+  return {
+    text: `本轮共整理 ${entries.length} 家（${sourceHeader}）：${textItems.join('、')}`,
+    summary: {
+      customerCount: entries.length,
+      sourceHeader: structuredSourceHeader,
+      failedImageCount,
+      items,
+    },
+  };
 }
 
 function recordRoundTouches(run: Run, touches: readonly CustomerTouch[],
@@ -624,10 +648,12 @@ export class AgentRuntime {
       }
       const isMultiOrMixed = input.materialIds.length >= 2
         || (input.materialIds.length >= 1 && Boolean(input.text.trim()));
-      const roundReceipt = isMultiOrMixed && run.roundCustomers.size > 0
-        ? formatRoundReceipt([...run.roundCustomers.values()], input.materialIds.length,
+      const builtReceipt = isMultiOrMixed && run.roundCustomers.size > 0
+        ? buildRoundReceipt([...run.roundCustomers.values()], input.materialIds.length,
           Boolean(input.text.trim()), intent.draft, textModifiedDraft, run.latestCustomerNames, failedImages.length)
-        : '';
+        : null;
+      const roundReceipt = builtReceipt?.text ?? '';
+      const roundReceiptData = builtReceipt?.summary;
       if (roundReceipt) run.lines.unshift(roundReceipt);
       if (intent.draft) {
         await begin('summary');
@@ -687,7 +713,7 @@ export class AgentRuntime {
             ? `第 ${skippedImageIndices.join('、')} 张图内容本趟已记过，第 ${failedIndicesText} 张图暂未识别成功，请重发失败图片。`
             : `第 ${failedIndicesText} 张图暂未识别成功，请重发失败图片。`)
         : '订单本没有变化。';
-      await this.store.finish(key, 'completed', [replyText, summary].filter(Boolean).join('\n'));
+      await this.store.finish(key, 'completed', [replyText, summary].filter(Boolean).join('\n'), undefined, roundReceiptData);
     } catch (error) {
       const code = signal.aborted ? 'agent_timeout' : error instanceof HttpError ? error.code : 'agent_failed';
       const message = signal.aborted ? '这轮处理超时，可以重试。' :

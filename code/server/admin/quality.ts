@@ -163,10 +163,11 @@ function namePattern(term: string) {
   return before + rendered + after;
 }
 
-async function caseRedactor(client: PoolClient, accountId: string, snapshot: Snapshot) {
+async function caseRedactor(client: PoolClient, accountId: string, snapshot: Snapshot, extraSource?: unknown) {
   const { customers, aliases } = await readDirectory(client, accountId);
   const names = new Set(customers.map(customer => customer.name.trim()).filter(Boolean));
   customerFields(snapshot, names);
+  if (extraSource !== undefined) customerFields(extraSource, names);
   const canonical = new Map([...names].map((name, index) => [name, `门店甲${index + 1}`]));
   const replacements = new Map(canonical);
   const aliasesByParty = new Map(customers.map(customer => [customer.id, canonical.get(customer.name.trim())]));
@@ -275,7 +276,11 @@ export function createMistake(pool: Pool, accountId: string, body: Input) {
     if (!turn) throw new HttpError(404, 'turn_not_found', '未找到这条消息');
     if (turn.status === 'running') throw new HttpError(409, 'turn_running', '这一轮仍在处理中，请结束后再记录错题');
     const snapshot = await readEvalCaseSnapshot(client, accountId, turnId, body.includeCatalog === true);
-    const sanitize = await caseRedactor(client, accountId, snapshot);
+    const { rows: [endEvent] } = await client.query<{ payload: unknown }>(
+      `SELECT payload FROM dispatch.agent_events
+       WHERE account_id = $1 AND turn_id = $2 AND kind = 'end' ORDER BY seq DESC LIMIT 1`,
+      [accountId, turnId]);
+    const sanitize = await caseRedactor(client, accountId, snapshot, endEvent?.payload);
     const { rows: [record] } = await client.query<Mistake>(`
       INSERT INTO dispatch.mistake_cases (account_id, turn_id, category, expected_outcome, note, case_json)
       VALUES ($1, $2, $3, $4, $5, $6) RETURNING ${mistakeColumns}

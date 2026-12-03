@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
 import { deliveryLines, deliverySummary } from '../../miniprogram/core/delivery-execution';
-import type { AgentEvent, AgentStatus, AgentTurn, DeliveryCardState, DeliveryProposal, DirectIntent } from '../../miniprogram/core/agent';
+import type { AgentEvent, AgentStatus, AgentTurn, DeliveryCardState, DeliveryProposal, DirectIntent, RoundReceiptSummary } from '../../miniprogram/core/agent';
 import { isObject } from '../../miniprogram/core/orders';
 import { textOrderLimit } from '../../miniprogram/core/text-order';
 import { latest, type TripDraft } from '../../miniprogram/core/trips';
@@ -134,7 +134,8 @@ async function turnsForDraft(client: PoolClient, account: string, draftId: strin
   return turns;
 }
 
-async function endTurn(client: PoolClient, key: TurnKey, status: Exclude<AgentStatus, 'running'>, text: string, errorCode?: string) {
+async function endTurn(client: PoolClient, key: TurnKey, status: Exclude<AgentStatus, 'running'>, text: string,
+  errorCode?: string, roundReceipt?: RoundReceiptSummary) {
   const turn = await getTurn(client, key.account, key.id, true);
   if (turn.status !== 'running') return;
   const changed = turn.endRevision !== turn.startRevision;
@@ -146,7 +147,10 @@ async function endTurn(client: PoolClient, key: TurnKey, status: Exclude<AgentSt
   const { rows: [timing] } = await client.query<{ elapsedMs: number }>(
     'SELECT greatest(0, round(extract(epoch FROM clock_timestamp() - created_at) * 1000))::float8 AS "elapsedMs" FROM dispatch.agent_turns WHERE account_id = $1 AND id = $2',
     [key.account, key.id]);
-  await event(client, key, 'end', { status, text: message, revision: turn.endRevision, errorCode, elapsedMs: timing.elapsedMs });
+  await event(client, key, 'end', {
+    status, text: message, revision: turn.endRevision, errorCode, elapsedMs: timing.elapsedMs,
+    ...(roundReceipt ? { roundReceipt } : {}),
+  });
 }
 
 export async function interruptAccountTurns(client: PoolClient, account: string, reason: string,
@@ -283,11 +287,12 @@ export class AgentStore {
     });
   }
 
-  finish(key: TurnKey, status: Exclude<AgentStatus, 'running'>, text: string, errorCode?: string) {
+  finish(key: TurnKey, status: Exclude<AgentStatus, 'running'>, text: string, errorCode?: string,
+    roundReceipt?: RoundReceiptSummary) {
     return transaction(this.pool, async client => {
       await setAccount(client, key.account);
       await requireActiveAccount(client, key.account);
-      await endTurn(client, key, status, text, errorCode);
+      await endTurn(client, key, status, text, errorCode, roundReceipt);
     });
   }
 

@@ -276,6 +276,109 @@ page {
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-card);
 }
+.round-receipt {
+  display: flex;
+  flex-direction: column;
+  gap: 12rpx;
+}
+.receipt-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12rpx;
+}
+.receipt-head-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10rpx;
+}
+.receipt-title {
+  color: var(--ink);
+  font-size: 32rpx;
+  font-weight: 700;
+  line-height: 1.35;
+}
+.receipt-source-pill {
+  flex: none;
+  padding: 4rpx 14rpx;
+  border-radius: 999rpx;
+  background: var(--canvas-sub);
+  color: var(--ink-2);
+  font-size: 24rpx;
+  line-height: 1.35;
+}
+.receipt-fail-pill {
+  flex: none;
+  padding: 4rpx 14rpx;
+  border-radius: 999rpx;
+  background: var(--warning-weak);
+  border: 1rpx solid var(--warning-line);
+  color: var(--warning);
+  font-size: 24rpx;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.receipt-list {
+  display: flex;
+  flex-direction: column;
+}
+.receipt-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16rpx;
+  padding: 12rpx 0;
+  border-top: 1rpx solid var(--hairline);
+}
+.receipt-shop {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8rpx;
+}
+.receipt-shop-name {
+  color: var(--ink);
+  font-size: 30rpx;
+  font-weight: 500;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.receipt-shop-name.is-unnamed {
+  color: var(--ink-2);
+}
+.receipt-unnamed-badge {
+  flex: none;
+  padding: 2rpx 10rpx;
+  border-radius: 999rpx;
+  background: var(--warning-weak);
+  border: 1rpx solid var(--warning-line);
+  color: var(--warning);
+  font-size: 22rpx;
+  font-weight: 500;
+  line-height: 1.35;
+}
+.receipt-meta {
+  flex: none;
+  color: var(--ink-2);
+  font-size: 26rpx;
+  line-height: 1.45;
+  text-align: right;
+  white-space: nowrap;
+}
+.delta-changes {
+  display: flex;
+  flex-direction: column;
+  gap: 12rpx;
+}
+.delta-changes.has-receipt-divider {
+  padding-top: 10rpx;
+  border-top: 1rpx solid var(--hairline);
+}
 .change-list { display: flex; flex-direction: column; gap: 6rpx; }
 .change-item { font-size: 30rpx; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
 .delta-state { font-size: 28rpx; line-height: 1.45; color: var(--ink-3); }

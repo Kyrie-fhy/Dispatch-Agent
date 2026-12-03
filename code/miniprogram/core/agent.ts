@@ -16,6 +16,19 @@ export type DeliveryProgress = { tripId: string; version: number; statusRevision
   shops: { sheetId: string; customer: string; locked: boolean; totalCents: number; pendingPrices: number }[] };
 export type CustomerLink = { draftCustomerId: string; spoken: string; customerId: string; canonicalName: string;
   matchedBy: 'canonical' | 'alias'; merged: boolean };
+export type RoundReceiptItem = {
+  customerId: string;
+  customer: string;
+  unnamed: boolean;
+  sourceText: string;
+  added: number;
+};
+export type RoundReceiptSummary = {
+  customerCount: number;
+  sourceHeader: string;
+  failedImageCount: number;
+  items: RoundReceiptItem[];
+};
 export type AgentEvent =
   | { seq: number; kind: 'progress'; payload: { text: string; done: boolean; step: number } }
   | { seq: number; kind: 'plan'; payload: { steps: PlanStep[] } }
@@ -27,7 +40,7 @@ export type AgentEvent =
   | { seq: number; kind: 'delivery_proposal'; payload: DeliveryProposal }
   | { seq: number; kind: 'delivery_applied'; payload: { status: DeliveryCardState } }
   | { seq: number; kind: 'customer_links'; payload: { links: CustomerLink[] } }
-  | { seq: number; kind: 'end'; payload: { status: AgentStatus; text: string; revision: number; elapsedMs?: number } };
+  | { seq: number; kind: 'end'; payload: { status: AgentStatus; text: string; revision: number; elapsedMs?: number; roundReceipt?: RoundReceiptSummary } };
 
 export interface AgentTurn {
   id: string;

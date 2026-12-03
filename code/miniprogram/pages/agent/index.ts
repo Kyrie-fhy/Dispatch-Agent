@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentStatus, AgentTurn, DeliveryCardState, DeliveryProgress, DeliveryProposal, DirectIntent, PlanStep, Question, StepState } from '../../core/agent';
+import type { AgentEvent, AgentStatus, AgentTurn, DeliveryCardState, DeliveryProgress, DeliveryProposal, DirectIntent, PlanStep, Question, RoundReceiptSummary, StepState } from '../../core/agent';
 import { resolveCustomerMention, type CustomerAlias, type CustomerMention, type DraftPriceSuggestion } from '../../core/memory';
 import { lineAmount, money, nullablePrice, validTextPrice, yuanToCents } from '../../core/orders';
 import type { ItemInput } from '../../core/orders';
@@ -232,6 +232,51 @@ function priceHintView(suggestion: DraftPriceSuggestion): PriceHint | null {
 const stepIcon: Record<StepState, string> = { pending: '○', running: '', done: '✓', needs_input: '！', failed: '✗', skipped: '–' };
 type StepView = PlanStep & { state: StepState; result?: string };
 
+type RoundReceiptRowView = {
+  key: string;
+  name: string;
+  unnamed: boolean;
+  metaText: string;
+};
+type RoundReceiptView = {
+  customerCount: number;
+  sourceHeader: string;
+  failedImageCount: number;
+  items: RoundReceiptRowView[];
+};
+
+function roundReceiptView(raw: unknown): RoundReceiptView | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const data = raw as Partial<RoundReceiptSummary>;
+  if (typeof data.customerCount !== 'number' || !Number.isFinite(data.customerCount) || data.customerCount <= 0) return null;
+  if (typeof data.sourceHeader !== 'string' || !Array.isArray(data.items) || !data.items.length) return null;
+  const items: RoundReceiptRowView[] = [];
+  for (let index = 0; index < data.items.length; index += 1) {
+    const entry = data.items[index];
+    if (!entry || typeof entry !== 'object') continue;
+    const customer = typeof entry.customer === 'string' ? entry.customer.trim() : '';
+    const unnamed = Boolean(entry.unnamed || !customer);
+    const sourceText = typeof entry.sourceText === 'string' ? entry.sourceText.trim() : '';
+    const added = typeof entry.added === 'number' && Number.isFinite(entry.added) ? entry.added : 0;
+    const metaText = [sourceText, added > 0 ? `${added} 样` : ''].filter(Boolean).join(' · ');
+    items.push({
+      key: `${typeof entry.customerId === 'string' && entry.customerId ? entry.customerId : 'shop'}-${index}`,
+      name: unnamed ? '未命名客户' : customer,
+      unnamed,
+      metaText,
+    });
+  }
+  if (!items.length) return null;
+  const failedImageCount = typeof data.failedImageCount === 'number' && Number.isFinite(data.failedImageCount) && data.failedImageCount > 0
+    ? data.failedImageCount : 0;
+  return {
+    customerCount: data.customerCount,
+    sourceHeader: data.sourceHeader.trim(),
+    failedImageCount,
+    items,
+  };
+}
+
 function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boolean, latestPreview: boolean, confirmedPreviewId: string,
   delivery: DeliveryProgress | null, draft: TripDraft | null, thumbs: Record<string, string>) {
   let plan: PlanStep[] = [];
@@ -336,13 +381,14 @@ function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boole
   const showChangeList = Boolean(changes.length) && turn.status !== 'running';
   // 7.4-fix-2：整理过程明细默认一律收起（无论是否已出单或条数多少），按需点击展开。
   const collapsibleChanges = Boolean(changes.length > 0);
+  const roundReceipt = !undone && turn.status !== 'running' ? roundReceiptView(end?.roundReceipt) : null;
   const materialIds = turn.materialIds ?? [];
   const pictureItems: PictureView[] = materialIds.map((id, index) =>
     ({ id, label: `图 ${index + 1}`, thumbPath: thumbs[id] ?? '' }));
   const modelUnavailable = turn.status === 'failed' && modelUnavailableCodes.includes(endCode);
   return { id: turn.id, text: turn.text, pictures: materialIds.length, materialIds, pictureItems, modelUnavailable,
     checklist, questions: questionViews, changes, undone, issued, links, showChoices,
-    status: turn.status, runningStepText, summaryText, showChangeList, collapsibleChanges,
+    status: turn.status, runningStepText, summaryText, roundReceipt, showChangeList, collapsibleChanges,
     reply: changes.length && isGenericUpdateReply(end?.text ?? '') ? '' : end?.text ?? '',
     elapsed: end?.elapsedMs === undefined ? '' : `用时 ${Math.max(1, Math.round(end.elapsedMs / 1000))} 秒`,
     canAnswer, showNameCard, showDeliveryFooter, allDelivered,

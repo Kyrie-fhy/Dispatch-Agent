@@ -23,6 +23,7 @@ import { TripStore } from './trips';
 import { readConfirmInput, readDeliveryEdit, readDeliveryInput, readNextInput, readOpeningInput, readPreviewInput, readReceiptInput,
   readCommand, readReviewInput, uuidPattern, validRevision, validSheetKey } from './request-input';
 import { HttpError } from './http-error';
+import { createHttpLogger, type HttpLogger } from './logger';
 import { configuredWechatLogin, readWechatSession, WechatLogin } from './wechat-login';
 import { isObject } from '../miniprogram/core/orders';
 import { materialChunkBytes } from '../miniprogram/core/materials';
@@ -435,6 +436,7 @@ type LocalServerOptions = {
   adminOrigins?: readonly string[];
   modelNames?: Partial<Record<keyof AdminRuntime['models'], string>>;
   costRates?: AdminRuntime['rates'];
+  httpLogger?: HttpLogger;
 };
 
 export async function startLocalServer(pool: Pool, port: number, wechat?: WechatLogin, textModel?: TextModel,
@@ -465,14 +467,19 @@ export async function startLocalServer(pool: Pool, port: number, wechat?: Wechat
   const textOrders = new TextOrders(pool, textModel, imageModel);
   const agent = new AgentRuntime(pool, trips, textOrders, agentModel, intentModel, deliveryModel);
   await agent.store.interrupt();
+  const httpLogger = options.httpLogger ?? createHttpLogger();
   const server = createServer({ requestTimeout: 15_000 }, (request, response) => businessSession.run({}, () => {
+    const reqLog = httpLogger.attach(request, response);
     void handle(pool, store, trips, delivery, ledger, amendments, materials, textOrders, agent, memory, catalog, request, response,
       wechat, speechModel, adminToken, voiceCorrector, adminRuntime).catch(error => {
-      if (response.destroyed) return;
       if (error instanceof HttpError) {
+        reqLog.setErrorCode(error.code);
+        if (response.destroyed || response.headersSent) return;
         sendJson(response, error.status, { error: error.code, message: error.message });
       } else {
-        console.error('本地请求处理失败', error instanceof Error ? error.name : '');
+        const canSend = !response.destroyed && !response.headersSent;
+        reqLog.recordUnhandledError(error, !canSend);
+        if (!canSend) return;
         sendJson(response, 500, { error: 'server_error', message: '服务暂时无法处理，请重试' });
       }
     });

@@ -3,7 +3,7 @@
   "metrics": {
     "tsFilesOver1000": 5,
     "tsFilesOver500": 16,
-    "emptyCatches": 8,
+    "emptyCatches": 0,
     "inlineWorkspaceRequests": 35,
     "distDirMaxKb": 1050
   },

@@ -193,13 +193,24 @@ export const adminShellScript = `
   };
   var initTheme = function () {
     var saved = 'auto';
-    try { if (window.localStorage) saved = window.localStorage.getItem('dispatchAdminTheme') || 'auto'; } catch (e) {}
+    try {
+      if (window.localStorage) saved = window.localStorage.getItem('dispatchAdminTheme') || 'auto';
+    } catch (e) {
+      /* 本地存储不可用时回退跟随系统外观 */
+      saved = 'auto';
+      void e;
+    }
     applyTheme(saved);
   };
   var cycleTheme = function () {
     var next = currentTheme === 'auto' ? 'dark' : currentTheme === 'dark' ? 'light' : 'auto';
     applyTheme(next);
-    try { if (window.localStorage) window.localStorage.setItem('dispatchAdminTheme', next); } catch (e) {}
+    try {
+      if (window.localStorage) window.localStorage.setItem('dispatchAdminTheme', next);
+    } catch (e) {
+      /* 本地存储不可用时仅保留当前会话外观 */
+      void e;
+    }
     toast('已切换外观为「' + themeLabels[next] + '」。', 'info');
   };
 
@@ -425,7 +436,10 @@ export const adminShellScript = `
       if (document.activeElement && root.contains && root.contains(document.activeElement) && document.activeElement.blur) {
         document.activeElement.blur();
       }
-    } catch (e) {}
+    } catch (e) {
+      /* 失焦失败不影响关闭弹窗 */
+      void e;
+    }
     if (immediate || !hasRaf || root.classList.contains('hidden')) {
       root.classList.remove('is-closing');
       root.classList.add('hidden');

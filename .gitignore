@@ -2,6 +2,7 @@
 node_modules/
 code/dist/
 code/server-dist/
+.cache/
 coverage/
 *.log
 .env

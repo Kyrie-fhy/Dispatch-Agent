@@ -5,6 +5,8 @@
     "strict": true,
     "rootDir": "code",
     "outDir": "code/server-dist",
+    "incremental": true,
+    "tsBuildInfoFile": ".cache/tsc/server.tsbuildinfo",
     "types": ["node"],
     "lib": ["ES2022"],
     "noEmitOnError": true,

@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
 import { disambiguateCatalogMatch, matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
 import { resolveCustomerMention } from '../miniprogram/core/memory';
-import { nullablePrice } from '../miniprogram/core/orders';
+import { ItemInput, nullablePrice } from '../miniprogram/core/orders';
 import { clipSourceTextExcerpt, CustomerDraft, emptyTrip, mergePendingConflicts, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';
 import { ActivationCodes } from './activation';
 import { isUngroundedUnitMismatch, loadCatalog } from './catalog';
@@ -33,6 +33,79 @@ export function reconcilePendingConflicts(customer: CustomerDraft, prior?: Custo
 
 const developmentAccounts = new Set(['a', 'b']);
 const sessionLifetimeSeconds = 60 * 60 * 8;
+const maxManualDiffChanges = 48;
+const manualDiffFields = ['customer', 'product', 'brand', 'specification', 'unit', 'quantity', 'price'] as const;
+
+type ManualDiffFieldChange = { field: typeof manualDiffFields[number]; before: string | null; after: string | null };
+type ManualDiffChange =
+  | { kind: 'edited'; lineId: string; draftCustomerId: string; customer: string; product: string;
+    fields: ManualDiffFieldChange[]; beforePriceSource?: string | null; afterPriceSource?: string | null }
+  | { kind: 'deleted'; lineId: string; draftCustomerId: string; customer: string; product: string; quantity: string; unit: string }
+  | { kind: 'added'; lineId: string; draftCustomerId: string; customer: string; product: string; quantity: string; unit: string; price: string | null };
+
+function clipDiffText(value: string, max = 80): string {
+  return Array.from(value).slice(0, max).join('')
+    .replace(/\0/g, '')
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+}
+
+export function diffDraftLines(beforeCustomers: readonly CustomerDraft[], afterCustomers: readonly CustomerDraft[]) {
+  type LineEntry = { customer: string; draftCustomerId: string; partyId: string | null | undefined; item: ItemInput };
+  const indexLines = (customers: readonly CustomerDraft[]) => {
+    const map = new Map<string, LineEntry>();
+    for (const customer of customers) {
+      for (const item of customer.items) {
+        if (!isPlaceholder(item)) map.set(item.id, { customer: customer.customer, draftCustomerId: customer.id, partyId: customer.partyId, item });
+      }
+    }
+    return map;
+  };
+  const beforeByLine = indexLines(beforeCustomers);
+  const afterByLine = indexLines(afterCustomers);
+  const changes: ManualDiffChange[] = [];
+  const editedFields = new Set<string>();
+  let editedCount = 0, deletedCount = 0, addedCount = 0, truncated = false;
+  const push = (change: ManualDiffChange) => { if (changes.length < maxManualDiffChanges) changes.push(change); else truncated = true; };
+  const fieldValue = (entry: LineEntry, field: typeof manualDiffFields[number]): string | null => {
+    if (field === 'price') return nullablePrice(entry.item.price);
+    const trimmed = (field === 'customer' ? entry.customer : entry.item[field]).trim();
+    return trimmed ? trimmed : null;
+  };
+  for (const [lineId, before] of beforeByLine) {
+    const after = afterByLine.get(lineId);
+    if (!after) {
+      deletedCount += 1;
+      push({ kind: 'deleted', lineId, draftCustomerId: before.draftCustomerId,
+        customer: clipDiffText(before.customer.trim()), product: clipDiffText(before.item.product.trim()),
+        quantity: clipDiffText(before.item.quantity.trim()), unit: clipDiffText(before.item.unit.trim()) });
+      continue;
+    }
+    const fields: ManualDiffFieldChange[] = [];
+    for (const field of manualDiffFields) {
+      const beforeVal = fieldValue(before, field), afterVal = fieldValue(after, field);
+      if (beforeVal !== afterVal) {
+        fields.push({ field, before: beforeVal === null ? null : clipDiffText(beforeVal), after: afterVal === null ? null : clipDiffText(afterVal) });
+      }
+    }
+    if (fields.length) {
+      editedCount += 1;
+      for (const entry of fields) editedFields.add(entry.field);
+      push({ kind: 'edited', lineId, draftCustomerId: after.draftCustomerId,
+        customer: clipDiffText(after.customer.trim()), product: clipDiffText(after.item.product.trim()),
+        fields, beforePriceSource: before.item.priceSource ?? null, afterPriceSource: after.item.priceSource ?? null });
+    }
+  }
+  for (const [lineId, after] of afterByLine) {
+    if (beforeByLine.has(lineId)) continue;
+    addedCount += 1;
+    const price = nullablePrice(after.item.price);
+    push({ kind: 'added', lineId, draftCustomerId: after.draftCustomerId,
+      customer: clipDiffText(after.customer.trim()), product: clipDiffText(after.item.product.trim()),
+      quantity: clipDiffText(after.item.quantity.trim()), unit: clipDiffText(after.item.unit.trim()),
+      price: price === null ? null : clipDiffText(price) });
+  }
+  return { editedCount, deletedCount, addedCount, editedFields: [...editedFields], truncated, changes };
+}
 
 function digest(value: string): Buffer {
   return createHash('sha256').update(value).digest();
@@ -300,6 +373,21 @@ export class DraftStore {
       const saved = workspaceDraft({ ...draft, customers, revision: current.revision + 1, currentTripId: current.currentTripId });
       await client.query(`UPDATE dispatch.workspaces SET draft_revision = $2, draft_customers = $3
         WHERE account_id = $1`, [accountId, saved.revision, JSON.stringify(saved.customers)]);
+      const diff = diffDraftLines(current.customers, saved.customers);
+      if (diff.changes.length) {
+        const { rows: [lastTurn] } = await client.query<{ id: string; end_revision: number }>(`
+          SELECT id, end_revision FROM dispatch.agent_turns
+          WHERE account_id = $1 AND draft_id = $2 AND status = 'completed' AND NOT undone
+          ORDER BY created_at DESC, id DESC LIMIT 1
+        `, [accountId, draft.id]);
+        await client.query(`INSERT INTO dispatch.agent_events (account_id, draft_id, turn_id, kind, payload)
+          VALUES ($1, $2, NULL, 'manual_diff', $3)`, [accountId, draft.id, JSON.stringify({
+          fromRevision: current.revision,
+          toRevision: saved.revision,
+          lastTurnId: lastTurn?.id ?? null,
+          ...diff,
+        })]);
+      }
       return saved;
     });
   }

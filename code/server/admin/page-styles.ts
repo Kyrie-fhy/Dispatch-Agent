@@ -885,6 +885,38 @@ export const adminStyles = `
   .voice-words { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 5px; }
   .tech-list { margin: 9px 0; }
   .tech-row { padding: 7px 9px; margin-bottom: 5px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper-2); }
+  .top-rules-box {
+    margin-top: 12px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--paper-2);
+    min-width: 0;
+  }
+  .top-rules-head {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; margin-bottom: 8px;
+  }
+  .rule-summary-bar {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; min-width: 0;
+  }
+  .rule-chip {
+    display: inline-flex; flex-wrap: wrap; align-items: center; gap: 5px; max-width: 100%;
+    padding: 4px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper);
+    color: var(--ink-2); font-size: 11px; line-height: 1.45; overflow-wrap: anywhere;
+  }
+  .rule-chip code { font-size: 11px; color: var(--ink); word-break: break-all; }
+  .manual-diff-box {
+    margin-top: 10px; padding: 11px 13px; border: 1px solid var(--amber-border); border-radius: 10px;
+    background: var(--amber-bg); color: var(--ink); min-width: 0;
+  }
+  .manual-diff-head {
+    display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; margin-bottom: 6px;
+  }
+  .manual-diff-head b { font-size: 13px; color: var(--amber-ink); }
+  .manual-diff-list {
+    margin: 0; padding-left: 0; list-style: none; display: flex; flex-direction: column; gap: 6px;
+  }
+  .diff-change-row {
+    font-size: 12px; line-height: 1.6; color: var(--ink-2); overflow-wrap: anywhere; word-break: break-word;
+  }
+  .diff-change-row b { color: var(--ink); }
+  .raw-extract-details { margin-top: 8px; padding-top: 8px; }
   .mistake-card {
     margin-bottom: 14px; padding: 16px 18px; border: 1px solid var(--line); border-radius: 14px;
     background: var(--paper); box-shadow: var(--shadow);

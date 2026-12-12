@@ -4428,3 +4428,301 @@ test('7.3-fix R2-P1 validates customer ownership against explicit image index in
   const haiyue = draft.customers.find(c => c.customer === '海悦居');
   assert.deepEqual(haiyue?.items.map(i => i.product), ['春卷', '汤圆'], 'R2-P1: 本轮仅1张图且附文含泛指时应照常放行');
 });
+
+test('7.2-1 image turns persist model.materialId and rawExtraction across applied, allSkipped and conflicts without leaking to client', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const png = await readFile(resolve(__dirname, '../fixtures/s7d-unpriced-order.png'));
+  let nextImageOutput;
+  const imageModel = async (_image, hooks) => {
+    hooks.trace({ tool: 'extract_image', model: 'fixture-vision', outcome: 'received_json',
+      promptVersion: 's7d-image-v4', elapsedMs: 18, inputTokens: 120, outputTokens: 32 });
+    return nextImageOutput();
+  };
+  const api = await start(db, undefined, undefined, imageModel);
+  const token = await login(api, 'a');
+  const { rows: [account] } = await db.admin.query("SELECT id FROM dispatch.accounts WHERE identity_subject = 'a'");
+
+  const catalog = new CatalogStore(db.admin);
+  const csv = [catalogCsvColumns, ['P1', '1', '冻品', '安井鱼豆腐500g', '安井', '鱼豆腐', '500g', '单规格', '箱',
+    '82.00', '在售', '已核实', '别名「鱼豆付」']].map(fields => fields.join(',')).join('\n');
+  await catalog.importCsv('dev:a', csv);
+
+  const uploadImage = async (draft, bytes) => {
+    const begun = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, bytes, randomUUID()) });
+    assert.equal(begun.status, 201, JSON.stringify(begun.data));
+    const materialId = begun.data.material.id;
+    const uploaded = await api.request(`/v1/materials/${materialId}/chunks`, { method: 'PUT', token, chunk: bytes, offset: 0 });
+    assert.equal(uploaded.status, 200, JSON.stringify(uploaded.data));
+    return materialId;
+  };
+
+  // 1. Applied image turn: alias rewritten by catalog in draft, rawExtraction keeps original alias & safely clips emoji at 80 chars
+  const longEmojiProduct = '冻'.repeat(79) + '😀多出来';
+  const expectedClippedProduct = '冻'.repeat(79) + '😀';
+  let draft = await read(api, token);
+  const materialId1 = await uploadImage(draft, png);
+  nextImageOutput = () => ({
+    operations: [
+      { action: 'add', customer: '王记餐饮', product: '鱼豆付', brand: '安井', specification: '500g', quantity: '2', unit: '箱', price: '85' },
+      { action: 'add', customer: '王记餐饮', product: longEmojiProduct, quantity: 1, unit: '袋', price: 38.5 },
+    ],
+    question: '',
+  });
+  const turn1 = await agentPost(api, token, 'turns', agentInput(draft, '', [materialId1]));
+  assert.equal(turn1.status, 202, JSON.stringify(turn1.data));
+  const done1 = await waitForAgent(api, token, turn1.data.turnId);
+  assert.equal(done1.status, 'completed', JSON.stringify(done1));
+  assert.equal(done1.events.some(event => event.kind === 'model' || event.kind === 'tool'), false,
+    '客户端轮询不得包含内部 model/tool 事件');
+
+  const after1 = await read(api, token);
+  assert.equal(after1.customers[0].items[0].product, '鱼豆腐', '草稿应完成货品库对齐改写');
+
+  const events1 = (await db.admin.query(
+    'SELECT kind, payload FROM dispatch.agent_events WHERE account_id = $1 AND turn_id = $2 ORDER BY seq',
+    [account.id, turn1.data.turnId])).rows;
+  const model1 = events1.find(event => event.kind === 'model' && event.payload.tool === 'extract_image')?.payload;
+  assert.ok(model1, JSON.stringify(events1));
+  assert.equal(model1.materialId, materialId1);
+  assert.equal(model1.model, 'fixture-vision');
+
+  const tool1 = events1.find(event => event.kind === 'tool' && event.payload.name === 'import_image')?.payload;
+  assert.ok(tool1, JSON.stringify(events1));
+  assert.equal(tool1.result.outcome, 'applied');
+  assert.equal(tool1.result.rawExtraction.operationCount, 2);
+  assert.equal(tool1.result.rawExtraction.truncated, false);
+  assert.equal(tool1.result.rawExtraction.operations[0].product, '鱼豆付', 'rawExtraction 应保留查表前原始品名');
+  assert.equal(tool1.result.rawExtraction.operations[0].price, '85');
+  assert.equal(tool1.result.rawExtraction.operations[1].product, expectedClippedProduct, '80 字符边界 emoji 须安全截断');
+  assert.equal(tool1.result.rawExtraction.operations[1].quantity, '1', '7.4-1 数值 quantity 须在 rawExtraction 保留');
+  assert.equal(tool1.result.rawExtraction.operations[1].price, '38.5', '7.4-1 数值 price 须在 rawExtraction 保留');
+
+  // 2. allSkipped image turn: exact duplicate still persists rawExtraction
+  draft = after1;
+  const materialId2 = await uploadImage(draft, Buffer.concat([png, Buffer.from([1])]));
+  nextImageOutput = () => ({
+    operations: [
+      { action: 'add', customer: '王记餐饮', product: '鱼豆腐', brand: '安井', specification: '500g', quantity: '2', unit: '箱' },
+    ],
+    question: '',
+  });
+  const turn2 = await agentPost(api, token, 'turns', agentInput(draft, '', [materialId2]));
+  assert.equal(turn2.status, 202, JSON.stringify(turn2.data));
+  const done2 = await waitForAgent(api, token, turn2.data.turnId);
+  assert.equal(done2.status, 'completed', JSON.stringify(done2));
+  assert.equal(done2.events.some(event => event.kind === 'model' || event.kind === 'tool'), false);
+  const events2 = (await db.admin.query(
+    'SELECT kind, payload FROM dispatch.agent_events WHERE account_id = $1 AND turn_id = $2 ORDER BY seq',
+    [account.id, turn2.data.turnId])).rows;
+  assert.equal(events2.find(e => e.kind === 'model' && e.payload.tool === 'extract_image')?.payload.materialId, materialId2);
+  const tool2 = events2.find(e => e.kind === 'tool' && e.payload.name === 'import_image')?.payload;
+  assert.equal(tool2.result.outcome, 'skipped');
+  assert.equal(tool2.result.rawExtraction.operationCount, 1);
+  assert.equal(tool2.result.rawExtraction.operations[0].product, '鱼豆腐');
+
+  // 3. conflicts image turn: different quantity conflict still persists rawExtraction
+  draft = await read(api, token);
+  const materialId3 = await uploadImage(draft, Buffer.concat([png, Buffer.from([2])]));
+  nextImageOutput = () => ({
+    operations: [
+      { action: 'add', customer: '王记餐饮', product: '鱼豆腐', brand: '安井', specification: '500g', quantity: '5', unit: '箱' },
+    ],
+    question: '',
+  });
+  const turn3 = await agentPost(api, token, 'turns', agentInput(draft, '', [materialId3]));
+  assert.equal(turn3.status, 202, JSON.stringify(turn3.data));
+  const done3 = await waitForAgent(api, token, turn3.data.turnId);
+  assert.equal(done3.status, 'completed', JSON.stringify(done3));
+  assert.equal(done3.events.some(event => event.kind === 'model' || event.kind === 'tool'), false);
+  const events3 = (await db.admin.query(
+    'SELECT kind, payload FROM dispatch.agent_events WHERE account_id = $1 AND turn_id = $2 ORDER BY seq',
+    [account.id, turn3.data.turnId])).rows;
+  const tool3 = events3.find(e => e.kind === 'tool' && e.payload.name === 'import_image')?.payload;
+  assert.equal(tool3.result.outcome, 'applied');
+  assert.equal(tool3.result.added, 0);
+  assert.equal(tool3.result.conflicts, 1);
+  assert.equal(tool3.result.rawExtraction.operationCount, 1);
+  assert.equal(tool3.result.rawExtraction.operations[0].quantity, '5');
+
+  // 4. repeated conflict image turn: already tracked in pendingConflicts -> outcome='issues' still persists rawExtraction
+  draft = await read(api, token);
+  const materialId4 = await uploadImage(draft, Buffer.concat([png, Buffer.from([3])]));
+  nextImageOutput = () => ({
+    operations: [
+      { action: 'add', customer: '王记餐饮', product: '鱼豆腐', brand: '安井', specification: '500g', quantity: '5', unit: '箱' },
+    ],
+    question: '',
+  });
+  const turn4 = await agentPost(api, token, 'turns', agentInput(draft, '', [materialId4]));
+  assert.equal(turn4.status, 202, JSON.stringify(turn4.data));
+  const done4 = await waitForAgent(api, token, turn4.data.turnId);
+  assert.equal(done4.status, 'completed', JSON.stringify(done4));
+  const events4 = (await db.admin.query(
+    'SELECT kind, payload FROM dispatch.agent_events WHERE account_id = $1 AND turn_id = $2 ORDER BY seq',
+    [account.id, turn4.data.turnId])).rows;
+  const tool4 = events4.find(e => e.kind === 'tool' && e.payload.name === 'import_image')?.payload;
+  assert.equal(tool4.result.outcome, 'issues');
+  assert.equal(tool4.result.conflicts, 1);
+  assert.equal(tool4.result.rawExtraction.operationCount, 1);
+  assert.equal(tool4.result.rawExtraction.operations[0].quantity, '5');
+});
+
+test('7.2-2 DraftStore.save records manual_diff only on real edits, deduplicates idempotent replays and hides it from client', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const api = await start(db, undefined, undefined, undefined, undefined,
+    async () => makeToolReply(['edit_draft', { operations: [
+      { action: 'add', customer: '王记餐饮', product: '鱼豆腐', quantity: '2', unit: '箱' },
+      { action: 'add', customer: '王记餐饮', product: '虾滑', quantity: '3', unit: '袋' },
+      { action: 'add', customer: '王记餐饮', product: '春卷', quantity: '1', unit: '箱' },
+    ] }]),
+    async () => ({ draft: true, preview: false, query: false, answering: false }));
+  const token = await login(api, 'a');
+  const { rows: [account] } = await db.admin.query("SELECT id FROM dispatch.accounts WHERE identity_subject = 'a'");
+
+  let draft = await read(api, token);
+  const aiTurn = await agentPost(api, token, 'turns', agentInput(draft, '王记餐饮两箱鱼豆腐三袋虾滑一箱春卷'));
+  assert.equal(aiTurn.status, 202, JSON.stringify(aiTurn.data));
+  const aiDone = await waitForAgent(api, token, aiTurn.data.turnId);
+  assert.equal(aiDone.status, 'completed');
+
+  const readManualDiffs = async () => (await db.admin.query(
+    "SELECT seq, turn_id, payload FROM dispatch.agent_events WHERE account_id = $1 AND kind = 'manual_diff' ORDER BY seq",
+    [account.id])).rows;
+  assert.equal((await readManualDiffs()).length, 0);
+
+  // 场景 1 & 3：改 1 行品名、删 1 行、手动补 1 行，且同一 requestId 幂等重放只写 1 条 manual_diff
+  draft = await read(api, token);
+  const customer = draft.customers[0];
+  assert.equal(customer.items.length, 3);
+  const [line1, line2] = customer.items;
+  const manualAddedId = randomUUID();
+  const editRequestId = randomUUID();
+  const editBody = {
+    requestId: editRequestId,
+    revision: draft.revision,
+    customers: [{
+      ...customer,
+      items: [
+        { ...line1, product: '安井鱼豆腐' },
+        { ...line2 },
+        { id: manualAddedId, product: '手打牛肉丸', brand: '', specification: '500g', unit: '袋', quantity: '4', price: '35' },
+      ],
+    }],
+  };
+  const saved1 = await api.request(`/v1/drafts/${draft.id}`, { method: 'PUT', token, body: editBody });
+  assert.equal(saved1.status, 200, JSON.stringify(saved1.data));
+  const replayed = await api.request(`/v1/drafts/${draft.id}`, { method: 'PUT', token, body: editBody });
+  assert.equal(replayed.status, 200, JSON.stringify(replayed.data));
+
+  let diffs = await readManualDiffs();
+  assert.equal(diffs.length, 1, '同 requestId 幂等重放不得重复写 manual_diff');
+  assert.equal(diffs[0].turn_id, null);
+  assert.equal(diffs[0].payload.fromRevision, draft.revision);
+  assert.equal(diffs[0].payload.toRevision, saved1.data.draft.revision);
+  assert.equal(diffs[0].payload.lastTurnId, aiTurn.data.turnId);
+  assert.equal(diffs[0].payload.editedCount, 1);
+  assert.equal(diffs[0].payload.deletedCount, 1);
+  assert.equal(diffs[0].payload.addedCount, 1);
+  assert.deepEqual(diffs[0].payload.editedFields, ['product']);
+  assert.equal(diffs[0].payload.truncated, false);
+  const editedChange = diffs[0].payload.changes.find(c => c.kind === 'edited');
+  assert.deepEqual(editedChange.fields, [{ field: 'product', before: '鱼豆腐', after: '安井鱼豆腐' }]);
+  assert.equal(diffs[0].payload.changes.find(c => c.kind === 'deleted')?.product, '春卷');
+  assert.equal(diffs[0].payload.changes.find(c => c.kind === 'added')?.lineId, manualAddedId);
+
+  // 场景 2：无实质字段变化的保存（重复保存相同内容 + 增删占位空行）不写噪音 manual_diff
+  draft = saved1.data.draft;
+  const noopSave = await api.request(`/v1/drafts/${draft.id}`, {
+    method: 'PUT', token,
+    body: {
+      requestId: randomUUID(), revision: draft.revision,
+      customers: [{
+        ...draft.customers[0],
+        items: [
+          ...draft.customers[0].items,
+          { id: randomUUID(), product: '', brand: '', specification: '', unit: '箱', quantity: '', price: null },
+        ],
+      }],
+    },
+  });
+  assert.equal(noopSave.status, 200, JSON.stringify(noopSave.data));
+  diffs = await readManualDiffs();
+  assert.equal(diffs.length, 1, '仅增删占位空行或无实质变更不得写入 manual_diff');
+
+  // 场景 4：仅把 price: null 补填为 82 记入 edited（仅含 price 字段）
+  draft = noopSave.data.draft;
+  const priceFill = await api.request(`/v1/drafts/${draft.id}`, {
+    method: 'PUT', token,
+    body: {
+      requestId: randomUUID(), revision: draft.revision,
+      customers: [{
+        ...draft.customers[0],
+        items: draft.customers[0].items.map(item => item.id === line2.id ? { ...item, price: '82' } : item),
+      }],
+    },
+  });
+  assert.equal(priceFill.status, 200, JSON.stringify(priceFill.data));
+  diffs = await readManualDiffs();
+  assert.equal(diffs.length, 2);
+  assert.equal(diffs[1].payload.editedCount, 1);
+  assert.deepEqual(diffs[1].payload.editedFields, ['price']);
+  assert.deepEqual(diffs[1].payload.changes[0].fields, [{ field: 'price', before: null, after: '82' }]);
+
+  // 客户端不可见守卫
+  const conv = await api.request('/v1/agent/conversation', { token });
+  assert.equal(conv.status, 200);
+  assert.equal(JSON.stringify(conv.data).includes('manual_diff'), false);
+  const polled = await api.request(`/v1/agent/turns/${aiTurn.data.turnId}/events?after=0`, { token });
+  assert.equal(polled.status, 200);
+  assert.equal(JSON.stringify(polled.data).includes('manual_diff'), false);
+});
+
+test('7.2-1/7.2-2 offline: summarizeRawImageExtraction and diffDraftLines handle numeric fields, UTF-16/NUL safety, and bounds', () => {
+  const { summarizeRawImageExtraction } = require('../../code/server-dist/server/agent/runtime');
+  const { diffDraftLines } = require('../../code/server-dist/server/drafts');
+
+  assert.equal(summarizeRawImageExtraction(null), undefined);
+  assert.equal(summarizeRawImageExtraction({}), undefined);
+  const longEmoji = '冻'.repeat(79) + '😀多出来';
+  const raw = summarizeRawImageExtraction({
+    question: '请确认\0' + '问'.repeat(210),
+    operations: [
+      { customer: '王记', product: longEmoji, quantity: 3, price: 82.5, unit: '箱' },
+      { product: '坏数\0品', quantity: NaN, price: Infinity },
+      ...Array.from({ length: 65 }, (_, i) => ({ product: `货品${i + 1}`, quantity: '1', unit: '袋' })),
+    ],
+  });
+  assert.equal(raw.operationCount, 67);
+  assert.equal(raw.truncated, true);
+  assert.equal(raw.operations.length, 64);
+  assert.equal(raw.operations[0].product, '冻'.repeat(79) + '😀');
+  assert.equal(raw.operations[0].quantity, '3');
+  assert.equal(raw.operations[0].price, '82.5');
+  assert.equal(raw.operations[1].product, '坏数品');
+  assert.equal(raw.operations[1].quantity, undefined);
+  assert.equal(raw.operations[1].price, undefined);
+  assert.equal(raw.question.includes('\0'), false);
+  assert.equal(Array.from(raw.question).length, 199);
+
+  const lineA = { id: 'l1', product: '鱼豆腐', brand: '', specification: '', unit: '箱', quantity: '2', price: null, priceSource: null };
+  const lineB = { id: 'l2', product: '春卷', brand: '', specification: '', unit: '箱', quantity: '1', price: '45', priceSource: 'catalog' };
+  const placeholder = { id: 'l-empty', product: '', brand: '', specification: '', unit: '箱', quantity: '', price: null };
+  const before = [{ id: 'c1', customer: '王记', items: [lineA, lineB] }];
+  const noopAfter = [{ id: 'c1', customer: '王记', items: [lineA, lineB, placeholder] }];
+  assert.equal(diffDraftLines(before, noopAfter).changes.length, 0);
+
+  const after = [{
+    id: 'c1', customer: '王记',
+    items: [
+      { ...lineA, product: longEmoji, price: '82', priceSource: 'manual' },
+      { id: 'l3', product: '虾滑\0测试', brand: '', specification: '', unit: '袋', quantity: '4', price: '30' },
+    ],
+  }];
+  const diff = diffDraftLines(before, after);
+  assert.equal(diff.editedCount, 1);
+  assert.equal(diff.deletedCount, 1);
+  assert.equal(diff.addedCount, 1);
+  assert.deepEqual(diff.editedFields, ['product', 'price']);
+  assert.equal(diff.changes.find(c => c.kind === 'edited').fields[0].after, '冻'.repeat(79) + '😀');
+  assert.equal(diff.changes.find(c => c.kind === 'added').product, '虾滑测试');
+});

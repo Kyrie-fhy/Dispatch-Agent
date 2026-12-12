@@ -24,6 +24,17 @@ export const adminDataScript = `
   var accountPath = function (accountId, suffix) {
     return '/accounts/' + encodeURIComponent(accountId) + (suffix || '');
   };
+  var refreshAccountsSidebar = function () {
+    return App.loadAccounts().catch(function (error) {
+      if (error && error.status === 401) return;
+      if (typeof console !== 'undefined' && console.warn) {
+        console.warn('[admin] 刷新侧栏配送员统计失败', error && error.message ? error.message : '');
+      }
+      if (state.token) {
+        toast('操作已保存，但侧栏汇总角标刷新失败，可点顶部「刷新」同步。', 'info');
+      }
+    });
+  };
   var badge = function (label, tone) {
     return '<span class="badge ' + (tone || 'neutral') + '">' + esc(label) + '</span>';
   };
@@ -538,7 +549,7 @@ export const adminDataScript = `
         }
         return request(path, { method: method, body: body }).then(function (saved) {
           toast(editing ? '这条规格已保存。' : '新货品已保存。', 'success');
-          App.loadAccounts().catch(function () {});
+          refreshAccountsSidebar();
           if (state.accountId !== targetAccountId) return;
           var focusId = editing ? variant.variantId : (saved && saved.item && saved.item.variantId);
           return refreshCatalogInPlace(targetAccountId, focusId);
@@ -588,7 +599,7 @@ export const adminDataScript = `
       body: { priceCents: variant.priceCents, status: next, expectedRevision: num(catalogView.data.catalogRevision) }
     }).then(function () {
       toast(next === 'active' ? '已重新上架。' : '已快速下架。', 'success');
-      App.loadAccounts().catch(function () {});
+      refreshAccountsSidebar();
       if (state.accountId !== targetAccountId) return;
       return refreshCatalogInPlace(targetAccountId, variant.variantId).catch(function () {
         if (trigger && trigger.isConnected) { trigger.disabled = false; trigger.textContent = origLabel; }
@@ -702,7 +713,7 @@ export const adminDataScript = `
           body: { csv: catalogView.csv.text, previewToken: preview.previewToken, requestId: requestId }
         }).then(function () {
           toast('CSV 已增量导入，货品库已更新。', 'success');
-          App.loadAccounts().catch(function () {});
+          refreshAccountsSidebar();
           if (state.accountId !== targetAccountId) return;
           return loadCatalogView(targetAccountId);
         }, function (error) {
@@ -1301,7 +1312,7 @@ export const adminDataScript = `
           }
         }).then(function () {
           toast('已记入错题本，可在错题本里继续处理。', 'success');
-          App.loadAccounts().catch(function () {});
+          refreshAccountsSidebar();
           if (state.accountId !== targetAccountId) return;
           return loadQuality(targetAccountId);
         });
@@ -1418,7 +1429,7 @@ export const adminDataScript = `
       method: 'PATCH', body: body
     }).then(function () {
       toast(message, 'success');
-      App.loadAccounts().catch(function () {});
+      refreshAccountsSidebar();
       if (!isCurrent('mistakes', targetAccountId)) return;
       var runRefresh = function () {
         if (!isCurrent('mistakes', targetAccountId)) return;

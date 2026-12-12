@@ -971,12 +971,72 @@ export const adminDataScript = `
 
   var qualityView = {
     filter: 'attention', days: '7', highlightTurnId: '', scopeId: '',
-    turns: null, fallbackTried: false
+    turns: null, summary: null, fallbackTried: false
   };
   var qualityFilters = [
     ['attention', '需关注'], ['failed', '出错/中断'], ['unpriced', '没配上价'],
-    ['question', '有追问/选款'], ['undone', '被撤回'], ['all', '全部回合']
+    ['question', '有追问/选款'], ['undone', '被撤回'], ['manual_edited', '有人工改单'], ['all', '全部回合']
   ];
+  var diffFieldLabels = {
+    customer: '客户', product: '品名', brand: '品牌', specification: '规格',
+    unit: '单位', quantity: '数量', price: '单价'
+  };
+  var topRulesBarHtml = function (rules) {
+    if (!Array.isArray(rules) || !rules.length) return '';
+    var decisionMeta = {
+      block: { label: '拦截', tone: 'bad' },
+      confirm: { label: '待确认', tone: 'warn' },
+      modify: { label: '已修正', tone: 'info' }
+    };
+    return '<div class="rule-summary-bar">' + rules.map(function (rule) {
+      var meta = Object.prototype.hasOwnProperty.call(decisionMeta, rule.decision)
+        ? decisionMeta[rule.decision] : { label: str(rule.decision || '规则'), tone: 'neutral' };
+      return '<span class="rule-chip">' + badge(meta.label, meta.tone) +
+        ' <code class="mono">' + esc(rule.ruleId) + '</code> <b class="num">× ' + num(rule.count) + '</b></span>';
+    }).join('') + '</div>';
+  };
+  var manualDiffsHtml = function (turn) {
+    var diffs = Array.isArray(turn.manualDiffs) ? turn.manualDiffs : [];
+    if (!diffs.length) return '';
+    var allChanges = [];
+    diffs.forEach(function (diff) {
+      if (diff && Array.isArray(diff.changes)) {
+        diff.changes.forEach(function (change) {
+          if (change && typeof change === 'object') allChanges.push(change);
+        });
+      }
+    });
+    if (!allChanges.length) return '';
+    var rows = allChanges.slice(0, 10).map(function (change) {
+      var prefix = [change.customer, change.product].filter(Boolean).map(esc).join(' · ');
+      if (change.kind === 'edited') {
+        var fieldText = (Array.isArray(change.fields) ? change.fields : []).map(function (item) {
+          var label = Object.prototype.hasOwnProperty.call(diffFieldLabels, item.field)
+            ? diffFieldLabels[item.field] : str(item.field || '字段');
+          var before = item.before === null || item.before === undefined || item.before === '' ? '空' : str(item.before);
+          var after = item.after === null || item.after === undefined || item.after === '' ? '空' : str(item.after);
+          return esc(label) + '：' + esc(before) + ' → ' + esc(after);
+        }).join('；');
+        return '<li class="diff-change-row">' + badge('改字段', 'warn') +
+          (prefix ? ' <b>' + prefix + '</b> ' : ' ') + '<span>' + (fieldText || '字段有变动') + '</span></li>';
+      }
+      if (change.kind === 'deleted') {
+        var delQty = [change.quantity, change.unit].filter(Boolean).join(' ');
+        return '<li class="diff-change-row">' + badge('删行', 'bad') +
+          (prefix ? ' <b>' + prefix + '</b>' : '') + (delQty ? ' <span class="mono">' + esc(delQty) + '</span>' : '') + '</li>';
+      }
+      var addQty = [change.quantity, change.unit].filter(Boolean).join(' ');
+      var addPrice = change.price ? ' · ¥' + esc(change.price) : '';
+      return '<li class="diff-change-row">' + badge('补行', 'info') +
+        (prefix ? ' <b>' + prefix + '</b>' : '') + (addQty ? ' <span class="mono">' + esc(addQty) + '</span>' : '') +
+        addPrice + '</li>';
+    }).join('');
+    var more = allChanges.length > 10
+      ? '<p class="field-hint">仅展示前 10 条变动，共 ' + allChanges.length + ' 条人工修正。</p>' : '';
+    return '<div class="manual-diff-box"><div class="manual-diff-head"><b>配送员后续手动修正对照</b>' +
+      '<span class="line-sub">共 ' + diffs.length + ' 次保存 · ' + allChanges.length + ' 条明细变动</span></div>' +
+      '<ul class="manual-diff-list">' + rows + '</ul>' + more + '</div>';
+  };
   var eventOfKinds = function (turn, kinds) {
     var events = turn.events || [];
     return events.filter(function (event) { return kinds.indexOf(event.kind) >= 0; });
@@ -1060,6 +1120,39 @@ export const adminDataScript = `
     });
     return lines.filter(Boolean).slice(0, 20);
   };
+  var rawExtractionHtml = function (turn) {
+    var blocks = [];
+    (turn.events || []).forEach(function (event) {
+      if (event.kind !== 'tool' || !event.payload || event.payload.name !== 'import_image') return;
+      var raw = event.payload.result && event.payload.result.rawExtraction;
+      if (!raw || !Array.isArray(raw.operations) || !raw.operations.length) return;
+      var materialId = event.payload.arguments && event.payload.arguments.materialId;
+      blocks.push({ raw: raw, materialId: materialId });
+    });
+    if (!blocks.length) return '';
+    var multi = blocks.length > 1;
+    return blocks.map(function (entry) {
+      var raw = entry.raw;
+      var total = num(raw.operationCount) || raw.operations.length;
+      var idSuffix = multi && entry.materialId ? ' · 图片 #' + String(entry.materialId).slice(0, 8) : '';
+      var rows = raw.operations.map(function (op) {
+        if (!op || typeof op !== 'object') return '';
+        var parts = [];
+        if (op.customer) parts.push('<b>' + esc(op.customer) + '</b>');
+        var itemText = [op.brand, op.product, op.specification].filter(Boolean).join(' ');
+        if (itemText) parts.push(esc(itemText));
+        var qtyUnit = [op.quantity, op.unit].filter(Boolean).join(' ');
+        if (qtyUnit) parts.push('<span class="mono">' + esc(qtyUnit) + '</span>');
+        if (op.price) parts.push('<span class="muted">原图价 ' + esc(op.price) + '</span>');
+        return '<li>' + (parts.join(' · ') || '<span class="muted">（空行）</span>') + '</li>';
+      }).join('');
+      var question = raw.question ? '<p class="field-hint">模型疑问：' + esc(raw.question) + '</p>' : '';
+      var note = raw.truncated ? '<p class="field-hint">原始识别超过 64 行，仅保留前 64 行摘要。</p>' : '';
+      return '<details class="soft-details raw-extract-details"><summary>原图识出 ' + total +
+        ' 行（查表前原始结果' + esc(idSuffix) + '） ▸</summary>' + question +
+        '<ul class="timeline-list">' + rows + '</ul>' + note + '</details>';
+    }).join('');
+  };
   var guardrailHtml = function (turn) {
     var lines = [];
     var decisions = [];
@@ -1101,6 +1194,7 @@ export const adminDataScript = `
       html += notice('这一轮有明细没配上价：AI 会留空等你补价，不会把价格算成 ¥0.00。', true);
     }
     if (!html) html = '<p class="muted">这一轮没有需要留空或选款的货品，草稿按正常护栏通过。</p>';
+    html += rawExtractionHtml(turn);
     return html;
   };
   var techDetailsHtml = function (turn) {
@@ -1109,8 +1203,10 @@ export const adminDataScript = `
       var payload = event.payload || {};
       var toolCalls = Array.isArray(payload.toolCalls) ? payload.toolCalls : [];
       var attempt = num(payload.attempt);
+      var materialTag = payload.materialId ? ' · ' + esc('图片 #' + String(payload.materialId).slice(0, 8)) : '';
       return '<div class="tech-row"><b>' + esc(payload.model || '模型调用') + '</b>' +
         '<span class="line-sub">' + esc(payload.promptVersion || '—') + ' · ' + esc(payload.outcome || '—') +
+        materialTag +
         (attempt > 1 ? ' · ' + esc('第 ' + attempt + ' 次尝试') : '') +
         ' · 耗时 ' + num(payload.elapsedMs) + 'ms · 输入 ' + num(payload.inputTokens) + ' Token · 输出 ' +
         num(payload.outputTokens) + ' Token</span>' +
@@ -1158,6 +1254,7 @@ export const adminDataScript = `
       '<div class="quality-head"><div class="quality-meta"><span class="cell-main">' + esc(fmtTime(turn.createdAt)) +
       '</span><span class="line-sub">耗时 ' + esc(turnElapsed(turn)) + '</span></div>' +
       '<div class="quality-badges">' + badge(outcome.label, outcome.tone) +
+      (turn.manualEdited ? badge('有人工改单', 'warn') : '') +
       (turn.mistakeStatus ? badge(turn.mistakeStatus === 'open' ? '错题待修复' : '错题已修复', 'neutral') : '') +
       '</div><div class="row-actions">' +
       (turn.mistakeStatus
@@ -1193,11 +1290,13 @@ export const adminDataScript = `
       }).join('') + '</ul>' : '<p class="muted">这一轮没有新增或修改明细。</p>') + '</div></div>' +
       '<div class="timeline-step"><span class="timeline-dot">4</span><div class="timeline-body"><b>④ 查库/护栏结果</b>' +
       guardrailHtml(turn) + '</div></div></div>';
+    html += manualDiffsHtml(turn);
     html += techDetailsHtml(turn) + '</article>';
     return html;
   };
   var renderQuality = function (accountId, turns) {
     if (!isCurrent('quality', accountId)) return;
+    var topRules = qualityView.summary && Array.isArray(qualityView.summary.topRules) ? qualityView.summary.topRules : [];
     var html = pageHead('对话质检', '用 4 步人话因果故事查看 AI 每轮做了什么，技术日志统一折叠。', badge('只读排障', 'info'));
     html += '<section class="card"><div class="card-head"><div><h2>筛选要看的回合</h2>' +
       '<p>默认只显示需关注的回合；点「全部回合」可以回看所有记录。</p></div></div>' +
@@ -1209,6 +1308,7 @@ export const adminDataScript = `
       '>近 7 天</option><option value="30"' + (qualityView.days === '30' ? ' selected' : '') +
       '>近 30 天</option><option value="all"' + (qualityView.days === 'all' ? ' selected' : '') +
       '>全部</option></select></div>' +
+      topRulesBarHtml(topRules) +
       (qualityView.scopeId ? notice('已从所属趟次带入定位，会优先高亮你点的那一轮。') : '') +
       (qualityView.highlightTurnId && !turns.some(function (turn) { return turn.id === qualityView.highlightTurnId; })
         ? notice('当前筛选里没有找到要定位的那一轮，已自动切到「全部回合 / 全部时间」兜底查找。', true) : '') +
@@ -1242,6 +1342,7 @@ export const adminDataScript = `
       if (!isCurrent('quality', account.id)) return;
       var turns = data && Array.isArray(data.turns) ? data.turns : [];
       qualityView.turns = turns;
+      qualityView.summary = data && data.summary ? data.summary : { topRules: [] };
       var found = !qualityView.highlightTurnId || turns.some(function (turn) {
         return turn.id === qualityView.highlightTurnId;
       });
@@ -1264,6 +1365,7 @@ export const adminDataScript = `
       qualityView.days = '7';
       qualityView.highlightTurnId = filter.highlightTurnId || '';
       qualityView.scopeId = filter.scopeId || '';
+      qualityView.summary = null;
       qualityView.fallbackTried = false;
       loadQuality(state.accountId);
     }

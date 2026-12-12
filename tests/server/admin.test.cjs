@@ -1206,3 +1206,623 @@ test('7.4-fix-3 writes structured roundReceipt alongside legacy end.payload.text
     await api.stop();
   }
 });
+
+test('7.2-1 image eval-case redacts rawExtraction PII while keeping materialId and admin renders rawExtraction safely', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const png = await readFile(resolve(__dirname, '../fixtures/s7d-unpriced-order.png'));
+  const imageModel = async (_image, hooks) => {
+    hooks.trace({ tool: 'extract_image', model: 'fixture-vision', outcome: 'received_json',
+      promptVersion: 's7d-image-v4', elapsedMs: 11, inputTokens: 100, outputTokens: 25 });
+    return {
+      operations: [
+        { action: 'add', customer: '私密海鲜门店', product: '冻大虾', brand: '海牌',
+          specification: '联系13912345678 / boss@secret.test', quantity: '3', unit: '箱', price: '160' },
+      ],
+      question: '',
+    };
+  };
+  const adminToken = 'admin-raw-extract-token-0123456789';
+  const api = await start(db, { imageModel, adminToken });
+  try {
+    const token = await login(api, 'a');
+    const { rows: [account] } = await db.owner.query(
+      "SELECT id FROM dispatch.accounts WHERE identity_provider = 'development' AND identity_subject = 'a'");
+    let draft = await read(api, token);
+    const begun = await api.request('/v1/materials', { method: 'POST', token, body: materialInput(draft, png, randomUUID()) });
+    assert.equal(begun.status, 201);
+    const materialId = begun.data.material.id;
+    const uploaded = await api.request(`/v1/materials/${materialId}/chunks`, { method: 'PUT', token, chunk: png, offset: 0 });
+    assert.equal(uploaded.status, 200);
+
+    draft = await read(api, token);
+    const submitted = await api.request('/v1/agent/turns', { method: 'POST', token, body: agentInput(draft, '', [materialId]) });
+    assert.equal(submitted.status, 202);
+    assert.equal((await waitForAgent(api, token, submitted.data.turnId)).status, 'completed');
+
+    const auth = adminAuth(adminToken);
+    const evalCase = await api.request(`/admin/api/accounts/${account.id}/turns/${submitted.data.turnId}/eval-case`, {
+      authorization: auth,
+    });
+    assert.equal(evalCase.status, 200, JSON.stringify(evalCase.data));
+    assert.equal(evalCase.data.observed.models.find(m => m.tool === 'extract_image')?.materialId, materialId);
+    const rawTool = evalCase.data.observed.tools.find(tool => tool.name === 'import_image');
+    assert.equal(rawTool?.result?.rawExtraction?.operationCount, 1);
+    assert.equal(rawTool.result.rawExtraction.operations[0].customer, '私密海鲜门店');
+
+    const created = await fetch(`${api.origin}/admin/api/accounts/${account.id}/mistakes`, {
+      method: 'POST',
+      headers: { authorization: auth, origin: api.origin, 'content-type': 'application/json' },
+      body: JSON.stringify({ turnId: submitted.data.turnId, category: '货品认错', expectedOutcome: '核对原图行', includeCatalog: false }),
+    });
+    assert.equal(created.status, 200);
+    const mistake = await created.json();
+    const redactedModel = mistake.caseJson.observed.models.find(m => m.tool === 'extract_image');
+    assert.equal(redactedModel?.materialId, materialId, 'materialId 不得被脱敏破坏');
+    const redactedRaw = mistake.caseJson.observed.tools.find(tool => tool.name === 'import_image')?.result?.rawExtraction;
+    assert.ok(redactedRaw, JSON.stringify(mistake.caseJson.observed.tools));
+    assert.match(redactedRaw.operations[0].customer, /^门店甲\d+$/);
+    assert.match(redactedRaw.operations[0].specification, /联系电话\d+/);
+    assert.match(redactedRaw.operations[0].specification, /\[邮箱已隐藏\]/);
+    const serialized = JSON.stringify(mistake.caseJson);
+    assert.equal(serialized.includes('私密海鲜门店'), false);
+    assert.equal(serialized.includes('13912345678'), false);
+    assert.equal(serialized.includes('boss@secret.test'), false);
+
+    // Offline render check for rawExtraction details and model materialId tag with XSS escape
+    const { adminDataScript } = require('../../code/server-dist/server/admin/page-data');
+    let renderedHtml = '';
+    const viewEl = {
+      get innerHTML() { return renderedHtml; },
+      set innerHTML(html) { renderedHtml = String(html); },
+      querySelectorAll() { return []; },
+    };
+    const esc = value => String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    const views = {};
+    const turnsFixture = [{
+      id: 'turn-img-raw', createdAt: '2026-11-28T04:00:00Z', elapsedMs: 900,
+      status: 'completed', undone: false, unpriced: false, question: false,
+      userText: '', assistantText: '草稿已更新。', materials: [],
+      events: [
+        { seq: 1, kind: 'model', payload: { tool: 'extract_image', model: 'vision-1', promptVersion: 's7d-image-v4',
+          outcome: 'received_json', elapsedMs: 120, inputTokens: 80, outputTokens: 20, materialId: '12345678-aaaa-bbbb-cccc-1234567890ab' } },
+        { seq: 2, kind: 'tool', payload: {
+          name: 'import_image',
+          arguments: { materialId: '12345678-aaaa-bbbb-cccc-1234567890ab' },
+          result: {
+            outcome: 'applied', added: 2,
+            rawExtraction: {
+              operationCount: 2, truncated: false,
+              operations: [
+                { customer: '王记<script>alert(1)</script>', brand: '安井', product: '鱼豆付', specification: '500g', quantity: '2', unit: '箱', price: '85' },
+                { customer: '李记', product: '<b>虾滑</b>', quantity: '1', unit: '袋' },
+              ],
+            },
+          },
+        } },
+      ],
+    }];
+    const sandbox = {
+      window: {
+        __dispatchAdmin: {
+          state: { token: 'tok', section: 'quality', accountId: 'acc-1', qualityFilter: { filter: 'all' } },
+          views, esc, centsToYuan: c => (c / 100).toFixed(2), moneyText: c => `¥${(c / 100).toFixed(2)}`,
+          fmtDay: s => s, fmtTime: s => s, toast: () => {}, copyText: () => {}, openModal: () => {},
+          currentAccount: () => ({ id: 'acc-1', remarkName: '老张' }),
+          accountLabel: () => '老张',
+          errorCard: m => `<div>${m}</div>`,
+          loadMaterialUrl: () => Promise.resolve(''),
+          loadAccounts: () => Promise.resolve(),
+        },
+      },
+      document: {
+        getElementById: id => id === 'view' ? viewEl : null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      fetch: async () => ({ ok: true, status: 200, text: async () => JSON.stringify({ turns: turnsFixture }) }),
+      setTimeout, clearTimeout, URL, encodeURIComponent,
+    };
+    vm.runInNewContext(adminDataScript, sandbox);
+    views.quality.mount();
+    await new Promise(resolveWait => setTimeout(resolveWait, 30));
+    assert.ok(renderedHtml.includes('原图识出 2 行（查表前原始结果）'), '应渲染原图识出折叠块');
+    assert.ok(renderedHtml.includes('图片 #12345678'), '技术详情应展示单图关联标识');
+    assert.ok(renderedHtml.includes('鱼豆付'), '应展示查表前原始品名');
+    assert.ok(renderedHtml.includes('王记&lt;script&gt;alert(1)&lt;/script&gt;'), '店名中的 HTML 字符必须转义');
+    assert.ok(renderedHtml.includes('&lt;b&gt;虾滑&lt;/b&gt;'), '品名中的 HTML 字符必须转义');
+    assert.equal(renderedHtml.includes('<script>alert(1)</script>'), false);
+  } finally {
+    await api.stop();
+  }
+});
+
+test('7.2-2 dashboard calculates firstPassRate without penalizing price fills and caseRedactor redacts manual_diff PII', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  const agentModel = async (_messages, _signal, record) => {
+    const operations = [
+      { action: 'add', customer: '私密鲜品店', product: '鱼豆腐', quantity: '2', unit: '箱' },
+      { action: 'add', customer: '私密鲜品店', product: '虾滑', quantity: '1', unit: '袋' },
+      { action: 'add', customer: '私密鲜品店', product: '春卷', quantity: '3', unit: '箱' },
+    ];
+    record({ model: 'fixture-agent', promptVersion: 'a1-agent-v5', outcome: 'tool_calls', elapsedMs: 5,
+      inputTokens: 90, outputTokens: 20, toolCalls: [{ name: 'edit_draft', arguments: JSON.stringify({ operations }) }] });
+    return toolReply('edit_draft', { operations });
+  };
+  const intentModel = async (_text, _context, _signal, record) => {
+    record({ model: 'fixture-intent', promptVersion: 'a1-agent-v5', outcome: 'received_json', elapsedMs: 2,
+      inputTokens: 30, outputTokens: 5 });
+    return { draft: true, preview: false, query: false, answering: false };
+  };
+  const adminToken = 'admin-first-pass-token-0123456789';
+  const api = await start(db, { agentModel, intentModel, adminToken });
+  try {
+    const token = await login(api, 'a');
+    const { rows: [account] } = await db.owner.query(
+      "SELECT id FROM dispatch.accounts WHERE identity_provider = 'development' AND identity_subject = 'a'");
+    const auth = adminAuth(adminToken);
+
+    // 1. 无数据时不报除零错
+    const emptyDash = await api.request(`/admin/api/accounts/${account.id}/dashboard`, { authorization: auth });
+    assert.equal(emptyDash.status, 200, JSON.stringify(emptyDash.data));
+    assert.equal(emptyDash.data.ai7d.firstPassRate.numerator, 0);
+    assert.equal(emptyDash.data.ai7d.firstPassRate.denominator, 0);
+    assert.equal(emptyDash.data.ai7d.firstPassRate.rate, null);
+    assert.ok(emptyDash.data.ai7d.firstPassRate.description.includes('缺价'));
+    assert.deepEqual(emptyDash.data.ai7d.manualDiff7d, {
+      saveCount: 0, editedLineCount: 0, correctedLineCount: 0, deletedLineCount: 0, addedLineCount: 0, topEditedFields: [],
+    });
+
+    // 2. AI 写入 3 行缺价明细
+    let draft = await read(api, token);
+    const turn = await api.request('/v1/agent/turns', { method: 'POST', token,
+      body: agentInput(draft, '私密鲜品店两箱鱼豆腐一袋虾滑三箱春卷') });
+    assert.equal(turn.status, 202);
+    assert.equal((await waitForAgent(api, token, turn.data.turnId)).status, 'completed');
+
+    // 3. 仅补填第 1 行价格：记入 editedLineCount，但不扣减 firstPassRate
+    draft = await read(api, token);
+    const [line1, line2] = draft.customers[0].items;
+    const priceOnly = await api.request(`/v1/drafts/${draft.id}`, {
+      method: 'PUT', token,
+      body: {
+        requestId: randomUUID(), revision: draft.revision,
+        customers: [{
+          ...draft.customers[0],
+          items: draft.customers[0].items.map(item => item.id === line1.id ? { ...item, price: '82' } : item),
+        }],
+      },
+    });
+    assert.equal(priceOnly.status, 200, JSON.stringify(priceOnly.data));
+
+    const afterPriceDash = await api.request(`/admin/api/accounts/${account.id}/dashboard`, { authorization: auth });
+    assert.equal(afterPriceDash.status, 200);
+    assert.equal(afterPriceDash.data.ai7d.firstPassRate.numerator, 3);
+    assert.equal(afterPriceDash.data.ai7d.firstPassRate.denominator, 3);
+    assert.equal(afterPriceDash.data.ai7d.firstPassRate.rate, 1);
+    assert.equal(afterPriceDash.data.ai7d.manualDiff7d.saveCount, 1);
+    assert.equal(afterPriceDash.data.ai7d.manualDiff7d.editedLineCount, 1);
+    assert.equal(afterPriceDash.data.ai7d.manualDiff7d.correctedLineCount, 0);
+
+    // 4. 修改第 2 行品名 + 删除第 3 行 + 手动补录 1 行
+    draft = priceOnly.data.draft;
+    const correctedSave = await api.request(`/v1/drafts/${draft.id}`, {
+      method: 'PUT', token,
+      body: {
+        requestId: randomUUID(), revision: draft.revision,
+        customers: [{
+          ...draft.customers[0],
+          items: [
+            draft.customers[0].items[0],
+            { ...line2, product: '手打虾滑' },
+            { id: randomUUID(), product: '丸子', brand: '', specification: '', unit: '袋', quantity: '2', price: '28' },
+          ],
+        }],
+      },
+    });
+    assert.equal(correctedSave.status, 200, JSON.stringify(correctedSave.data));
+
+    const dash = await api.request(`/admin/api/accounts/${account.id}/dashboard`, { authorization: auth });
+    assert.equal(dash.status, 200);
+    assert.equal(dash.data.ai7d.firstPassRate.denominator, 3);
+    assert.equal(dash.data.ai7d.firstPassRate.numerator, 1);
+    assert.ok(Math.abs(dash.data.ai7d.firstPassRate.rate - 1 / 3) < 1e-9);
+    assert.equal(dash.data.ai7d.manualDiff7d.saveCount, 2);
+    assert.equal(dash.data.ai7d.manualDiff7d.editedLineCount, 2);
+    assert.equal(dash.data.ai7d.manualDiff7d.correctedLineCount, 2);
+    assert.equal(dash.data.ai7d.manualDiff7d.deletedLineCount, 1);
+    assert.equal(dash.data.ai7d.manualDiff7d.addedLineCount, 1);
+    assert.deepEqual(dash.data.ai7d.manualDiff7d.topEditedFields, [
+      { field: 'price', count: 1 },
+      { field: 'product', count: 1 },
+    ]);
+
+    // 5. caseRedactor 保护 manual_diff 结构枚举并一致化脱敏客户名与手机号
+    const { caseRedactor } = require('../../code/server-dist/server/admin/quality');
+    const sampleDiff = {
+      fromRevision: 1, toRevision: 2, lastTurnId: turn.data.turnId,
+      editedCount: 1, deletedCount: 0, addedCount: 0, editedFields: ['customer', 'price'], truncated: false,
+      changes: [{
+        kind: 'edited', lineId: line1.id, draftCustomerId: draft.customers[0].id,
+        customer: '私密鲜品店', product: '鱼豆腐 13812345678',
+        beforePriceSource: 'catalog', afterPriceSource: 'manual',
+        fields: [
+          { field: 'customer', before: '私密老店', after: '私密鲜品店' },
+          { field: 'price', before: null, after: '82' },
+        ],
+      }],
+    };
+    const fakeSnapshot = { environment: { parties: [], aliases: [] }, observed: { customerLinks: [], manualDiffs: [sampleDiff] } };
+    const client = await db.owner.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query("SELECT set_config('dispatch.account_id', $1, true)", [account.id]);
+      const redact = await caseRedactor(client, account.id, fakeSnapshot);
+      const redacted = redact(sampleDiff);
+      assert.equal(redacted.lastTurnId, turn.data.turnId);
+      assert.deepEqual(redacted.editedFields, ['customer', 'price']);
+      assert.equal(redacted.changes[0].kind, 'edited');
+      assert.equal(redacted.changes[0].beforePriceSource, 'catalog');
+      assert.equal(redacted.changes[0].afterPriceSource, 'manual');
+      assert.equal(redacted.changes[0].fields[0].field, 'customer');
+      assert.match(redacted.changes[0].customer, /^门店甲\d+$/);
+      assert.match(redacted.changes[0].fields[0].before, /^门店甲\d+$/);
+      assert.equal(redacted.changes[0].fields[0].after, redacted.changes[0].customer);
+      assert.match(redacted.changes[0].product, /联系电话\d+/);
+      const serialized = JSON.stringify(redacted);
+      assert.equal(serialized.includes('私密鲜品店'), false);
+      assert.equal(serialized.includes('私密老店'), false);
+      assert.equal(serialized.includes('13812345678'), false);
+      await client.query('ROLLBACK');
+    } finally {
+      client.release();
+    }
+  } finally {
+    await api.stop();
+  }
+});
+
+test('7.2-3 quality-turns manual_edited filter, topRules aggregation and admin offline rendering with XSS protection', { timeout: 60_000 }, async t => {
+  const db = await isolatedDatabase(t);
+  let nextOps;
+  const agentModel = async (_messages, _signal, record) => {
+    const operations = nextOps();
+    record({ model: 'fixture-agent', promptVersion: 'a1-agent-v5', outcome: 'tool_calls', elapsedMs: 4,
+      inputTokens: 60, outputTokens: 15, toolCalls: [{ name: 'edit_draft', arguments: JSON.stringify({ operations }) }] });
+    return toolReply('edit_draft', { operations });
+  };
+  const intentModel = async (_text, _context, _signal, record) => {
+    record({ model: 'fixture-intent', promptVersion: 'a1-agent-v5', outcome: 'received_json', elapsedMs: 1,
+      inputTokens: 20, outputTokens: 4 });
+    return { draft: true, preview: false, query: false, answering: false };
+  };
+  const adminToken = 'admin-auto-capture-token-0123456789';
+  const api = await start(db, { agentModel, intentModel, adminToken });
+  try {
+    const token = await login(api, 'a');
+    const { rows: [account] } = await db.owner.query(
+      "SELECT id FROM dispatch.accounts WHERE identity_provider = 'development' AND identity_subject = 'a'");
+    const auth = adminAuth(adminToken);
+
+    // 1. 回合 1A & 1B：连续 2 次触发 edit.ungrounded_price 规则拦截（验证 count=2, turnCount=2 及排序）
+    let draft = await read(api, token);
+    nextOps = () => [{ action: 'add', customer: '甲门店', product: '水饺', quantity: '2', unit: '箱', price: '88' }];
+    const ruleTurn1 = await api.request('/v1/agent/turns', { method: 'POST', token,
+      body: agentInput(draft, '甲门店要两箱水饺') });
+    assert.equal(ruleTurn1.status, 202);
+    assert.equal((await waitForAgent(api, token, ruleTurn1.data.turnId)).status, 'completed');
+
+    draft = await read(api, token);
+    nextOps = () => [{ action: 'add', customer: '甲门店', product: '汤圆', quantity: '1', unit: '箱', price: '66' }];
+    const ruleTurn2 = await api.request('/v1/agent/turns', { method: 'POST', token,
+      body: agentInput(draft, '甲门店要一箱汤圆') });
+    assert.equal(ruleTurn2.status, 202);
+    assert.equal((await waitForAgent(api, token, ruleTurn2.data.turnId)).status, 'completed');
+
+    // 2. 回合 2：正常写入 1 行，随后配送员手改品名 -> 产生 manual_diff 关联到回合 2
+    draft = await read(api, token);
+    nextOps = () => [{ action: 'add', customer: '乙门店', product: '鱼豆腐', quantity: '2', unit: '箱', price: '82' }];
+    const editedTurn = await api.request('/v1/agent/turns', { method: 'POST', token,
+      body: agentInput(draft, '乙门店两箱鱼豆腐82元') });
+    assert.equal(editedTurn.status, 202);
+    assert.equal((await waitForAgent(api, token, editedTurn.data.turnId)).status, 'completed');
+
+    draft = await read(api, token);
+    const saved = await api.request(`/v1/drafts/${draft.id}`, {
+      method: 'PUT', token,
+      body: {
+        requestId: randomUUID(), revision: draft.revision,
+        customers: draft.customers.map(customer => ({
+          ...customer,
+          items: customer.items.map(item => item.product === '鱼豆腐' ? { ...item, product: '安井鱼豆腐' } : item),
+        })),
+      },
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.data));
+
+    // 3. 回合 3：正常无改单回合，再加一次同款冲突触发 edit.duplicate_product_ambiguity (count=1)
+    draft = saved.data.draft;
+    nextOps = () => [{ action: 'add', customer: '丙门店', product: '春卷', quantity: '1', unit: '箱', price: '45' }];
+    const cleanTurn = await api.request('/v1/agent/turns', { method: 'POST', token,
+      body: agentInput(draft, '丙门店一箱春卷45元') });
+    assert.equal(cleanTurn.status, 202);
+    assert.equal((await waitForAgent(api, token, cleanTurn.data.turnId)).status, 'completed');
+
+    draft = await read(api, token);
+    nextOps = () => [{ action: 'add', customer: '丙门店', product: '春卷', quantity: '2', unit: '箱', price: '45' }];
+    const dupTurn = await api.request('/v1/agent/turns', { method: 'POST', token,
+      body: agentInput(draft, '丙门店再来两箱春卷45元') });
+    assert.equal(dupTurn.status, 202);
+    assert.equal((await waitForAgent(api, token, dupTurn.data.turnId)).status, 'completed');
+
+    // 校验 filter=manual_edited 仅命中回合 2 且附带 manualDiffs
+    const manualOnly = await api.request(`/admin/api/accounts/${account.id}/quality-turns?filter=manual_edited&days=7`, {
+      authorization: auth,
+    });
+    assert.equal(manualOnly.status, 200, JSON.stringify(manualOnly.data));
+    assert.deepEqual(manualOnly.data.turns.map(turn => turn.id), [editedTurn.data.turnId]);
+    assert.equal(manualOnly.data.turns[0].manualEdited, true);
+    assert.equal(manualOnly.data.turns[0].manualDiffs.length, 1);
+    assert.equal(manualOnly.data.turns[0].manualDiffs[0].changes[0].fields[0].after, '安井鱼豆腐');
+
+    // 校验 filter=all 返回 summary.topRules 排序正确（count DESC, ruleId ASC）
+    const allTurns = await api.request(`/admin/api/accounts/${account.id}/quality-turns?filter=all&days=7`, {
+      authorization: auth,
+    });
+    assert.equal(allTurns.status, 200, JSON.stringify(allTurns.data));
+    assert.equal(allTurns.data.turns.length, 5);
+    assert.ok(Array.isArray(allTurns.data.summary?.topRules));
+    assert.equal(allTurns.data.summary.topRules[0].ruleId, 'edit.ungrounded_price');
+    assert.equal(allTurns.data.summary.topRules[0].decision, 'block');
+    assert.equal(allTurns.data.summary.topRules[0].layer, 'edit');
+    assert.equal(allTurns.data.summary.topRules[0].count, 2);
+    assert.equal(allTurns.data.summary.topRules[0].turnCount, 2);
+    assert.equal(allTurns.data.summary.topRules[1].ruleId, 'edit.duplicate_product_ambiguity');
+    assert.equal(allTurns.data.summary.topRules[1].count, 1);
+    assert.equal(allTurns.data.summary.topRules[1].turnCount, 1);
+
+    // 校验 dashboard 返回 ai7d.topRules 与 ai7d.firstPassRate
+    const dash = await api.request(`/admin/api/accounts/${account.id}/dashboard`, { authorization: auth });
+    assert.equal(dash.status, 200, JSON.stringify(dash.data));
+    assert.equal(dash.data.ai7d.topRules[0].ruleId, 'edit.ungrounded_price');
+    assert.equal(dash.data.ai7d.topRules[0].count, 2);
+    assert.equal(dash.data.ai7d.topRules[1].ruleId, 'edit.duplicate_product_ambiguity');
+    assert.equal(dash.data.ai7d.firstPassRate.denominator, 2);
+    assert.equal(dash.data.ai7d.firstPassRate.numerator, 1);
+
+    // 离线渲染守卫：首页总览 + 质检页 manual_edited 筛选、topRules、manual_diff 对照与 XSS 转义
+    const { adminDataScript } = require('../../code/server-dist/server/admin/page-data');
+    const { adminOpsScript } = require('../../code/server-dist/server/admin/page-ops');
+    const { adminStyles } = require('../../code/server-dist/server/admin/page-styles');
+    for (const cssClass of ['.top-rules-box', '.rule-summary-bar', '.manual-diff-box', '.diff-change-row']) {
+      assert.ok(adminStyles.includes(cssClass), `adminStyles 缺少样式类 ${cssClass}`);
+    }
+    let renderedHtml = '';
+    const viewEl = {
+      get innerHTML() { return renderedHtml; },
+      set innerHTML(html) { renderedHtml = String(html); },
+      querySelectorAll() { return []; },
+    };
+    const esc = value => String(value === null || value === undefined ? '' : value)
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    const views = {};
+    const state = { token: 'tok', section: 'dashboard', accountId: 'acc-1', qualityFilter: { filter: 'manual_edited' } };
+    const dashboardFixture = {
+      pulse: { stage: 'draft', storeCount: 1, deliveredCount: 0, pendingPriceCount: 0, knownAmountCents: 1000 },
+      todos: { missingUnitCount: 0, attentionTurnCount7d: 0, openMistakeCount: 0 },
+      ai7d: {
+        turnCount: 3, avgElapsedMs: 1200, inputTokens: 100, outputTokens: 20, estimatedCostYuan: 0.01,
+        autoPriceHitRate: { numerator: 1, denominator: 2, rate: 0.5 },
+        firstPassRate: { numerator: 1, denominator: 2, rate: 0.5 },
+        manualDiff7d: { saveCount: 1, editedLineCount: 1, correctedLineCount: 1, deletedLineCount: 0, addedLineCount: 2, topEditedFields: [] },
+        topRules: [{ ruleId: 'catalog.unit_mismatch_price_cleared', decision: 'block', layer: 'catalog', count: 12, turnCount: 4 }],
+      },
+    };
+    const qualityFixture = {
+      summary: { topRules: [{ ruleId: 'catalog.unit_mismatch_price_cleared', decision: 'block', layer: 'catalog', count: 12, turnCount: 4 }] },
+      turns: [{
+        id: 'turn-manual-1', createdAt: '2026-11-28T05:00:00Z', elapsedMs: 600,
+        status: 'completed', undone: false, unpriced: false, question: false, manualEdited: true,
+        userText: '乙门店两箱鱼豆腐', assistantText: '草稿已更新。', materials: [], events: [],
+        manualDiffs: [{
+          createdAt: '2026-11-28T05:01:00Z', fromRevision: 1, toRevision: 2, editedCount: 1, deletedCount: 1, addedCount: 1,
+          changes: [
+            { kind: 'edited', customer: '乙门店', product: '<script>alert(1)</script>鱼豆腐',
+              fields: [{ field: 'product', before: '鱼豆腐', after: '安井<b>鱼豆腐</b>' }] },
+            { kind: 'deleted', customer: '乙门店', product: '多余行', quantity: '1', unit: '箱' },
+            { kind: 'added', customer: '乙门店', product: '补录虾滑', quantity: '2', unit: '袋', price: '30' },
+          ],
+        }],
+      }],
+    };
+    const apiMock = async path => path.includes('/dashboard') ? dashboardFixture : { database: { reachable: true }, wechat: {}, models: {} };
+    const sandbox = {
+      window: {
+        __dispatchAdmin: {
+          state, views, esc, api: apiMock,
+          centsToYuan: c => (c / 100).toFixed(2), moneyText: c => `¥${(c / 100).toFixed(2)}`,
+          moneyHtml: c => `<span>¥${(c / 100).toFixed(2)}</span>`,
+          fmtDay: s => s, fmtTime: s => s, toast: () => {}, copyText: () => {}, openModal: () => {},
+          currentAccount: () => ({ id: 'acc-1', remarkName: '老张' }),
+          accountLabel: () => '老张',
+          updateNavBadges: () => {},
+          errorCard: m => `<div>${m}</div>`,
+          loadMaterialUrl: () => Promise.resolve(''),
+          loadAccounts: () => Promise.resolve(),
+        },
+      },
+      document: {
+        getElementById: id => id === 'view' ? viewEl : null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      fetch: async () => ({ ok: true, status: 200, text: async () => JSON.stringify(qualityFixture) }),
+      setTimeout, clearTimeout, URL, encodeURIComponent,
+    };
+    vm.runInNewContext(adminOpsScript, sandbox);
+    vm.runInNewContext(adminDataScript, sandbox);
+
+    // 首页总览渲染校验
+    views.dashboard.mount();
+    await new Promise(resolveWait => setTimeout(resolveWait, 30));
+    assert.ok(renderedHtml.includes('AI 一次做对率'), '首页应渲染 AI 一次做对率指标卡');
+    assert.ok(renderedHtml.includes('50.0%'), '首页应渲染一次做对率百分比');
+    assert.ok(renderedHtml.includes('1 处人工纠错 / 2 行手动补录'), '首页应展示纠错与补录摘要');
+    assert.ok(renderedHtml.includes('高频控制层裁决 Top 5'), '首页应展示高频裁决条带');
+    assert.ok(renderedHtml.includes('catalog.unit_mismatch_price_cleared'), '首页应展示 ruleId');
+    assert.ok(renderedHtml.includes('去质检排查'), '首页应提供跳转质检入口');
+
+    // 对话质检页渲染校验
+    state.section = 'quality';
+    views.quality.mount();
+    await new Promise(resolveWait => setTimeout(resolveWait, 30));
+    assert.ok(renderedHtml.includes('data-quality-filter="manual_edited"'), '质检筛选应包含 manual_edited');
+    assert.ok(renderedHtml.includes('有人工改单'), '质检卡片应展示有人工改单徽章');
+    assert.ok(renderedHtml.includes('catalog.unit_mismatch_price_cleared'), '质检顶部应渲染 ruleId 聚合条');
+    assert.ok(renderedHtml.includes('配送员后续手动修正对照'), '质检卡片应渲染 manual_diff 对照区块');
+    assert.ok(renderedHtml.includes('品名：鱼豆腐 → 安井&lt;b&gt;鱼豆腐&lt;/b&gt;'), '字段对比须正确渲染并转义');
+    assert.ok(renderedHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;鱼豆腐'), '品名中的 script 标签必须转义');
+    assert.equal(renderedHtml.includes('<script>alert(1)</script>'), false);
+    assert.ok(renderedHtml.includes('删行'), '应渲染删行徽章');
+    assert.ok(renderedHtml.includes('补行'), '应渲染补行徽章');
+  } finally {
+    await api.stop();
+  }
+});
+
+test('7.2 offline: caseRedactor redacts rawExtraction/manual_diff/roundReceipt and admin scripts render safely with XSS and prototype guards', async () => {
+  const { caseRedactor } = require('../../code/server-dist/server/admin/quality');
+  const { adminDataScript } = require('../../code/server-dist/server/admin/page-data');
+  const { adminOpsScript } = require('../../code/server-dist/server/admin/page-ops');
+  const { adminStyles } = require('../../code/server-dist/server/admin/page-styles');
+
+  const mockClient = {
+    query: async sql => {
+      if (sql.includes('FROM dispatch.parties')) return { rows: [{ id: 'p1', name: '私密鲜品店' }] };
+      if (sql.includes('FROM dispatch.customer_aliases')) return { rows: [{ alias: '老鲜品', customerId: 'p1' }] };
+      return { rows: [] };
+    },
+  };
+  const snapshot = {
+    environment: { parties: [], aliases: [] },
+    observed: {
+      customerLinks: [],
+      models: [{ tool: 'extract_image', materialId: '12345678-aaaa-bbbb-cccc-1234567890ab' }],
+      tools: [{
+        name: 'import_image',
+        result: {
+          outcome: 'applied',
+          rawExtraction: {
+            operationCount: 1, truncated: false,
+            operations: [{ customer: '私密鲜品店', product: '冻虾 13912345678 boss@secret.test', quantity: '2', unit: '箱' }],
+          },
+        },
+      }],
+      assistantText: '本轮共整理 1 家（图 1 张）：宏伟(福客多)572车小孤山（图1 · 1样）',
+    },
+  };
+  const extraEndPayload = {
+    roundReceipt: { customerCount: 1, sourceHeader: '图 1 张', failedImageCount: 0,
+      items: [{ customerId: 'c1', customer: '宏伟(福客多)572车小孤山', unnamed: false, sourceText: '图1', added: 1 }] },
+  };
+  const redact = await caseRedactor(mockClient, 'acc-1', snapshot, extraEndPayload);
+  const out = redact(snapshot);
+  const outDiff = redact({
+    lastTurnId: 'turn-1', editedFields: ['customer', 'price'],
+    changes: [{
+      kind: 'edited', lineId: 'l1', draftCustomerId: 'c1', customer: '私密鲜品店', product: '冻虾 13800138000',
+      beforePriceSource: 'catalog', afterPriceSource: 'manual',
+      fields: [{ field: 'customer', before: '老鲜品', after: '私密鲜品店' }],
+    }],
+  });
+  assert.equal(out.observed.models[0].materialId, '12345678-aaaa-bbbb-cccc-1234567890ab');
+  assert.equal(JSON.stringify(out).includes('私密鲜品店'), false);
+  assert.equal(JSON.stringify(out).includes('宏伟(福客多)572车小孤山'), false);
+  assert.equal(JSON.stringify(out).includes('13912345678'), false);
+  assert.equal(JSON.stringify(out).includes('boss@secret.test'), false);
+  assert.equal(outDiff.lastTurnId, 'turn-1');
+  assert.deepEqual(outDiff.editedFields, ['customer', 'price']);
+  assert.equal(outDiff.changes[0].kind, 'edited');
+  assert.equal(outDiff.changes[0].beforePriceSource, 'catalog');
+  assert.equal(outDiff.changes[0].afterPriceSource, 'manual');
+  assert.equal(JSON.stringify(outDiff).includes('私密鲜品店'), false);
+  assert.equal(JSON.stringify(outDiff).includes('13800138000'), false);
+
+  for (const cssClass of ['.top-rules-box', '.rule-summary-bar', '.manual-diff-box', '.diff-change-row', '.raw-extract-details']) {
+    assert.ok(adminStyles.includes(cssClass), `adminStyles 缺少样式类 ${cssClass}`);
+  }
+  let renderedHtml = '';
+  const viewEl = {
+    get innerHTML() { return renderedHtml; },
+    set innerHTML(html) { renderedHtml = String(html); },
+    querySelectorAll() { return []; },
+  };
+  const esc = value => String(value === null || value === undefined ? '' : value)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+  const views = {};
+  const state = { token: 'tok', section: 'dashboard', accountId: 'acc-1', qualityFilter: { filter: 'manual_edited' } };
+  const dashboardFixture = {
+    pulse: { stage: 'draft', storeCount: 1, deliveredCount: 0, pendingPriceCount: 0, knownAmountCents: 1000 },
+    todos: { missingUnitCount: 0, attentionTurnCount7d: 0, openMistakeCount: 0 },
+    ai7d: {
+      turnCount: 2, avgElapsedMs: 900, inputTokens: 80, outputTokens: 20, estimatedCostYuan: 0.01,
+      autoPriceHitRate: { numerator: 1, denominator: 2, rate: 0.5 },
+      firstPassRate: { numerator: 0, denominator: 0, rate: Number.NaN },
+      manualDiff7d: { saveCount: 0, editedLineCount: 0, correctedLineCount: 0, deletedLineCount: 0, addedLineCount: 0, topEditedFields: [] },
+      topRules: [{ ruleId: 'edit.test<svg>', decision: 'toString', layer: 'edit', count: 3, turnCount: 2 }],
+    },
+  };
+  const qualityFixture = {
+    summary: { topRules: [{ ruleId: 'catalog.unit_mismatch_price_cleared', decision: 'constructor', layer: 'catalog', count: 5, turnCount: 2 }] },
+    turns: [{
+      id: 'turn-1', createdAt: '2026-11-28T05:00:00Z', elapsedMs: 600,
+      status: 'completed', undone: false, unpriced: false, question: false, manualEdited: true,
+      userText: '测试', assistantText: '完成', materials: [],
+      events: [
+        { seq: 1, kind: 'model', payload: { tool: 'extract_image', model: 'v1', promptVersion: 'p1', outcome: 'received_json', elapsedMs: 50, inputTokens: 10, outputTokens: 5, materialId: 'abcdef12-0000' } },
+        { seq: 2, kind: 'tool', payload: { name: 'import_image', arguments: { materialId: 'abcdef12-0000' }, result: { outcome: 'applied', rawExtraction: { operationCount: 1, truncated: false, operations: [null, { customer: '<img src=x>', product: '鱼豆付', quantity: '2', unit: '箱' }] } } } },
+      ],
+      manualDiffs: [{
+        createdAt: '2026-11-28T05:01:00Z',
+        changes: [{ kind: 'edited', customer: '甲店', product: '<script>x</script>', fields: [{ field: 'constructor', before: 'A', after: 'B' }] }],
+      }],
+    }],
+  };
+  const sandbox = {
+    window: {
+      __dispatchAdmin: {
+        state, views, esc,
+        api: async path => path.includes('/dashboard') ? dashboardFixture : { database: { reachable: true }, wechat: {}, models: {} },
+        centsToYuan: c => (c / 100).toFixed(2), moneyText: c => `¥${(c / 100).toFixed(2)}`,
+        moneyHtml: c => `<span>¥${(c / 100).toFixed(2)}</span>`,
+        fmtDay: s => s, fmtTime: s => s, toast: () => {}, copyText: () => {}, openModal: () => {},
+        currentAccount: () => ({ id: 'acc-1', remarkName: '老张' }), accountLabel: () => '老张',
+        updateNavBadges: () => {}, errorCard: m => `<div>${m}</div>`,
+        loadMaterialUrl: () => Promise.resolve(''), loadAccounts: () => Promise.resolve(),
+      },
+    },
+    document: { getElementById: id => id === 'view' ? viewEl : null, querySelector: () => null, querySelectorAll: () => [], addEventListener: () => {} },
+    fetch: async () => ({ ok: true, status: 200, text: async () => JSON.stringify(qualityFixture) }),
+    setTimeout, clearTimeout, URL, encodeURIComponent,
+  };
+  vm.runInNewContext(adminOpsScript, sandbox);
+  vm.runInNewContext(adminDataScript, sandbox);
+  views.dashboard.mount();
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(renderedHtml.includes('AI 一次做对率'));
+  assert.ok(renderedHtml.includes('暂无已完成 AI 录单'));
+  assert.equal(renderedHtml.includes('NaN'), false, 'NaN 一次做对率不得直接渲染');
+  assert.ok(renderedHtml.includes('edit.test&lt;svg&gt;'));
+  assert.ok(renderedHtml.includes('>toString<'));
+
+  state.section = 'quality';
+  views.quality.mount();
+  await new Promise(r => setTimeout(r, 30));
+  assert.ok(renderedHtml.includes('图片 #abcdef12'));
+  assert.ok(renderedHtml.includes('&lt;img src=x&gt;'));
+  assert.ok(renderedHtml.includes('&lt;script&gt;x&lt;/script&gt;'));
+  assert.ok(renderedHtml.includes('constructor：A → B'));
+  assert.equal(renderedHtml.includes('<script>x</script>'), false);
+});

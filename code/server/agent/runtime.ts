@@ -311,6 +311,54 @@ function summarizeOperations(value: unknown) {
   return text.length <= 2_000 ? value : { truncated: true, count: value.length, json: text.slice(0, 2_000) };
 }
 
+const rawImageFields = ['customer', 'product', 'brand', 'specification', 'unit', 'quantity', 'price'] as const;
+const maxRawImageOperations = 64;
+
+function clipSafeText(value: string, max: number): string {
+  return Array.from(value)
+    .slice(0, max)
+    .join('')
+    .replace(/\0/g, '')
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
+}
+
+type RawImageOperationSummary = Partial<Record<typeof rawImageFields[number], string>>;
+type RawImageExtractionSummary = {
+  operationCount: number;
+  truncated: boolean;
+  question?: string;
+  operations: RawImageOperationSummary[];
+};
+
+export function summarizeRawImageExtraction(output: unknown): RawImageExtractionSummary | undefined {
+  if (!isObject(output)) return undefined;
+  const hasOperations = Array.isArray(output.operations);
+  const rawQuestion = typeof output.question === 'string' ? output.question.trim() : '';
+  if (!hasOperations && !rawQuestion) return undefined;
+  const sourceOperations: unknown[] = Array.isArray(output.operations) ? output.operations : [];
+  const operations: RawImageOperationSummary[] = [];
+  for (const entry of sourceOperations.slice(0, maxRawImageOperations)) {
+    if (!isObject(entry)) continue;
+    const row: RawImageOperationSummary = {};
+    for (const field of rawImageFields) {
+      const value = entry[field];
+      const trimmed = typeof value === 'string'
+        ? value.trim()
+        : (field === 'quantity' || field === 'price') && typeof value === 'number' && Number.isFinite(value)
+          ? String(value) : '';
+      if (trimmed) row[field] = clipSafeText(trimmed, 80);
+    }
+    if (Object.keys(row).length) operations.push(row);
+  }
+  const question = rawQuestion ? clipSafeText(rawQuestion, 200) : '';
+  return {
+    operationCount: sourceOperations.length,
+    truncated: sourceOperations.length > maxRawImageOperations,
+    ...(question ? { question } : {}),
+    operations,
+  };
+}
+
 function summarizeEditResult(result: Record<string, unknown>) {
   const decisions = Array.isArray(result.decisions) && result.decisions.length
     ? { decisions: result.decisions } : {};
@@ -502,7 +550,7 @@ export class AgentRuntime {
           } finally {
             // 并发取消后已启动的识别仍要把 trace 落库，再结束 worker。
             try {
-              for (const trace of traces) await this.store.append(key, 'model', trace);
+              for (const trace of traces) await this.store.append(key, 'model', { ...trace, materialId: id });
             } catch (traceError) {
               // trace 写入失败也要通过 failImages 中止并发池，等所有已启动 worker 收尾后再抛首个致命错误。
               failImages(traceError);
@@ -1181,29 +1229,47 @@ export class AgentRuntime {
       if (typeof materialId !== 'string' || !input.materialIds.includes(materialId)) invalidTool();
       const before = await readAccount(this.pool, account, async client => workspaceDraft(await readWorkspace(client, account)));
       const lineCount = (draft: typeof before) => targetRows(draft).filter(({ item }) => !isPlaceholder(item)).length;
+      const rawExtraction = recognized ? summarizeRawImageExtraction(recognized.output) : undefined;
+      const rawExtractionField = rawExtraction ? { rawExtraction } : {};
       try {
         const image = readImageOrder({ draftId, revision: run.revision, materialId, requestId: randomUUID() });
         let linked: Awaited<ReturnType<AgentRuntime['linkCustomers']>> = { lines: [], links: [], merges: [] };
         let priced: Awaited<ReturnType<typeof applyCatalogToDraft>> | undefined;
         let touched: CustomerTouch[] = [];
-        const result = await withDeadline(this.orders.importImage(account, image, run.checkSession, {
-          signal, trace: () => {}, recognized,
-          prepare: async (client, draft, previous) => {
-            linked = await this.linkCustomers(client, account, draft, previous);
-            priced = await applyCatalogToDraft(client, account, draft, previous);
-            touched = diffAddedByCustomer(previous, draft);
-            return draft;
-          },
-          saved: (client, draft, digest, meta) => {
-            const added = lineCount(draft) - lineCount(before);
-            const hint = skippedDuplicateHint(meta?.skippedDuplicates ?? []);
-            const lead = added > 0 ? `图片新增 ${added} 行`
-              : meta?.conflicts.length ? `待确认 ${meta.conflicts.length} 处图片冲突` : '图片整理完成';
-            return this.saveDraftChange(client, run, draft.revision,
-              [lead, ...(hint ? [hint] : []),
-                ...linked.lines, ...(priced?.lines ?? [])], linked.links, digest);
-          },
-        }), signal);
+        const fallbackTraces: ModelTrace[] = [];
+        let result: Awaited<ReturnType<TextOrders['importImage']>>;
+        let importFailed = false;
+        try {
+          result = await withDeadline(this.orders.importImage(account, image, run.checkSession, {
+            signal, trace: value => fallbackTraces.push(value), recognized,
+            prepare: async (client, draft, previous) => {
+              linked = await this.linkCustomers(client, account, draft, previous);
+              priced = await applyCatalogToDraft(client, account, draft, previous);
+              touched = diffAddedByCustomer(previous, draft);
+              return draft;
+            },
+            saved: (client, draft, digest, meta) => {
+              const added = lineCount(draft) - lineCount(before);
+              const hint = skippedDuplicateHint(meta?.skippedDuplicates ?? []);
+              const lead = added > 0 ? `图片新增 ${added} 行`
+                : meta?.conflicts.length ? `待确认 ${meta.conflicts.length} 处图片冲突` : '图片整理完成';
+              return this.saveDraftChange(client, run, draft.revision,
+                [lead, ...(hint ? [hint] : []),
+                  ...linked.lines, ...(priced?.lines ?? [])], linked.links, digest);
+            },
+          }), signal);
+        } catch (error) {
+          importFailed = true;
+          throw error;
+        } finally {
+          for (const trace of fallbackTraces) {
+            try {
+              await this.store.append(key, 'model', { ...trace, materialId });
+            } catch (traceError) {
+              if (!importFailed) throw traceError;
+            }
+          }
+        }
         const decisions = clipDecisions([
           ...imageSkippedDecisions(result.skippedDuplicates),
           ...imageConflictDecisions(result.conflicts),
@@ -1219,7 +1285,8 @@ export class AgentRuntime {
           await this.traceTool(run, name, args, { outcome: 'applied', added, revision: run.revision,
             skippedDuplicates: result.skippedDuplicates?.length ?? 0, conflicts: result.conflicts?.length ?? 0,
             ...(priced?.changes.length ? { catalog: priced.changes } : {}),
-            ...(decisions.length ? { decisions } : {}) });
+            ...(decisions.length ? { decisions } : {}),
+            ...rawExtractionField });
           return { added, touched, merges: linked.merges, ...(skippedHint ? { skippedHint } : {}),
             ...(result.conflicts?.length ? { conflicts: result.conflicts } : {}) };
         }
@@ -1227,17 +1294,20 @@ export class AgentRuntime {
         if (result.allSkipped) {
           await this.traceTool(run, name, args, { outcome: 'skipped',
             skippedDuplicates: result.skippedDuplicates?.length ?? 0,
-            ...(decisions.length ? { decisions } : {}) });
+            ...(decisions.length ? { decisions } : {}),
+            ...rawExtractionField });
           return { added: 0, allSkipped: true, skippedHint: '图片内容本趟都已记过，未重复录入' };
         }
         if (result.conflicts?.length) {
           await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,
-            conflicts: result.conflicts.length, ...(decisions.length ? { decisions } : {}) });
+            conflicts: result.conflicts.length, ...(decisions.length ? { decisions } : {}),
+            ...rawExtractionField });
           return { added: 0, conflicts: result.conflicts,
             ...(skippedHint ? { skippedHint } : {}) };
         }
         await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,
-          ...(decisions.length ? { decisions } : {}) });
+          ...(decisions.length ? { decisions } : {}),
+          ...rawExtractionField });
         return { issues: result.issues };
       } catch (error) {
         if (error instanceof HttpError && ['duplicate_order_image', 'unsupported_order_image'].includes(error.code)) {

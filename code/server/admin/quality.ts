@@ -11,7 +11,21 @@ import { readEvalCaseSnapshot, requireAccount, scopeDocument, turnTimeline } fro
 
 export const mistakeCategories = ['货品认错', '漏行多行', '价格没配上', '客户认错', '语音听错', '其他'] as const;
 
-const reviewWindow = `
+function reviewWindow(withManualEdited = false) {
+  const manualCol = withManualEdited ? `,
+    (EXISTS (SELECT 1 FROM dispatch.agent_events m
+      WHERE m.account_id = $1 AND m.draft_id = t.draft_id AND m.kind = 'manual_diff' AND m.payload->>'lastTurnId' = t.id::text)
+    OR EXISTS (SELECT 1 FROM dispatch.agent_events c
+      WHERE c.account_id = $1 AND c.draft_id = t.draft_id AND c.kind = 'card' AND c.payload->>'action' = 'catalog-choice'
+        AND c.created_at >= t.created_at AND (next_turn.created_at IS NULL OR c.created_at < next_turn.created_at)
+    )) AS manual_edited` : '';
+  const nextJoin = withManualEdited ? `
+  LEFT JOIN LATERAL (
+    SELECT nt.created_at FROM dispatch.agent_turns nt
+    WHERE nt.account_id = t.account_id AND nt.draft_id = t.draft_id AND (nt.created_at, nt.id) > (t.created_at, t.id)
+    ORDER BY nt.created_at ASC, nt.id ASC LIMIT 1
+  ) next_turn ON true` : '';
+  return `
 WITH turns AS (
   SELECT * FROM dispatch.agent_turns
   WHERE account_id = $1 AND ($2::int IS NULL OR created_at >= now() - $2::int * interval '1 day')
@@ -35,35 +49,86 @@ WITH turns AS (
         OR (e.kind = 'delivery_proposal' AND jsonb_typeof(e.payload->'pendingPriceNames') = 'array'
           AND e.payload->'pendingPriceNames' <> '[]'::jsonb)
         OR (e.kind IN ('change', 'questions') AND e.payload::text ~ '待补价|待填价|未配价|缺价|缺少单价')
-      ))) AS unpriced
-  FROM turns t
+      ))) AS unpriced${manualCol}
+  FROM turns t${nextJoin}
 )
 `;
+}
 
 const attention = "(status IN ('failed', 'interrupted') OR undone OR unpriced)";
+
+export type TopRuleHit = { ruleId: string; decision: 'block' | 'confirm' | 'modify'; layer: string; count: number; turnCount: number };
+
+async function readTopRules(client: PoolClient, accountId: string, days: number | null): Promise<TopRuleHit[]> {
+  const { rows } = await client.query<TopRuleHit>(`
+    WITH window_turns AS (
+      SELECT id FROM dispatch.agent_turns
+      WHERE account_id = $1 AND ($2::int IS NULL OR created_at >= now() - $2::int * interval '1 day')
+    ), rule_hits AS (
+      SELECT e.turn_id, d->>'ruleId' AS rule_id, d->>'decision' AS decision, coalesce(d->>'layer', '') AS layer
+      FROM dispatch.agent_events e JOIN window_turns t ON t.id = e.turn_id
+      CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(e.payload#>'{result,decisions}') = 'array' THEN e.payload#>'{result,decisions}' ELSE '[]'::jsonb END
+      ) d
+      WHERE e.account_id = $1 AND e.kind = 'tool' AND coalesce(d->>'ruleId', '') <> '' AND d->>'decision' IN ('block', 'confirm', 'modify')
+    )
+    SELECT rule_id AS "ruleId", decision, layer, count(*)::int AS count, count(DISTINCT turn_id)::int AS "turnCount"
+    FROM rule_hits GROUP BY rule_id, decision, layer ORDER BY count DESC, rule_id ASC, decision ASC, layer ASC LIMIT 8
+  `, [accountId, days]);
+  return rows;
+}
 
 export function qualityTurns(pool: Pool, accountId: string, params: URLSearchParams) {
   const filter = params.get('filter') ?? 'attention';
   const filters = new Map([
     ['attention', attention], ['failed', "status IN ('failed', 'interrupted')"], ['unpriced', 'unpriced'],
-    ['question', 'question'], ['undone', 'undone'], ['all', 'true'],
+    ['question', 'question'], ['undone', 'undone'], ['manual_edited', 'manual_edited'], ['all', 'true'],
   ]);
   const predicate = filters.get(filter);
   if (!predicate) invalidInput('质检筛选项无效');
   const days = params.get('days') ?? '7';
   if (days !== 'all' && (!/^\d{1,3}$/.test(days) || Number(days) < 1 || Number(days) > 365)) invalidInput('天数须在 1 到 365 天之间，或为 all');
+  const windowDays = days === 'all' ? null : Number(days);
   return readAccount(pool, accountId, async client => {
     await requireAccount(client, accountId);
     const { rows } = await client.query<{
       id: string; scopeId: string; status: string; startRevision: number; endRevision: number; undone: boolean;
-      createdAt: Date; unpriced: boolean; question: boolean; attention: boolean; mistakeStatus: 'open' | 'resolved' | null;
-    }>(`${reviewWindow}
+      createdAt: Date; unpriced: boolean; question: boolean; manualEdited: boolean; attention: boolean;
+      mistakeStatus: 'open' | 'resolved' | null;
+    }>(`${reviewWindow(true)}
       SELECT id, draft_id AS "scopeId", status, start_revision AS "startRevision", end_revision AS "endRevision",
-        undone, created_at AS "createdAt", unpriced, question, ${attention} AS attention,
+        undone, created_at AS "createdAt", unpriced, question, manual_edited AS "manualEdited", ${attention} AS attention,
         (SELECT m.status FROM dispatch.mistake_cases m WHERE m.account_id = $1 AND m.turn_id = flags.id) AS "mistakeStatus"
       FROM flags WHERE ${predicate} ORDER BY created_at DESC, id DESC LIMIT 100
-    `, [accountId, days === 'all' ? null : Number(days)]);
-    return { turns: await turnTimeline(client, accountId, rows) };
+    `, [accountId, windowDays]);
+    const timeline = await turnTimeline(client, accountId, rows);
+    const turnIds = rows.map(row => row.id);
+    const diffsByTurn = new Map<string, Record<string, unknown>[]>();
+    if (turnIds.length) {
+      const { rows: diffRows } = await client.query<{ turnId: string; createdAt: Date; payload: unknown }>(`
+        SELECT "turnId", "createdAt", payload
+        FROM (
+          SELECT payload->>'lastTurnId' AS "turnId", created_at AS "createdAt", seq, payload,
+            row_number() OVER (PARTITION BY payload->>'lastTurnId' ORDER BY created_at DESC, seq DESC) AS rn
+          FROM dispatch.agent_events
+          WHERE account_id = $1 AND kind = 'manual_diff'
+            AND payload->>'lastTurnId' = ANY($2::text[])
+        ) ranked
+        WHERE rn <= 5
+        ORDER BY "createdAt" ASC, seq ASC
+      `, [accountId, turnIds]);
+      for (const row of diffRows) {
+        const list = diffsByTurn.get(row.turnId) ?? [];
+        const payload = isObject(row.payload) ? row.payload : {};
+        list.push({ ...payload, createdAt: row.createdAt.toISOString() });
+        diffsByTurn.set(row.turnId, list);
+      }
+    }
+    const topRules = await readTopRules(client, accountId, windowDays);
+    return {
+      turns: timeline.map(turn => ({ ...turn, manualDiffs: diffsByTurn.get(turn.id) ?? [] })),
+      summary: { topRules },
+    };
   });
 }
 
@@ -99,7 +164,7 @@ export function dashboard(pool: Pool, accountId: string, rates: CostRates) {
     const { rows: [totals] } = await client.query<{
       attentionTurnCount7d: number; missingUnitCount: number; openMistakeCount: number; turnCount: number;
       avgElapsedMs: number | null; inputTokens: number; outputTokens: number; matched: number; attempts: number;
-    }>(`${reviewWindow}
+    }>(`${reviewWindow(false)}
       SELECT (SELECT count(*)::int FROM flags WHERE ${attention}) AS "attentionTurnCount7d",
         (SELECT count(*)::int FROM dispatch.catalog_variants v JOIN dispatch.catalog_products p
           ON p.account_id = v.account_id AND p.id = v.product_id
@@ -118,6 +183,53 @@ export function dashboard(pool: Pool, accountId: string, rates: CostRates) {
     `, [accountId, 7]);
     const { attentionTurnCount7d, missingUnitCount, openMistakeCount, turnCount, avgElapsedMs,
       inputTokens, outputTokens, matched, attempts } = totals;
+    const { rows: [diffStats] } = await client.query<{
+      firstPassDenominator: number; firstPassCorrected: number; saveCount: number; editedLineCount: number;
+      correctedLineCount: number; deletedLineCount: number; addedLineCount: number; topEditedFields: { field: string; count: number }[];
+    }>(`
+      WITH window_turns AS (
+        SELECT id, draft_id, status, undone FROM dispatch.agent_turns
+        WHERE account_id = $1 AND created_at >= now() - $2::int * interval '1 day'
+      ), ai_adds AS (
+        SELECT t.draft_id, (e.payload#>>'{result,added}')::int AS added
+        FROM dispatch.agent_events e JOIN window_turns t ON t.id = e.turn_id
+        WHERE e.account_id = $1 AND t.status = 'completed' AND NOT t.undone AND e.kind = 'tool'
+          AND e.payload->>'name' IN ('import_image', 'edit_draft') AND e.payload#>>'{result,outcome}' = 'applied'
+          AND coalesce(e.payload#>>'{result,added}', '') ~ '^[1-9][0-9]*$'
+      ), diffs AS (
+        SELECT e.draft_id, e.payload FROM dispatch.agent_events e
+        WHERE e.account_id = $1 AND e.kind = 'manual_diff' AND e.created_at >= now() - $2::int * interval '1 day'
+      ), diff_changes AS (
+        SELECT d.draft_id, change->>'kind' AS kind, coalesce(change->>'lineId', '') AS line_id, change->'fields' AS fields,
+          (change->>'kind' = 'deleted' OR (change->>'kind' = 'edited' AND EXISTS (
+            SELECT 1 FROM jsonb_array_elements(
+              CASE WHEN jsonb_typeof(change->'fields') = 'array' THEN change->'fields' ELSE '[]'::jsonb END
+            ) f WHERE f->>'field' IN ('product', 'brand', 'specification', 'unit', 'quantity')
+          ))) AS is_correction
+        FROM diffs d CROSS JOIN LATERAL jsonb_array_elements(
+          CASE WHEN jsonb_typeof(d.payload->'changes') = 'array' THEN d.payload->'changes' ELSE '[]'::jsonb END
+        ) change WHERE coalesce(change->>'lineId', '') <> ''
+      ), field_counts AS (
+        SELECT f->>'field' AS field, count(*)::int AS count FROM diff_changes dc
+        CROSS JOIN LATERAL jsonb_array_elements(
+          CASE WHEN dc.kind = 'edited' AND jsonb_typeof(dc.fields) = 'array' THEN dc.fields ELSE '[]'::jsonb END
+        ) f WHERE coalesce(f->>'field', '') <> '' GROUP BY f->>'field' ORDER BY count DESC, field ASC LIMIT 5
+      )
+      SELECT
+        coalesce((SELECT sum(added)::int FROM ai_adds), 0) AS "firstPassDenominator",
+        (SELECT count(DISTINCT (dc.draft_id::text || ':' || dc.line_id))::int FROM diff_changes dc
+          WHERE dc.is_correction AND dc.draft_id IN (SELECT DISTINCT draft_id FROM ai_adds)) AS "firstPassCorrected",
+        (SELECT count(*)::int FROM diffs) AS "saveCount",
+        (SELECT count(DISTINCT (draft_id::text || ':' || line_id))::int FROM diff_changes WHERE kind = 'edited') AS "editedLineCount",
+        (SELECT count(DISTINCT (draft_id::text || ':' || line_id))::int FROM diff_changes WHERE is_correction) AS "correctedLineCount",
+        (SELECT count(DISTINCT (draft_id::text || ':' || line_id))::int FROM diff_changes WHERE kind = 'deleted') AS "deletedLineCount",
+        (SELECT count(DISTINCT (draft_id::text || ':' || line_id))::int FROM diff_changes WHERE kind = 'added') AS "addedLineCount",
+        coalesce((SELECT jsonb_agg(jsonb_build_object('field', field, 'count', count) ORDER BY count DESC, field ASC)
+          FROM field_counts), '[]'::jsonb) AS "topEditedFields"
+    `, [accountId, 7]);
+    const topRules = await readTopRules(client, accountId, 7);
+    const firstPassNumerator = diffStats.firstPassDenominator
+      ? Math.max(0, diffStats.firstPassDenominator - diffStats.firstPassCorrected) : 0;
     return {
       pulse: { stage, storeCount: stores.length, deliveredCount, pendingPriceCount: doc.pendingPrices,
         knownAmountCents: doc.dueCents, lastActiveAt: account.lastActiveAt },
@@ -125,6 +237,13 @@ export function dashboard(pool: Pool, accountId: string, rates: CostRates) {
       ai7d: { turnCount, avgElapsedMs, inputTokens, outputTokens,
         autoPriceHitRate: { numerator: matched, denominator: attempts, rate: attempts ? matched / attempts : null,
           description: '按每回合每明细最后一次自动配价记录，分子为库内价或熟客价，分母包含这些命中与自动配价后仍留空的明细。' },
+        firstPassRate: { numerator: firstPassNumerator, denominator: diffStats.firstPassDenominator,
+          rate: diffStats.firstPassDenominator ? firstPassNumerator / diffStats.firstPassDenominator : null,
+          description: '近 7 天已完成 AI 录单新增行数作分母，扣减同草稿中被人工修改品名/品牌/规格/单位/数量或删行的去重行数；仅补填缺价不计入识别错误。' },
+        manualDiff7d: { saveCount: diffStats.saveCount, editedLineCount: diffStats.editedLineCount,
+          correctedLineCount: diffStats.correctedLineCount, deletedLineCount: diffStats.deletedLineCount,
+          addedLineCount: diffStats.addedLineCount, topEditedFields: diffStats.topEditedFields },
+        topRules,
         estimatedCostYuan: (inputTokens * rates.inputYuanPerMillion + outputTokens * rates.outputYuanPerMillion) / 1_000_000,
         costRates: rates },
     };
@@ -142,6 +261,10 @@ function customerFields(value: unknown, names: Set<string>) {
   if (Array.isArray(value)) {
     for (const item of value) customerFields(item, names);
   } else if (isObject(value)) {
+    if (value.field === 'customer') {
+      if (typeof value.before === 'string' && value.before.trim()) names.add(value.before.trim());
+      if (typeof value.after === 'string' && value.after.trim()) names.add(value.after.trim());
+    }
     for (const [key, item] of Object.entries(value)) {
       if (typeof item === 'string' && /^(customer|customerName|canonicalName|spokenCustomer|partyName)$/.test(key) && item.trim()) {
         names.add(item.trim());
@@ -163,7 +286,7 @@ function namePattern(term: string) {
   return before + rendered + after;
 }
 
-async function caseRedactor(client: PoolClient, accountId: string, snapshot: Snapshot, extraSource?: unknown) {
+export async function caseRedactor(client: PoolClient, accountId: string, snapshot: Snapshot, extraSource?: unknown) {
   const { customers, aliases } = await readDirectory(client, accountId);
   const names = new Set(customers.map(customer => customer.name.trim()).filter(Boolean));
   customerFields(snapshot, names);
@@ -203,11 +326,14 @@ async function caseRedactor(client: PoolClient, accountId: string, snapshot: Sna
       return phones.get(digits)!;
     }).replace(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, '[邮箱已隐藏]');
   };
-  const schemaValues = /^(id|key|partyKey|linkedPartyKey|partyId|lineId|sheetId|variantId|productId|status|mode|source|medium|role|promptVersion|priceSource|catalogStatus|issuedAt|exportedAt|catalogVariantKey|catalogProductKey)$/;
+  const schemaValues = /^(id|key|partyKey|linkedPartyKey|partyId|lineId|sheetId|variantId|productId|materialId|draftCustomerId|lastTurnId|status|mode|source|medium|role|promptVersion|priceSource|catalogStatus|issuedAt|exportedAt|catalogVariantKey|catalogProductKey)$/;
   const safeDecisionField = (key: string | undefined, value: string) =>
     (key === 'ruleId' && /^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$/.test(value))
     || (key === 'decision' && /^(modify|confirm|block)$/.test(value))
-    || (key === 'layer' && /^(edit|customer_link|catalog|delivery|voice)$/.test(value));
+    || (key === 'layer' && /^(edit|customer_link|catalog|delivery|voice)$/.test(value))
+    || ((key === 'field' || key === 'editedFields') && /^(customer|product|brand|specification|unit|quantity|price)$/.test(value))
+    || (key === 'kind' && /^(edited|deleted|added)$/.test(value))
+    || ((key === 'beforePriceSource' || key === 'afterPriceSource') && /^(spoken|customer_price|customer_history|catalog|manual)$/.test(value));
   function sanitize(value: unknown, key?: string): unknown {
     if (Array.isArray(value)) return value.map(item => sanitize(item, key));
     if (isObject(value)) return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, sanitize(item, name)]));

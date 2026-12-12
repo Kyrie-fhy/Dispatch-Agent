@@ -157,6 +157,29 @@ export const adminOpsScript = `
     var hitNote = num(hit.denominator)
       ? num(hit.numerator) + ' / ' + num(hit.denominator) + ' 条明细由库内价或熟客价自动配成'
       : '近 7 天还没有可统计的配价明细';
+    var firstPass = ai.firstPassRate || {};
+    var manualDiff = ai.manualDiff7d || {};
+    var firstPassText = typeof firstPass.rate === 'number' && isFinite(firstPass.rate) ? (firstPass.rate * 100).toFixed(1) + '%' : '—';
+    var firstPassNote = num(firstPass.denominator)
+      ? num(firstPass.numerator) + ' / ' + num(firstPass.denominator) + ' 行 · ' +
+        num(manualDiff.correctedLineCount) + ' 处人工纠错 / ' + num(manualDiff.addedLineCount) + ' 行手动补录'
+      : '暂无已完成 AI 录单';
+    var topRules = Array.isArray(ai.topRules) ? ai.topRules.slice(0, 5) : [];
+    var decisionMeta = {
+      block: { label: '拦截', tone: 'bad' },
+      confirm: { label: '待确认', tone: 'warn' },
+      modify: { label: '已修正', tone: 'info' }
+    };
+    var topRulesHtml = topRules.length
+      ? '<div class="top-rules-box"><div class="top-rules-head"><span class="section-kicker">高频控制层裁决 Top 5</span>' +
+        '<button type="button" class="btn btn-small btn-secondary" data-nav="quality" data-filter="all">去质检排查 ›</button></div>' +
+        '<div class="rule-summary-bar">' + topRules.map(function (rule) {
+          var meta = Object.prototype.hasOwnProperty.call(decisionMeta, rule.decision)
+            ? decisionMeta[rule.decision] : { label: str(rule.decision || '规则'), tone: 'neutral' };
+          return '<span class="rule-chip">' + badge(meta.label, meta.tone) +
+            ' <code class="mono">' + esc(rule.ruleId) + '</code> <b class="num">× ' + num(rule.count) + '</b></span>';
+        }).join('') + '</div></div>'
+      : '';
     var avg = typeof ai.avgElapsedMs === 'number' && isFinite(ai.avgElapsedMs)
       ? (ai.avgElapsedMs / 1000).toFixed(1) + ' 秒' : '暂无记录';
     var cost = typeof ai.estimatedCostYuan === 'number' && isFinite(ai.estimatedCostYuan)
@@ -171,8 +194,10 @@ export const adminOpsScript = `
       metric('处理回合', num(ai.turnCount) + ' 轮', '') +
       metric('平均响应', esc(avg), '从收到原话到回复结束') +
       metric('自动配价参考命中率', esc(hitRate), hitNote) +
+      metric('AI 一次做对率', esc(firstPassText), firstPassNote) +
       metric('近 7 天预估费用', esc(cost), costNote) +
       '</div>' +
+      topRulesHtml +
       '<div style="margin-top:13px">' + lightsHtml(state.systemStatus) + '</div>' +
       '<p class="metric-note" style="margin-top:9px">' +
       '<span class="help-dot" title="' + esc(costRates.description || costNote) + '">?</span>' +

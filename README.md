@@ -23,7 +23,7 @@ npm ci
 npm run check
 ```
 
-依赖版本由 `package-lock.json` 锁定。`npm run check` 检查 TypeScript 类型、S4 页面构建、业务与页面事件及本地文档链接。检查通过后，`code/dist` 可直接用于当前配送 MVP 的微信预览。GitHub Actions 还在 PostgreSQL 18 上运行 `npm run test:server`。服务启动、检查范围和本地运行方式见 [S5 本地联调](docs/S5本地联调.md#5-运行集成检查)。
+依赖版本由 `package-lock.json` 锁定。`npm run check` 执行 L0 静态与棘轮门禁（WXSS、重模块依赖、不可变迁移、代码行数与空 `catch` 棘轮）、双端增量编译、S4 / S5 / 配送 MVP 三套清单校验、238 项小程序业务与页面事件测试及本地文档链接检查；通过后，`code/dist` 直接留存当前配送 MVP 供微信预览。可使用 `npm run doctor` 运行只读本机环境与工作树自检。GitHub Actions 在 PostgreSQL 18 上额外运行 `npm run test:server` 与 `npm run eval:cases`。服务启动、检查范围和本地运行方式见 [S5 本地联调](docs/S5本地联调.md#5-运行集成检查)。
 
 ## 微信预览
 
@@ -33,7 +33,7 @@ npm run build
 
 上述命令构建当前分支的配送 MVP。微信开发者工具导入项目根目录，运行目录为 `code/dist`。测试号 AppID 填入本地 `project.private.config.json`，仓库用 `touristappid` 占位。启动服务时配置 PostgreSQL、微信会话和 DeepSeek。
 
-`main` 的配送 MVP 包含 A1、A2 送货现场对话、A3 熟客记忆与历史单价沿用及迁移 010～011，提供助手、取货、送货、历史和我的五个固定标签。送货按门店列表进入详情，历史可按趟回看送货单、取货单和对话记录。助手使用 `a1-agent-v5` 和固定工作清单，表单由助手卡片或「我的」入口打开。负责人已在 `2c52066` 的安卓同网预览走通交付主流程。同网手机预览使用对应分支构建的独立副本和隔离试用库。[当前分支与验收](docs/开发任务.md) · [A1 本地联调](docs/S5本地联调.md#a1-对话录单) · [同网预览步骤](docs/S5微信试用.md#单账号同网联调)
+`main` 的配送 MVP 包含 A1 对话录单、A2 送货现场对话、A3 熟客记忆与显式熟客价、货品库自动配价、`/admin` 运营维护后台 v2.0 与数据飞轮错题闭环及迁移 `001`～`014`，提供助手、取货、送货、历史和我的五个固定标签。送货按门店列表进入详情，历史可按趟回看送货单、取货单和对话记录。助手使用 `a1-agent-v5` 和固定工作清单，表单由助手卡片或「我的」入口打开。同网手机预览使用对应分支构建的独立副本和隔离试用库。[当前分支与验收](docs/开发任务.md) · [A1 本地联调](docs/S5本地联调.md#a1-对话录单) · [同网预览步骤](docs/S5微信试用.md#单账号同网联调)
 
 `npm run build:s4` 构建 S4 本地模拟原型。`npm run build:s5` 构建含对账与收款入口的 S5 工作区。`npm run build:s6` 是配送 MVP 默认构建的兼容别名。各命令共用 `code/dist`，运行 `npm run build` 可切回配送 MVP。
 
@@ -50,7 +50,7 @@ code/dist/            小程序构建结果，忽略提交
 code/server/          工作区 API、DeepSeek 接入和 PostgreSQL 迁移
 docs/                 需求、方案、里程碑和验收
 tests/                业务、页面事件和 PostgreSQL 集成检查
-scripts/              构建和文档链接检查
+scripts/              构建、静态门禁、环境自检和文档链接检查
 ```
 
 ## 协作

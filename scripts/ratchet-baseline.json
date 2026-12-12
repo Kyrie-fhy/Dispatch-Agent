@@ -1,0 +1,26 @@
+{
+  "description": "Dispatch Agent 棘轮基线：存量指标只许下降、不许上升；重构降低指标时须在同一 PR 同步调低。",
+  "metrics": {
+    "tsFilesOver1000": 5,
+    "tsFilesOver500": 16,
+    "emptyCatches": 8,
+    "inlineWorkspaceRequests": 35,
+    "distDirMaxKb": 1050
+  },
+  "immutableMigrations": {
+    "001_drafts.sql": "da2383970bd532327828077cc5ba544317d5c20fb7bfb776f628c104751e9d59",
+    "002_formal_trips.sql": "74e350572914b1ca30caabdb0b7185f3ed0079e79f2dc3a049f2704582d8a31d",
+    "003_delivery_review.sql": "82c3eb38541fe08ab6015e6505078f9a110091fa70f9e300ad74e9928f53d083",
+    "004_receipts.sql": "f40de5109075a3a7bdf336cb71b5d499128463d2bc6bbb1ad84254afe96c9fd0",
+    "005_amendments.sql": "06ba03bb71fbbb1a1c167295b0d734d3ca9552d3242b00bb3783b293124c9875",
+    "006_materials.sql": "680948507f74e91440d890ae183b660d508b7ea17deb587d1becc6383b4043e4",
+    "007_text_order_inputs.sql": "2fa40ff914b1a3d955d9be4580819b27a82bda608fa4796dd1461442756d4674",
+    "008_image_order_inputs.sql": "785e38657c6bbf12d023f1d62e937be8612d75f780e781b18090917f91ee2d1b",
+    "009_delivery_execution.sql": "a23ba4b1fbf9384433465cbdbe232a8df6ec037da044a7155337f3e5f73003a3",
+    "010_agent.sql": "f1daac832c5a85454736b5e2c959180368b7e163457976daa0dd83654aa6c26a",
+    "011_customer_aliases.sql": "d926ea60d85d511bfb6812504a006eca9ecee1716d629380641c2304ac3a147f",
+    "012_catalog.sql": "1675231b1e14a9c1e1c2543a4b95d32f4844a0c864f70b57b9a28c97e17cca02",
+    "013_admin_v2.sql": "ec762a42f1e81234039f3c419c64b753b6c91036ccf520d15913931ee2f2bfe7",
+    "014_customer_prices.sql": "27911d1b5a6923a24011b81c64e3bc46ec06597286229b10f8594860e026e02b"
+  }
+}

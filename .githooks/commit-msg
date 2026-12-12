@@ -1,0 +1,24 @@
+#!/usr/bin/env sh
+set -eu
+
+MSG_FILE="${1:-}"
+if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
+  exit 0
+fi
+
+FIRST_LINE=$(head -n 1 "$MSG_FILE" | tr -d '\r')
+
+case "$FIRST_LINE" in
+  Merge\ *|Revert\ *)
+    exit 0
+    ;;
+esac
+
+if ! printf '%s\n' "$FIRST_LINE" | grep -Eq '^(feat|fix|refactor|chore|docs|test|perf|ci|build|revert)(\([a-zA-Z0-9._/-]+\))?!?: .+'; then
+  echo "提交说明格式不符合规范（Conventional Commits）：" >&2
+  echo "  当前首行：$FIRST_LINE" >&2
+  echo "  期望格式：<type>(<scope>): <subject>" >&2
+  echo "  允许类型：feat | fix | refactor | chore | docs | test | perf | ci | build | revert" >&2
+  echo "  示例：chore(build): enable incremental tsc and L0 ratchet guardrails" >&2
+  exit 1
+fi

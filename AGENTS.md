@@ -7,7 +7,7 @@
 | `code/miniprogram/` | 微信小程序源码（五标签主界面与页面）；共用业务规则位于 `code/miniprogram/core/` |
 | `code/server/` | TypeScript 工作区 API、Agent 运行时（`agent/`）、`/admin` 后台（`admin/`）与 SQL 迁移（`migrations/`） |
 | `tests/` | 小程序业务与页面事件模拟测试（`tests/*.test.cjs`）及服务端集成/离线测试（`tests/server/*.test.cjs`） |
-| `scripts/` | 多模式构建脚本（`build.cjs`）与本地文档链接校验（`check-docs.cjs`） |
+| `scripts/` | 增量构建（`build.cjs` / `build-server.cjs`）、L0 静态与棘轮门禁（`check-static.cjs` / `ratchet-baseline.json`）、文档断链校验与 Git 钩子初始化（`setup-hooks.cjs`） |
 | `docs/` | 受追踪的需求、架构、联调、部署与阶段验收文档 |
 
 | 当前任务 | 必读文档（按需查阅，不靠记忆猜测） |
@@ -28,7 +28,7 @@
   - `npm run build:s5`：构建含对账与收款入口的 S5 工作区；
   - `npm run build:server`：编译服务端 TypeScript 至 `code/server-dist/`。
 - **构建产物禁手改**：`code/dist/`（微信开发者工具运行目录）与 `code/server-dist/` 均为构建产物且受 `.gitignore` 排除，**严禁直接手改或提交**。
-- **默认留存口径**：各小程序构建共用 `code/dist/`；`npm run check` 会先验 S4 编译，再构建配送 MVP 并跑测试与文档链接校验，跑完后 `code/dist/` 必须留存配送 MVP。
+- **默认留存口径**：各小程序构建共用 `code/dist/`（默认增量构建，传 `--clean` 全清重建）；`npm run check` 会先跑 L0 静态与棘轮检查、编译双端并校验 S4 / S5 / 配送 MVP 三套清单，跑完后 `code/dist/` 必须留存配送 MVP。
 
 ## 3. 业务与架构硬红线
 
@@ -66,24 +66,26 @@
 - PR 记录实际执行的页面验收及待验证场景，并链接对应阶段验收记录；合并依照当前任务授权及阶段验收情况。
 - 根目录 `AGENTS.md` 只记录项目约定，全局规则由当前生效的全局指令维护；根目录 `CLAUDE.md` 仅作兼容链接（`@AGENTS.md`）。
 
-## 5. 测试快慢分层与验收口径
+## 5. 测试四层分层与验收口径
 
-### 开发中局部快测（秒级反馈）
+### L0 / L1 开发中快测（秒级反馈）
 
 ```bash
-# 小程序核心或页面单测（code/dist 已最新时可省去 npm run build）
+# 新克隆或新工作树首次启用本地 Git 钩子（pre-commit / commit-msg / pre-push）
+npm run setup:hooks
+# L0：≤3 秒零编译静态检查（WXSS、重模块依赖、不可变迁移、棘轮基线、文档断链）
+npm run check:static
+# L1：增量构建 + 定向小程序单测（code/dist 已最新时可直接 npm run test:fast）
 npm run build && node --test tests/<目标文件>.test.cjs
-# 服务端单模块测试（离线如 retry.test.cjs 直跑；数据库用例需配隔离 PG）
-npm run build:server && node --test tests/server/<目标文件>.test.cjs
+# L1：服务端离线单测（无需 PG；数据库用例需配隔离 PG）
+npm run test:server:unit
 ```
 
-### 提交前全量门禁
+### L2 / L3 提交前全量门禁
 
 ```bash
-# 默认必跑（确保 code/dist 最终留存配送 MVP）
+# L2 默认必跑（含 L0、双端增量编译、S4/S5/配送 MVP 三套清单校验、小程序全量测试，留存配送 MVP）
 npm run check
-npm run build:s5 && npm run build
-npm run build:server
 # 改动服务端接口、迁移、事务、货品匹配或 Agent 链路时追加（隔离 PostgreSQL 17）
 npm run test:server
 npm run eval:cases

@@ -2,6 +2,7 @@ import type { DeliveryEdit } from './delivery-execution';
 import { nullablePrice, yuanToCents } from './orders';
 import type { Party } from './settlement';
 import type { CustomerDraft, CustomerOrder, Trip } from './trips';
+import { bulkUnits } from './units';
 
 export interface CustomerAlias {
   customerId: string;
@@ -267,8 +268,8 @@ export function lookupDeliveredPrice(sales: readonly HistoricalSale[], customerI
       .replace(/(\d)(千克|公斤|克)/g, (_, number: string, unit: string) => number + (unit === '克' ? 'g' : 'kg'));
   const unit = key(product.unit);
   if (!unit) return { status: 'no_match' };
-  // 与 core/catalog.ts 整件层（bulkUnits）保持一致：仅允许 件 ↔ 箱 等价，绝不跨层。
-  const isBulk = (value: string) => value === '箱' || value === '件';
+  // 与 core/units.ts 整件层（bulkUnits）保持一致：仅允许 件 ↔ 箱 等价，绝不跨层。
+  const isBulk = (value: string) => bulkUnits.has(value);
   const sameDeliveredUnit = (left: string, right: string) => left === right || (isBulk(left) && isBulk(right));
   const matches = sales.filter(sale => sale.customerId === customerId && sale.deliveryCompleted === true
     && (sale.receivedQuantity === undefined || (Number.isSafeInteger(sale.receivedQuantity) && sale.receivedQuantity > 0))

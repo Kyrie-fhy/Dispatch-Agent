@@ -12,7 +12,7 @@ import { clearCatalogIdentity, itemIdentityChanged, readSaveDraft } from './draf
 import { HttpError } from './http-error';
 import { readCommand, readId, readPreviewInput, uuidPattern, validSheetKey } from './request-input';
 import { catalogPriceUpdate, isUngroundedUnitMismatch, loadCatalog, suggestCatalogChoices, summarizeCatalog, type CatalogPriceUpdate } from './catalog';
-import { catalogKey, customerPriceKey, disambiguateCatalogMatch, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
+import { catalogKey, customerPriceKey, disambiguateCatalogMatch, matchCatalogItem, resolveCatalogAutoPrice } from './catalog-core/catalog';
 import { sameOrSimilarProduct } from './text-orders';
 import { mergePendingConflicts, mergeSourceMaterialIds, type CustomerDraft } from '../miniprogram/core/trips';
 

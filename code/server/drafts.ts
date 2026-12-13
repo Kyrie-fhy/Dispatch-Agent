@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { Pool } from 'pg';
-import { disambiguateCatalogMatch, matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from '../miniprogram/core/catalog';
+import { disambiguateCatalogMatch, matchCatalogChoice, matchCatalogItem, resolveCatalogAutoPrice } from './catalog-core/catalog';
 import { resolveCustomerMention } from '../miniprogram/core/memory';
 import { ItemInput, nullablePrice } from '../miniprogram/core/orders';
 import { clipSourceTextExcerpt, CustomerDraft, emptyTrip, mergePendingConflicts, mergeSourceMaterialIds, PendingImageConflict, TripDraft } from '../miniprogram/core/trips';

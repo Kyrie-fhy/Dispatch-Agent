@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import { catalogKey, exportCatalogCsv, matchCatalogItem, normalizeCatalogSpec, parseCatalogCsv,
-  resolveCatalogAutoPrice, type CatalogRow, type CatalogVariant } from '../../miniprogram/core/catalog';
+  resolveCatalogAutoPrice, type CatalogRow, type CatalogVariant } from '../catalog-core/catalog';
 import { type ItemInput, yuanToCents } from '../../miniprogram/core/orders';
 import { readAccount, readAccountResult, readWorkspace } from '../account-workspace';
 import { brandAliasPrefix, bumpCatalogRevision, catalogImportAnchor, loadCatalog, lockCatalog, saveCatalogRows, summarizeCatalog } from '../catalog';

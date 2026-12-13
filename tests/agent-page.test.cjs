@@ -7607,15 +7607,24 @@ test('7.4-fix-1 keeps core/units zero-dependency and blocks any miniprogram page
   assert.equal(unitsMod.sameUnitTier('ＫＧ', 'kg'), true);
   assert.equal(unitsMod.sameUnitTier('件', '袋'), false);
 
-  // 2. 递归扫描全部页面 JS 与 app.js，禁止传递引入 core/catalog 或 core/pinyin
+  // 2. 编译边界硬隔离：catalog / pinyin 已迁出小程序产物，全部页面 JS 与 app.js 禁止越界或传递引入
   const forbidden = new Set([
     path.join(distRoot, 'core/catalog.js'),
     path.join(distRoot, 'core/pinyin.js'),
   ]);
+  for (const target of forbidden) {
+    assert.equal(fs.existsSync(target), false,
+      `纯服务端重模块不得出现在小程序构建产物中：${path.relative(distRoot, target)}`);
+  }
+  const distPrefix = distRoot + path.sep;
   const entries = [path.join(distRoot, 'app.js'), ...collectJsFiles(pagesRoot)];
   assert.ok(entries.length > 5, '应扫描到全部小程序页面 JS');
   for (const entry of entries) {
     const deps = transitiveDeps(entry);
+    for (const dep of deps) {
+      assert.equal(dep.startsWith(distPrefix), true,
+        `${path.relative(distRoot, entry)} 不得越界引入小程序产物外模块：${dep}`);
+    }
     for (const target of forbidden) {
       assert.equal(deps.has(target), false,
         `${path.relative(distRoot, entry)} 不得传递引入 ${path.relative(distRoot, target)}`);

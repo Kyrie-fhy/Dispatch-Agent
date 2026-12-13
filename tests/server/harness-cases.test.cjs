@@ -7,7 +7,7 @@ const { test } = require('node:test');
 const { isDeepStrictEqual } = require('node:util');
 const { Pool } = require('pg');
 const { catalogCsvColumns, catalogKey, hasQuotedLinePrice, matchCatalogItem, quotedLinePrices, resolveCatalogAutoPrice } =
-  require('../../code/server-dist/miniprogram/core/catalog');
+  require('../../code/server-dist/server/catalog-core/catalog');
 const { money, yuanToCents } = require('../../code/server-dist/miniprogram/core/orders');
 const { CatalogStore, loadCatalog } = require('../../code/server-dist/server/catalog');
 const { readAccount } = require('../../code/server-dist/server/account-workspace');

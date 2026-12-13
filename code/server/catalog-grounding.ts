@@ -1,10 +1,10 @@
 import {
   catalogKey, modifierStems, normalizeCatalogSpec, parseSpecTokens, sameUnitTier,
   type CatalogVariant,
-} from '../miniprogram/core/catalog';
+} from './catalog-core/catalog';
 import type { CustomerDirectory } from '../miniprogram/core/memory';
 import { yuanToCents, type ItemInput } from '../miniprogram/core/orders';
-import { toPinyinTokens } from '../miniprogram/core/pinyin';
+import { toPinyinTokens } from './catalog-core/pinyin';
 import { spokenNumbers } from '../miniprogram/core/spoken-numbers';
 import type { CustomerDraft } from '../miniprogram/core/trips';
 

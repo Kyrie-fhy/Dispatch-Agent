@@ -1,8 +1,8 @@
-import { lookupDeliveredPrice, normalizeMemoryText, type CustomerPriceRecord, type HistoricalSale } from './memory';
-import { spokenNumbers } from './spoken-numbers';
-import { money, nullablePrice, yuanToCents, type ItemInput } from './orders';
+import { lookupDeliveredPrice, normalizeMemoryText, type CustomerPriceRecord, type HistoricalSale } from '../../miniprogram/core/memory';
+import { spokenNumbers } from '../../miniprogram/core/spoken-numbers';
+import { money, nullablePrice, yuanToCents, type ItemInput } from '../../miniprogram/core/orders';
 import { pinyinSimilarity, toFuzzyPinyinTokens, toPinyinTokens } from './pinyin';
-import { bulkUnits, pieceUnits, sameUnitTier, unitTier, type UnitTier } from './units';
+import { bulkUnits, pieceUnits, sameUnitTier, unitTier, type UnitTier } from '../../miniprogram/core/units';
 
 export { bulkUnits, pieceUnits, sameUnitTier, unitTier, type UnitTier };
 

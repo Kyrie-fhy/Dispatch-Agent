@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
-import { matchCatalogItem, type CatalogVariant } from '../miniprogram/core/catalog';
+import { matchCatalogItem, type CatalogVariant } from './catalog-core/catalog';
 import { resolveCustomerMention } from '../miniprogram/core/memory';
 import { emptyItem, isObject, ItemInput, yuanToCents } from '../miniprogram/core/orders';
 import { textFields, textOrderLimit, validTextField } from '../miniprogram/core/text-order';

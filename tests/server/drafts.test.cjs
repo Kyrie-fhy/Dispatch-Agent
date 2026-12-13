@@ -15,7 +15,7 @@ const { configuredImageModel, configuredTextModel, imagePromptVersion, textPromp
 const { configuredSpeechModel, configuredVoiceCorrector, correctVoiceText, sanitizeVoiceCorrection } =
   require('../../code/server-dist/server/voice');
 const { CatalogStore } = require('../../code/server-dist/server/catalog');
-const { catalogCsvColumns } = require('../../code/server-dist/miniprogram/core/catalog');
+const { catalogCsvColumns } = require('../../code/server-dist/server/catalog-core/catalog');
 const { configuredAgentModel, agentPrompt, agentPromptVersion, agentTools } = require('../../code/server-dist/server/agent/model');
 const { configuredIntentModel, intentPromptVersion } = require('../../code/server-dist/server/agent/intent');
 const { configuredDeliveryModel, deliveryPromptVersion } = require('../../code/server-dist/server/agent/delivery-model');

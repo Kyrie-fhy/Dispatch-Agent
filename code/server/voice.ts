@@ -1,4 +1,4 @@
-import { catalogKey, type CatalogVariant } from '../miniprogram/core/catalog';
+import { catalogKey, type CatalogVariant } from './catalog-core/catalog';
 import type { CustomerDirectory } from '../miniprogram/core/memory';
 import { isObject } from '../miniprogram/core/orders';
 import { spokenNumbers } from '../miniprogram/core/spoken-numbers';

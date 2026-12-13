@@ -138,9 +138,20 @@ function transitiveTsDeps(entryFile) {
   return visited;
 }
 
-const forbiddenHeavyModules = new Set([
+const forbiddenMiniprogramFiles = [
   path.join(root, 'code/miniprogram/core/catalog.ts'),
   path.join(root, 'code/miniprogram/core/pinyin.ts'),
+];
+for (const file of forbiddenMiniprogramFiles) {
+  if (fs.existsSync(file)) {
+    errors.push(`纯服务端重模块严禁放回小程序目录：${rel(file)}`);
+  }
+}
+
+const serverRoot = path.join(root, 'code/server') + path.sep;
+const forbiddenHeavyModules = new Set([
+  path.join(root, 'code/server/catalog-core/catalog.ts'),
+  path.join(root, 'code/server/catalog-core/pinyin.ts'),
 ]);
 const pageEntries = [
   path.join(root, 'code/miniprogram/app.ts'),
@@ -149,9 +160,9 @@ const pageEntries = [
 
 for (const entry of pageEntries) {
   const deps = transitiveTsDeps(entry);
-  for (const forbidden of forbiddenHeavyModules) {
-    if (deps.has(forbidden)) {
-      errors.push(`小程序入口禁止直接或传递引入重模块：${rel(entry)} -> ${rel(forbidden)}`);
+  for (const dep of deps) {
+    if (forbiddenHeavyModules.has(dep) || dep.startsWith(serverRoot)) {
+      errors.push(`小程序入口禁止直接或传递引入服务端或重模块：${rel(entry)} -> ${rel(dep)}`);
     }
   }
 }

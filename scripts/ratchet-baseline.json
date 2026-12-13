@@ -5,7 +5,7 @@
     "tsFilesOver500": 16,
     "emptyCatches": 0,
     "inlineWorkspaceRequests": 35,
-    "distDirMaxKb": 1050
+    "distDirMaxKb": 920
   },
   "immutableMigrations": {
     "001_drafts.sql": "da2383970bd532327828077cc5ba544317d5c20fb7bfb776f628c104751e9d59",

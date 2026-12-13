@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import {
   catalogKey, matchCatalogChoice, matchCatalogItem, parseCatalogCsv, resolveCatalogAutoPrice,
   type CatalogMatch, type CatalogRow, type CatalogVariant,
-} from '../miniprogram/core/catalog';
+} from './catalog-core/catalog';
 import { nullablePrice } from '../miniprogram/core/orders';
 import type { TripDraft } from '../miniprogram/core/trips';
 import { readAccount, requireActiveAccount, workspaceDraft, writeAccount } from './account-workspace';

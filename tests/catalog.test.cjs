@@ -4,9 +4,9 @@ const {
   bulkUnits, catalogCsvColumns, customerPriceKey, disambiguateCatalogMatch, exportCatalogCsv, extractCatalogAliases, hasQuotedLinePrice,
   matchCatalogChoice, matchCatalogItem, parseCatalogCsv, parseSpecTokens, pieceUnits, quotedLinePrices, resolveCatalogAutoPrice,
   sameUnitTier, unitTier,
-} = require('../code/dist/core/catalog');
+} = require('../code/server-dist/server/catalog-core/catalog');
 const { lookupDeliveredPrice, lookupHistoricalPrice, collectHistoricalSales } = require('../code/dist/core/memory');
-const { toPinyinTokens, toFuzzyPinyinTokens, pinyinSimilarity } = require('../code/dist/core/pinyin');
+const { toPinyinTokens, toFuzzyPinyinTokens, pinyinSimilarity } = require('../code/server-dist/server/catalog-core/pinyin');
 const { isDraft, preview } = require('../code/dist/core/orders');
 const { pickingList, previewTrip } = require('../code/dist/core/trips');
 

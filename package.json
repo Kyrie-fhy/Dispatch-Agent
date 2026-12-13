@@ -9,7 +9,7 @@
     "build:s4": "node scripts/build.cjs",
     "build:s5": "node scripts/build.cjs --wechat-workspace",
     "build:s6": "npm run build",
-    "test": "npm run build && node --test tests/*.test.cjs",
+    "test": "npm run build:server && npm run build && node --test tests/*.test.cjs",
     "test:fast": "node --test tests/*.test.cjs",
     "check:docs": "node scripts/check-docs.cjs",
     "check:static": "node scripts/check-static.cjs",

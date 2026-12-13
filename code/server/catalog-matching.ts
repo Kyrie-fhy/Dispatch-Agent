@@ -2,7 +2,7 @@ import {
   catalogKey, disambiguateCatalogMatch, matchCatalogItem, normalizeCatalogSpec, quotedLinePrices,
   resolveCatalogAutoPrice, sameUnitTier,
   type CatalogMatch, type CatalogVariant,
-} from '../miniprogram/core/catalog';
+} from './catalog-core/catalog';
 import type { CustomerDirectory, CustomerPriceRecord, HistoricalSale } from '../miniprogram/core/memory';
 import { nullablePrice, yuanToCents, type ItemInput } from '../miniprogram/core/orders';
 import type { CustomerDraft, TripDraft } from '../miniprogram/core/trips';

@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { test } = require('node:test');
-const { exportCatalogCsv } = require('../../code/server-dist/miniprogram/core/catalog');
+const { exportCatalogCsv } = require('../../code/server-dist/server/catalog-core/catalog');
 const { CatalogStore } = require('../../code/server-dist/server/catalog');
 const { isolatedDatabase, start, login, read, saveCustomers } = require('./harness-cases.test.cjs');
 

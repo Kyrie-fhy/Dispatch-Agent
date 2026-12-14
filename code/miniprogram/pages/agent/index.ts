@@ -186,6 +186,8 @@ Page({
   thumbFailures: new Set<string>(),
   thumbErrorRetried: new Set<string>(),
   thumbLoading: false,
+  undoConfirming: false,
+  undoConfirmSeq: 0,
 
   onShow(): Promise<void> | undefined {
     this.visible = true;
@@ -315,6 +317,8 @@ Page({
     this.thumbFailures.clear();
     this.thumbErrorRetried.clear();
     this.thumbLoading = false;
+    this.undoConfirming = false;
+    this.undoConfirmSeq += 1;
     this.draft = null;
     this.turns = [];
     this.pending.clear();
@@ -2751,13 +2755,72 @@ Page({
     apply();
   },
 
-  undo(event: WechatMiniprogram.TouchEvent) {
-    if (this.data.polling) return;
+  undo(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
     const id = String(event.currentTarget.dataset.id ?? '');
+    const draft = this.draft;
+    const turn = this.data.turns.find(item => item.id === id);
+    if (!id || !turn?.canUndo || !draft || !agentSession.token ||
+      this.data.confirmed || this.data.busy || this.data.polling || this.undoConfirming) return;
+    if (typeof wx.showModal !== 'function') return this.performUndo(id);
+    const seq = ++this.undoConfirmSeq;
+    this.undoConfirming = true;
+    const generation = this.generation;
+    const token = agentSession.token;
+    const draftId = draft.id;
+    const revision = draft.revision;
+    const count = turn.changes.length;
+    const onOpenFailed = () => {
+      const current = seq === this.undoConfirmSeq;
+      if (current) this.undoConfirming = false;
+      if (!current || generation !== this.generation || token !== agentSession.token) return;
+      this.setData({ error: '确认框打开失败，请重试。' });
+    };
+    try {
+      wx.showModal({
+        title: '撤回这一步',
+        content: count > 0
+          ? `撤回后本趟订单将退回这一步之前（取消本轮 ${count} 条改动），无法恢复，确定撤回吗？`
+          : '撤回后本趟订单将退回这一步之前，无法恢复，确定撤回吗？',
+        confirmText: '确认撤回',
+        cancelText: '取消',
+        confirmColor: '#C81E1E',
+        success: ({ confirm }) => {
+          const current = seq === this.undoConfirmSeq;
+          if (current) this.undoConfirming = false;
+          if (!confirm || !current || generation !== this.generation || token !== agentSession.token) return;
+          if (this.data.confirmed || this.data.busy || this.data.polling ||
+            this.draft?.id !== draftId || this.draft.revision !== revision ||
+            !this.data.turns.some(item => item.id === id && item.canUndo)) {
+            this.notify('本趟订单已更新，请重新核对');
+            return;
+          }
+          void this.performUndo(id);
+        },
+        fail: onOpenFailed,
+      });
+    } catch {
+      onOpenFailed();
+    }
+    return;
+  },
+
+  performUndo(id: string): Promise<void> | undefined {
+    if (!id || !this.draft || !agentSession.token || this.data.confirmed || this.data.busy || this.data.polling ||
+      !this.data.turns.some(item => item.id === id && item.canUndo)) return;
     this.card('undo');
     return this.run(async () => {
-      try { await this.request(`/agent/turns/${id}/undo`, {}); }
-      finally { await this.reload(); }
+      const generation = this.generation;
+      const token = agentSession.token;
+      let succeeded = false;
+      try {
+        await this.request(`/agent/turns/${id}/undo`, {});
+        succeeded = true;
+      } finally {
+        await this.reload();
+      }
+      if (succeeded && generation === this.generation && token === agentSession.token) {
+        this.notify('已撤回这一步');
+      }
     });
   },
 

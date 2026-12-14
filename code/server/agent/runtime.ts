@@ -12,54 +12,28 @@ import { readSaveDraft } from '../draft-input';
 import { reconcilePendingConflicts } from '../drafts';
 import { HttpError } from '../http-error';
 import { overlappingItems, readDirectory } from '../memory';
-import type { ModelTrace } from '../text-model';
-import { isPlaceholder, normalized, readImageOrder, readable, targetRows, TextOrders,
-  type ProductConflict, type SkippedDuplicate } from '../text-orders';
+import { isPlaceholder, normalized, readable, targetRows, TextOrders } from '../text-orders';
 import { TripStore } from '../trips';
 import { clipDecisions, type ControlDecision } from './decisions';
 import { invalidTool, prepareEdits, PreviousQuestions } from './edit';
+import { diffAddedByCustomer, executeImportImageTool, imageConflictQuestions, issueQuestions,
+  runImagePipeline, skippedDuplicateHint, summarizeRawImageExtraction, turnTimeoutMs, withDeadline,
+  type CustomerMerge, type CustomerTouch, type ImportedImageSummary, type ImportImageToolResult,
+  type RecognizedImage } from './image-pipeline';
 import { AgentMessage, AgentModel, AgentModelTrace, AgentReply, agentPrompt, agentPromptVersion, otherPrompt, summarizeToolCalls } from './model';
 import { AgentStore, checkDraft, event, Input, saveChange, TurnKey } from './store';
 import type { Intent, IntentModel } from './intent';
 import { runDelivery } from './delivery';
 import type { DeliveryModel } from './delivery-model';
 
-type RecognizedImage = Awaited<ReturnType<TextOrders['recognizeImage']>>;
-type FailedImage = { imageIndex: number; materialId: string; error: HttpError; phase: 'recognize' | 'import' };
-type ImportedImageSummary = { imageIndex: number; customer: string; added: number; unnamed: boolean };
-type CustomerTouch = { customerId: string; customer: string; added: number; unnamed: boolean };
-type CustomerMerge = { fromId: string; toId: string };
+export { imageConflictQuestions, skippedDuplicateHint, summarizeRawImageExtraction, turnTimeoutMs };
+
 type RoundCustomerEntry = { customerId: string; customer: string; imageIndexes: number[]; fromText: boolean;
   added: number; unnamed: boolean };
 type Run = { key: TurnKey; input: Input; revision: number; signal: AbortSignal; previous?: PreviousQuestions;
   checkSession: () => Promise<unknown>; readRevision?: number; used: number; lines: string[]; questions: Question[];
   customerLinks: CustomerLink[]; justImportedFromImages: ImportedImageSummary[];
   roundCustomers: Map<string, RoundCustomerEntry>; latestCustomerNames: Map<string, string> };
-
-const isolatablePhase1Codes = new Set(['image_model_failed', 'invalid_image_result', 'image_model_unavailable']);
-const isolatablePhase2Codes = new Set(['invalid_image_result', 'image_model_failed']);
-
-function failedImageQuestion(failed: readonly FailedImage[]): Question | undefined {
-  if (!failed.length) return undefined;
-  const indexes = [...new Set(failed.map(entry => entry.imageIndex))].sort((a, b) => a - b);
-  return {
-    customer: '',
-    text: `第 ${indexes.join('、')} 张图暂未识别成功，已保留在底部缩略图，可点选后重发。`,
-    options: [],
-  };
-}
-
-function diffAddedByCustomer(before: TripDraft, after: TripDraft): CustomerTouch[] {
-  const beforeItemIds = new Set(targetRows(before).filter(({ item }) => !isPlaceholder(item)).map(({ item }) => item.id));
-  const touched: CustomerTouch[] = [];
-  for (const customer of after.customers) {
-    const added = customer.items.filter(item => !isPlaceholder(item) && !beforeItemIds.has(item.id)).length;
-    if (added <= 0) continue;
-    const name = customer.customer.trim();
-    touched.push({ customerId: customer.id, customer: name, added, unnamed: !name });
-  }
-  return touched;
-}
 
 function formatRoundSources(imageIndexes: number[], fromText: boolean, separator = '、'): string {
   const parts: string[] = [];
@@ -164,12 +138,6 @@ function recordLatestNames(run: Run, draft: TripDraft) {
 
 const emptyIntent: Intent = { draft: false, query: false, preview: false, answering: false };
 const draftTools = ['edit_draft', 'ask_user'] as const;
-const imageConcurrency = 3;
-
-// 图片越多，识别越久；2 张以内保持 60 秒，之后每多一张加 10 秒，最多 120 秒。
-export function turnTimeoutMs(imageCount: number) {
-  return Math.min(120_000, 60_000 + Math.max(0, imageCount - 2) * 10_000);
-}
 
 function customerOption(number: number, name: string) {
   return `客户 ${number}（${name}）`;
@@ -203,91 +171,6 @@ function plan(intent: Intent, imageCount: number, answering: boolean, received: 
   return steps;
 }
 
-function issueQuestions(issues: unknown[] = []): Question[] {
-  return issues.flatMap(issue => typeof issue === 'string' ? [{ customer: '', text: issue, options: [] }]
-    : isObject(issue) && typeof issue.message === 'string' ? [{ customer: '', text: issue.message, options: [] }] : []);
-}
-
-export function imageConflictQuestions(conflicts: readonly ProductConflict[]): Question[] {
-  const labels = conflicts.map(conflict => [conflict.brand, conflict.product, conflict.specification].filter(Boolean).join(' '));
-  const usedOptions = new Set<string>();
-  return conflicts.map((conflict, index) => {
-    const label = labels[index];
-    const existingUnit = conflict.existingRow.unit || conflict.unit;
-    const incomingUnit = conflict.unit || conflict.existingRow.unit;
-    const existingDesc = conflict.existingRow.quantity
-      ? `${conflict.existingRow.quantity}${existingUnit ? ` ${existingUnit}` : ''}` : '未填数量';
-    const incomingDesc = conflict.quantity
-      ? `${conflict.quantity}${incomingUnit ? ` ${incomingUnit}` : ''}` : '未填数量';
-    const validQty = /^[1-9]\d*$/.test(conflict.quantity) && Boolean(incomingUnit);
-    const sameQty = conflict.quantity === conflict.existingRow.quantity;
-    const multi = conflicts.length > 1;
-    const replaceOption = `改成 ${conflict.quantity} ${incomingUnit}`;
-    const addOption = `加上 ${conflict.quantity} ${incomingUnit}`;
-    const quantityOptions = validQty
-      ? (sameQty ? [addOption] : [replaceOption, addOption])
-      : [];
-    const longestQuantity = quantityOptions.reduce((max, option) => Math.max(max, option.length), 0);
-    const canChange = quantityOptions.length > 0 && longestQuantity <= (multi ? 84 : 100);
-    const prefixLimit = canChange ? Math.min(93, 99 - longestQuantity) : 93;
-    const name = labels.some((other, i) => other === label && conflicts[i].customer !== conflict.customer)
-      ? `${conflict.customer}·${label}` : label;
-    const clippedName = (limit: number) => name.slice(0, limit).replace(/[\uD800-\uDBFF]$/, '').trimEnd();
-    const optionsFor = (prefix: string) => [
-      ...(canChange ? quantityOptions.map(option => multi ? `${prefix} ${option}` : option) : []),
-      multi ? `保留「${prefix}」原明细` : '保留原明细',
-    ];
-    let options = optionsFor(clippedName(prefixLimit));
-    for (let number = index + 1; options.some(option => usedOptions.has(option)); number++) {
-      const suffix = `（${number}）`;
-      options = optionsFor(clippedName(prefixLimit - suffix.length) + suffix);
-    }
-    for (const option of options) usedOptions.add(option);
-    if (canChange) {
-      return { customer: conflict.customer,
-        text: `「${conflict.customer} · ${label}」订单本里已有 ${existingDesc}，新图是 ${incomingDesc}，要怎么处理？`,
-        options };
-    }
-    return { customer: conflict.customer,
-      text: `「${conflict.customer} · ${label}」订单本里已有 ${existingDesc}，新图信息不完整或有差异（${incomingDesc}），请核对后直接修改或保留原明细。`,
-      options };
-  });
-}
-
-export function skippedDuplicateHint(skipped: readonly SkippedDuplicate[]): string {
-  if (!skipped.length) return '';
-  return `已自动跳过 ${skipped.length} 条截图重复行（如 ${skipped[0].product}）`;
-}
-
-function imageSkippedDecisions(skipped: readonly SkippedDuplicate[] = []): ControlDecision[] {
-  return skipped.map(row => ({
-    ruleId: 'edit.image_exact_duplicate_skipped',
-    decision: 'modify',
-    layer: 'edit',
-    reason: '续截图片与订单本已有明细完全一致，已自动跳过不阻断新货录入',
-    target: `${row.customer} ${row.product}`.trim(),
-  }));
-}
-
-function imageConflictDecisions(conflicts: readonly ProductConflict[] = []): ControlDecision[] {
-  return conflicts.map(row => ({
-    ruleId: 'edit.duplicate_product_ambiguity',
-    decision: 'confirm',
-    layer: 'edit',
-    reason: '续截图片存在同款异数或信息不全，已仅拦截冲突行待人工确认',
-    target: `${row.customer} ${row.product}`.trim(),
-  }));
-}
-
-function withDeadline<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const timeout = () => reject(signal.reason);
-    signal.addEventListener('abort', timeout, { once: true });
-    if (signal.aborted) timeout();
-    void promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', timeout));
-  });
-}
-
 function readQuestions(args: Record<string, unknown>): Question[] {
   if (!Array.isArray(args.questions) || args.questions.length < 1 || args.questions.length > 64) invalidTool();
   return args.questions.map((value: unknown) => {
@@ -309,54 +192,6 @@ function summarizeOperations(value: unknown) {
   if (!Array.isArray(value)) return value;
   const text = JSON.stringify(value);
   return text.length <= 2_000 ? value : { truncated: true, count: value.length, json: text.slice(0, 2_000) };
-}
-
-const rawImageFields = ['customer', 'product', 'brand', 'specification', 'unit', 'quantity', 'price'] as const;
-const maxRawImageOperations = 64;
-
-function clipSafeText(value: string, max: number): string {
-  return Array.from(value)
-    .slice(0, max)
-    .join('')
-    .replace(/\0/g, '')
-    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '');
-}
-
-type RawImageOperationSummary = Partial<Record<typeof rawImageFields[number], string>>;
-type RawImageExtractionSummary = {
-  operationCount: number;
-  truncated: boolean;
-  question?: string;
-  operations: RawImageOperationSummary[];
-};
-
-export function summarizeRawImageExtraction(output: unknown): RawImageExtractionSummary | undefined {
-  if (!isObject(output)) return undefined;
-  const hasOperations = Array.isArray(output.operations);
-  const rawQuestion = typeof output.question === 'string' ? output.question.trim() : '';
-  if (!hasOperations && !rawQuestion) return undefined;
-  const sourceOperations: unknown[] = Array.isArray(output.operations) ? output.operations : [];
-  const operations: RawImageOperationSummary[] = [];
-  for (const entry of sourceOperations.slice(0, maxRawImageOperations)) {
-    if (!isObject(entry)) continue;
-    const row: RawImageOperationSummary = {};
-    for (const field of rawImageFields) {
-      const value = entry[field];
-      const trimmed = typeof value === 'string'
-        ? value.trim()
-        : (field === 'quantity' || field === 'price') && typeof value === 'number' && Number.isFinite(value)
-          ? String(value) : '';
-      if (trimmed) row[field] = clipSafeText(trimmed, 80);
-    }
-    if (Object.keys(row).length) operations.push(row);
-  }
-  const question = rawQuestion ? clipSafeText(rawQuestion, 200) : '';
-  return {
-    operationCount: sourceOperations.length,
-    truncated: sourceOperations.length > maxRawImageOperations,
-    ...(question ? { question } : {}),
-    operations,
-  };
 }
 
 function summarizeEditResult(result: Record<string, unknown>) {
@@ -497,144 +332,24 @@ export class AgentRuntime {
       }
 
       const materialCount = input.materialIds.length;
-      const outcomes: ({ id: string; imageIndex: number; recognized: RecognizedImage } | undefined)[] = new Array(materialCount);
-      const imageQuestions: Question[][] = input.materialIds.map(() => []);
-      const phase1Failures: (FailedImage | undefined)[] = new Array(materialCount);
-      const controller = new AbortController();
-      const abortImages = () => controller.abort();
-      signal.addEventListener('abort', abortImages, { once: true });
-      if (signal.aborted) controller.abort();
-      let fatal: unknown;
-      const failImages = (error: unknown) => {
-        if (fatal === undefined) fatal = error;
-        controller.abort();
-      };
-      // 有界并发池：最多 3 路同时识别，结果仍按原始图片顺序回填。
-      let cursor = 0;
-      const recognize = async () => {
-        for (;;) {
-          if (controller.signal.aborted) return;
-          const index = cursor++;
-          if (index >= materialCount) return;
-          const id = input.materialIds[index];
-          const stepId = `image-${index}`;
-          const traces: ModelTrace[] = [];
-          try {
-            await begin(stepId);
-            const image = readImageOrder({ draftId: key.draftId, revision: run.revision, materialId: id, requestId: randomUUID() });
-            const recognized = await withDeadline(this.orders.recognizeImage(key.account, image,
-              { signal: controller.signal, trace: value => traces.push(value) }), controller.signal);
-            outcomes[index] = { id, imageIndex: index + 1, recognized };
-            await step(stepId, 'done');
-          } catch (error) {
-            if (error instanceof HttpError && ['duplicate_order_image', 'unsupported_order_image'].includes(error.code)) {
-              imageQuestions[index].push({ customer: '', text: error.message, options: [] });
-              try {
-                await step(stepId, 'needs_input', error.message);
-              } catch (stepError) {
-                failImages(stepError);
-              }
-            } else if (materialCount >= 2 && !signal.aborted && error instanceof HttpError
-              && isolatablePhase1Codes.has(error.code)) {
-              // 多图回合单张识别失败时仅隔离该图，不中止其余并发识别，并如实记录 tool 错误与 step 失败态。
-              phase1Failures[index] = { imageIndex: index + 1, materialId: id, error, phase: 'recognize' };
-              try {
-                await this.traceTool(run, 'import_image', { materialId: id }, { outcome: 'error', errorCode: error.code });
-                await step(stepId, 'failed', error.message);
-              } catch (stepError) {
-                failImages(stepError);
-              }
-            } else {
-              failImages(error);
-            }
-          } finally {
-            // 并发取消后已启动的识别仍要把 trace 落库，再结束 worker。
-            try {
-              for (const trace of traces) await this.store.append(key, 'model', { ...trace, materialId: id });
-            } catch (traceError) {
-              // trace 写入失败也要通过 failImages 中止并发池，等所有已启动 worker 收尾后再抛首个致命错误。
-              failImages(traceError);
-            }
-          }
-        }
-      };
-      try {
-        await Promise.all(Array.from({ length: Math.min(imageConcurrency, materialCount) }, recognize));
-      } finally {
-        signal.removeEventListener('abort', abortImages);
-      }
-      if (fatal !== undefined) throw fatal;
-      const failedImages = phase1Failures.filter((item): item is FailedImage => item !== undefined);
-      if (materialCount >= 2 && failedImages.length === materialCount && !intent.draft) {
-        throw failedImages[0].error;
-      }
-      for (const questions of imageQuestions) run.questions.push(...questions);
-      const images = outcomes.filter((image): image is { id: string; imageIndex: number; recognized: RecognizedImage } => image !== undefined);
-      const skippedImageIndices: number[] = [];
-      if (input.materialIds.length) {
-        await begin('merge');
-        const imageConflicts: ProductConflict[] = [];
-        for (const image of images) {
-          let result: Awaited<ReturnType<AgentRuntime['tool']>>;
-          try {
-            result = await this.tool(run, 'import_image', { materialId: image.id }, image.recognized);
-          } catch (error) {
-            if (materialCount >= 2 && !signal.aborted && error instanceof HttpError && isolatablePhase2Codes.has(error.code)) {
-              failedImages.push({ imageIndex: image.imageIndex, materialId: image.id, error, phase: 'import' });
-              await step(`image-${image.imageIndex - 1}`, 'failed', error.message);
-              continue;
-            }
-            throw error;
-          }
-          if ('added' in result && typeof result.added === 'number') {
-            if ('touched' in result && Array.isArray(result.touched) && result.touched.length) {
-              for (const touch of result.touched as CustomerTouch[]) {
-                run.justImportedFromImages.push({
-                  imageIndex: image.imageIndex,
-                  customer: touch.customer,
-                  added: touch.added,
-                  unnamed: touch.unnamed,
-                });
-              }
-              recordRoundTouches(run, result.touched as CustomerTouch[],
-                { imageIndex: image.imageIndex }, 'merges' in result ? result.merges as CustomerMerge[] : undefined);
-            }
-            if (result.added > 0) {
-              run.lines.push(`图片新增 ${result.added} 行`);
-              if ('skippedHint' in result && typeof result.skippedHint === 'string' && result.skippedHint) {
-                run.lines.push(result.skippedHint);
-              }
-            } else if ('allSkipped' in result && result.allSkipped) {
-              skippedImageIndices.push(image.imageIndex);
-            } else if ('skippedHint' in result && typeof result.skippedHint === 'string' && result.skippedHint) {
-              run.lines.push(result.skippedHint);
-            }
-            if ('conflicts' in result && result.conflicts) {
-              imageConflicts.push(...result.conflicts);
-            }
-          } else if ('issues' in result) run.questions.push(...issueQuestions(result.issues));
-        }
-        failedImages.sort((a, b) => a.imageIndex - b.imageIndex);
-        if (materialCount >= 2 && failedImages.length === materialCount && !intent.draft) {
-          throw failedImages[0].error;
-        }
-        if (skippedImageIndices.length > 0) {
-          skippedImageIndices.sort((a, b) => a - b);
-          if (failedImages.length === 0 && !run.lines.length && skippedImageIndices.length === materialCount) {
-            run.lines.push('图片内容本趟都已记过，未重复录入');
-          } else {
-            run.lines.push(`第 ${skippedImageIndices.join('、')} 张图内容本趟已记过，未重复录入`);
-          }
-        }
-        run.questions.push(...imageConflictQuestions(imageConflicts));
-        const failedQuestion = failedImageQuestion(failedImages);
-        if (failedQuestion) run.questions.push(failedQuestion);
-        const mergeLines = [
-          ...run.lines,
-          ...(failedImages.length ? [`${failedImages.length} 张图暂未识别成功`] : []),
-        ];
-        await step('merge', run.questions.length ? 'needs_input' : 'done', mergeLines.join('；') || '没有新增明细');
-      }
+      const { failedImages, skippedImageIndices } = await runImagePipeline({
+        key,
+        materialIds: input.materialIds,
+        intentDraft: intent.draft,
+        getRevision: () => run.revision,
+        signal,
+        orders: this.orders,
+        begin,
+        step,
+        appendModelTrace: (trace, materialId) => this.store.append(key, 'model', { ...trace, materialId }),
+        traceToolError: (materialId, errorCode) => this.traceTool(run, 'import_image', { materialId }, { outcome: 'error', errorCode }),
+        importImage: async (materialId, recognized) =>
+          await this.tool(run, 'import_image', { materialId }, recognized) as ImportImageToolResult,
+        lines: run.lines,
+        questions: run.questions,
+        justImportedFromImages: run.justImportedFromImages,
+        recordRoundTouches: (touches, source, merges) => recordRoundTouches(run, touches, source, merges),
+      });
 
       let textModifiedDraft = false;
       if (intent.draft) {
@@ -1225,98 +940,24 @@ export class AgentRuntime {
         await this.traceTool(run, name, args, summarizeEditResult(result as Record<string, unknown>));
         return result;
       }
-      const materialId = args.materialId;
-      if (typeof materialId !== 'string' || !input.materialIds.includes(materialId)) invalidTool();
-      const before = await readAccount(this.pool, account, async client => workspaceDraft(await readWorkspace(client, account)));
-      const lineCount = (draft: typeof before) => targetRows(draft).filter(({ item }) => !isPlaceholder(item)).length;
-      const rawExtraction = recognized ? summarizeRawImageExtraction(recognized.output) : undefined;
-      const rawExtractionField = rawExtraction ? { rawExtraction } : {};
-      try {
-        const image = readImageOrder({ draftId, revision: run.revision, materialId, requestId: randomUUID() });
-        let linked: Awaited<ReturnType<AgentRuntime['linkCustomers']>> = { lines: [], links: [], merges: [] };
-        let priced: Awaited<ReturnType<typeof applyCatalogToDraft>> | undefined;
-        let touched: CustomerTouch[] = [];
-        const fallbackTraces: ModelTrace[] = [];
-        let result: Awaited<ReturnType<TextOrders['importImage']>>;
-        let importFailed = false;
-        try {
-          result = await withDeadline(this.orders.importImage(account, image, run.checkSession, {
-            signal, trace: value => fallbackTraces.push(value), recognized,
-            prepare: async (client, draft, previous) => {
-              linked = await this.linkCustomers(client, account, draft, previous);
-              priced = await applyCatalogToDraft(client, account, draft, previous);
-              touched = diffAddedByCustomer(previous, draft);
-              return draft;
-            },
-            saved: (client, draft, digest, meta) => {
-              const added = lineCount(draft) - lineCount(before);
-              const hint = skippedDuplicateHint(meta?.skippedDuplicates ?? []);
-              const lead = added > 0 ? `图片新增 ${added} 行`
-                : meta?.conflicts.length ? `待确认 ${meta.conflicts.length} 处图片冲突` : '图片整理完成';
-              return this.saveDraftChange(client, run, draft.revision,
-                [lead, ...(hint ? [hint] : []),
-                  ...linked.lines, ...(priced?.lines ?? [])], linked.links, digest);
-            },
-          }), signal);
-        } catch (error) {
-          importFailed = true;
-          throw error;
-        } finally {
-          for (const trace of fallbackTraces) {
-            try {
-              await this.store.append(key, 'model', { ...trace, materialId });
-            } catch (traceError) {
-              if (!importFailed) throw traceError;
-            }
-          }
-        }
-        const decisions = clipDecisions([
-          ...imageSkippedDecisions(result.skippedDuplicates),
-          ...imageConflictDecisions(result.conflicts),
-          ...(linked.decisions ?? []),
-          ...(priced?.decisions ?? []),
-        ]);
-        if ('draft' in result) {
-          run.revision = result.draft.revision;
-          recordLatestNames(run, result.draft);
-          run.customerLinks.push(...linked.links);
-          const added = lineCount(result.draft) - lineCount(before);
-          const skippedHint = skippedDuplicateHint(result.skippedDuplicates ?? []);
-          await this.traceTool(run, name, args, { outcome: 'applied', added, revision: run.revision,
-            skippedDuplicates: result.skippedDuplicates?.length ?? 0, conflicts: result.conflicts?.length ?? 0,
-            ...(priced?.changes.length ? { catalog: priced.changes } : {}),
-            ...(decisions.length ? { decisions } : {}),
-            ...rawExtractionField });
-          return { added, touched, merges: linked.merges, ...(skippedHint ? { skippedHint } : {}),
-            ...(result.conflicts?.length ? { conflicts: result.conflicts } : {}) };
-        }
-        const skippedHint = skippedDuplicateHint(result.skippedDuplicates ?? []);
-        if (result.allSkipped) {
-          await this.traceTool(run, name, args, { outcome: 'skipped',
-            skippedDuplicates: result.skippedDuplicates?.length ?? 0,
-            ...(decisions.length ? { decisions } : {}),
-            ...rawExtractionField });
-          return { added: 0, allSkipped: true, skippedHint: '图片内容本趟都已记过，未重复录入' };
-        }
-        if (result.conflicts?.length) {
-          await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,
-            conflicts: result.conflicts.length, ...(decisions.length ? { decisions } : {}),
-            ...rawExtractionField });
-          return { added: 0, conflicts: result.conflicts,
-            ...(skippedHint ? { skippedHint } : {}) };
-        }
-        await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues,
-          ...(decisions.length ? { decisions } : {}),
-          ...rawExtractionField });
-        return { issues: result.issues };
-      } catch (error) {
-        if (error instanceof HttpError && ['duplicate_order_image', 'unsupported_order_image'].includes(error.code)) {
-            const result = { issues: [{ code: error.code, message: error.message }] };
-            await this.traceTool(run, name, args, { outcome: 'issues', issues: result.issues });
-            return result;
-        }
-        throw error;
-      }
+      return await executeImportImageTool({
+        pool: this.pool,
+        orders: this.orders,
+        key,
+        materialIds: input.materialIds,
+        materialId: args.materialId,
+        recognized,
+        signal,
+        checkSession: run.checkSession,
+        getRevision: () => run.revision,
+        setRevision: revision => { run.revision = revision; },
+        recordLatestNames: draft => recordLatestNames(run, draft),
+        pushCustomerLinks: links => run.customerLinks.push(...links),
+        linkCustomers: (client, targetAccount, draft, previous) => this.linkCustomers(client, targetAccount, draft, previous),
+        saveDraftChange: (client, revision, lines, links, digest) => this.saveDraftChange(client, run, revision, lines, links, digest),
+        appendModelTrace: (trace, materialId) => this.store.append(key, 'model', { ...trace, materialId }),
+        traceTool: result => this.traceTool(run, name, args, result),
+      });
     } catch (error) {
       try {
         await this.traceTool(run, name, args, {

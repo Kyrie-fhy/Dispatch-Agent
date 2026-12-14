@@ -1,8 +1,8 @@
 {
   "description": "Dispatch Agent 棘轮基线：存量指标只许下降、不许上升；重构降低指标时须在同一 PR 同步调低。",
   "metrics": {
-    "tsFilesOver1000": 5,
-    "tsFilesOver500": 16,
+    "tsFilesOver1000": 3,
+    "tsFilesOver500": 15,
     "emptyCatches": 0,
     "inlineWorkspaceRequests": 5,
     "distDirMaxKb": 920

@@ -104,7 +104,7 @@ if (s5) {
       { pagePath: 'pages/history/index', text: '历史' },
       { pagePath: 'pages/profile/index', text: '我的' },
     ];
-    app.pages = [...tabs.map(tab => tab.pagePath), 'pages/workspace/index', 'pages/customers/index'];
+    app.pages = [...tabs.map(tab => tab.pagePath), 'pages/workspace/index', 'pages/customers/index', 'pages/catalog/index'];
     app.tabBar.list = tabs;
   } else {
     app.pages = ['pages/workspace/index'];

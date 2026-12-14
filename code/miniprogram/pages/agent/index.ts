@@ -11,6 +11,7 @@ import { textOrderLimit } from '../../core/text-order';
 import type { PendingImageConflict, TripDraft } from '../../core/trips';
 import { emptyCustomer, mergePendingConflicts } from '../../core/trips';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
+import { hasCatalogInboxItem, toggleCatalogInboxItem, type ObservedPriceKind } from '../../services/catalog-inbox';
 import { newId } from '../../services/ids';
 import { chooseMaterial, chooseMaterials, clearMaterialPreviewCache, downloadMaterialPreview, forgetStaged,
   materialInfo, sameMaterial, stagedMaterials, stageMaterial, transferMaterial } from '../../services/materials';
@@ -47,7 +48,8 @@ type PriceDrawerRow = { lineId: string; draftCustomerId: string; customerName: s
   refButtons: { value: string; label: string }[]; showSpec: boolean;
   inputQuantity: string; inputUnit: string; inputSpecification: string;
   originalQuantity: string; originalUnit: string; originalSpecification: string;
-  partyId: string | null; catalogVariantId: string | null; product: string; brand: string; rememberRegular: boolean };
+  partyId: string | null; catalogVariantId: string | null; product: string; brand: string; rememberRegular: boolean;
+  canSaveToCatalog: boolean; catalogMarked: boolean };
 type LineEdit = { quantity: string; unit: string; specification?: string };
 type LineEditSheet = { draftCustomerId: string; lineId: string; customerName: string; productName: string;
   quantity: string; unit: string; specification: string;
@@ -64,7 +66,8 @@ type PriceEditSheet = { draftCustomerId: string; lineId: string; customerName: s
   quantity: string; unit: string; price: string; originalPrice: string; catalogPriceCents: number | null; catalogPriceText: string;
   partyId: string | null; originalPriceSource: string; remember: boolean; forgetRegular: boolean; error: string;
   createAndRemember: boolean; rememberTouched: boolean;
-  openedRevision: number };
+  openedRevision: number;
+  canSaveToCatalog: boolean; catalogMarked: boolean; rawProduct: string; brand: string; specification: string };
 type LinkPartySheet = { draftCustomerId: string; spoken: string; candidates: { id: string; name: string }[];
   quickList: { id: string; name: string }[]; remember: boolean; hasMoreCustomers: boolean };
 type SheetPreviewCustomer = ReturnType<typeof tripView>['customers'][number] & {
@@ -1103,6 +1106,13 @@ Page({
       createAndRemember: !partyId && customerName !== '未命名客户',
       rememberTouched: false,
       openedRevision: this.draft.revision,
+      canSaveToCatalog: !catalog && !line.catalogVariantId && Boolean(line.product.trim()),
+      catalogMarked: !catalog && !line.catalogVariantId && Boolean(line.product.trim())
+        ? hasCatalogInboxItem({ product: line.product, brand: line.brand, specification: line.specification, unit: line.unit }, customerName)
+        : false,
+      rawProduct: line.product,
+      brand: line.brand,
+      specification: line.specification,
     };
     this.lineTouch = null;
     this.overlays().openTop('priceEdit', sheet, {
@@ -1157,6 +1167,39 @@ Page({
     if (!sheet || sheet.catalogPriceCents === null) return;
     this.setData({ priceEditSheet: { ...sheet, price: money(sheet.catalogPriceCents), remember: false,
       createAndRemember: false, forgetRegular: sheet.originalPriceSource === 'customer_price', rememberTouched: true, error: '' } });
+  },
+
+  savePriceSheetToCatalog() {
+    const sheet = this.data.priceEditSheet;
+    if (!sheet || !sheet.canSaveToCatalog || this.data.busy) return;
+    const priceText = (sheet.price || sheet.originalPrice || '').trim();
+    const kind: ObservedPriceKind = !priceText ? 'unpriced'
+      : (sheet.remember || sheet.createAndRemember || sheet.originalPriceSource === 'customer_price' ? 'customer_price' : 'manual_price');
+    const result = toggleCatalogInboxItem({
+      product: sheet.rawProduct, brand: sheet.brand, specification: sheet.specification,
+      unit: sheet.unit, customerName: sheet.customerName, priceText, kind,
+    });
+    const updated = { ...sheet, catalogMarked: result.marked };
+    const patch: Record<string, unknown> = { priceEditSheet: updated, priceEditSheetRender: updated };
+    const rowIndex = this.data.priceDrawerRows.findIndex(r => r.lineId === sheet.lineId);
+    if (rowIndex >= 0) patch[`priceDrawerRows[${rowIndex}].catalogMarked`] = result.marked;
+    this.setData(patch);
+    wx.showToast?.({ title: result.marked ? '已标为待入货品库' : '已取消待入库标记', icon: 'none' });
+  },
+
+  saveDrawerRowToCatalog(event: WechatMiniprogram.TouchEvent) {
+    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const index = this.data.priceDrawerRows.findIndex(entry => entry.lineId === lineId);
+    const row = index >= 0 ? this.data.priceDrawerRows[index] : null;
+    if (!row || !row.canSaveToCatalog || this.data.busy) return;
+    const priceText = row.price.trim();
+    const kind: ObservedPriceKind = !priceText ? 'unpriced' : (row.rememberRegular ? 'customer_price' : 'manual_price');
+    const result = toggleCatalogInboxItem({
+      product: row.product, brand: row.brand, specification: row.inputSpecification,
+      unit: row.inputUnit || row.unit, customerName: row.customerName, priceText, kind,
+    });
+    this.setData({ [`priceDrawerRows[${index}].catalogMarked`]: result.marked });
+    wx.showToast?.({ title: result.marked ? '已标为待入货品库' : '已取消待入库标记', icon: 'none' });
   },
 
   savePriceEditSheet(): Promise<void> | undefined {
@@ -1326,7 +1369,11 @@ Page({
       originalQuantity: line.quantity, originalUnit: line.unit, originalSpecification: line.specification,
       partyId,
       catalogVariantId: line.catalogVariantId ?? null, product: line.product, brand: line.brand,
-      rememberRegular: canRemember };
+      rememberRegular: canRemember,
+      canSaveToCatalog: !line.catalogVariantId && Boolean(line.product.trim()),
+      catalogMarked: !line.catalogVariantId && Boolean(line.product.trim())
+        ? hasCatalogInboxItem({ product: line.product, brand: line.brand, specification: line.specification, unit: line.unit }, customerName)
+        : false };
   },
 
   buildPriceRows(): PriceDrawerRow[] {
@@ -1354,13 +1401,20 @@ Page({
     const specEdited = previous.inputSpecification.trim() !== previous.originalSpecification.trim();
     const newlyNamed = previous.customerName === '未命名客户' && fresh.customerName !== '未命名客户';
     const preserved = { rememberRegular: newlyNamed ? fresh.rememberRegular : previous.rememberRegular, showSpec: previous.showSpec };
-    if (!priceEdited && !qtyEdited && !unitEdited && !specEdited) return { ...fresh, ...preserved };
-    return { ...fresh,
-      price: priceEdited ? previous.price : fresh.price,
-      inputQuantity: qtyEdited ? previous.inputQuantity : fresh.inputQuantity,
-      inputUnit: unitEdited ? previous.inputUnit : fresh.inputUnit,
-      inputSpecification: specEdited ? previous.inputSpecification : fresh.inputSpecification,
-      ...preserved };
+    const merged: PriceDrawerRow = !priceEdited && !qtyEdited && !unitEdited && !specEdited
+      ? { ...fresh, ...preserved }
+      : { ...fresh,
+        price: priceEdited ? previous.price : fresh.price,
+        inputQuantity: qtyEdited ? previous.inputQuantity : fresh.inputQuantity,
+        inputUnit: unitEdited ? previous.inputUnit : fresh.inputUnit,
+        inputSpecification: specEdited ? previous.inputSpecification : fresh.inputSpecification,
+        ...preserved };
+    return merged.canSaveToCatalog
+      ? { ...merged, catalogMarked: hasCatalogInboxItem({
+        product: merged.product, brand: merged.brand,
+        specification: merged.inputSpecification, unit: merged.inputUnit || merged.unit,
+      }, merged.customerName) }
+      : merged;
   },
 
   syncPriceDrawerRows(options?: { fallbackActiveIndex?: number }): void {

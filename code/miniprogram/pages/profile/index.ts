@@ -1,6 +1,7 @@
 import type { CatalogSummaryResponse, WechatSessionResponse } from '../../core/api-types';
 import type { TripDraft } from '../../core/trips';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
+import { listCatalogInbox } from '../../services/catalog-inbox';
 import { newId } from '../../services/ids';
 import { revokeSession, wechatCode, WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage } from '../order-view';
@@ -42,6 +43,7 @@ Page({
     aliasError: '',
     catalogSummary: null as CatalogSummary | null,
     catalogError: '',
+    catalogInboxCount: 0,
   },
   generation: 0,
   retiredToken: '',
@@ -54,7 +56,7 @@ Page({
       return;
     }
     this.setData({ signedIn: true, authGate: '', activationCode: '', disabledMessage: '',
-      remarkName: agentSession.remarkName });
+      remarkName: agentSession.remarkName, catalogInboxCount: listCatalogInbox().length });
     if (!this.data.busy) return this.run(() => this.reload());
   },
 
@@ -63,7 +65,7 @@ Page({
     this.setData({ signedIn: false, busy: false, error, authGate: '', activationCode: '', disabledMessage: '',
       remarkName: '', revokeFailed: !!this.retiredToken,
       loaded: false, tripMode: '', tripDetail: '', partyCount: 0, canEditForm: false,
-      aliases: [], aliasesLoaded: false, aliasError: '', catalogSummary: null, catalogError: '' });
+      aliases: [], aliasesLoaded: false, aliasError: '', catalogSummary: null, catalogError: '', catalogInboxCount: 0 });
   },
 
   async run(action: () => Promise<void>) {
@@ -111,6 +113,7 @@ Page({
         : (customers ? `本趟待出单 ${customers} 家 ${lines} 行` : '本趟还没记货'),
       partyCount: result.parties.length,
       canEditForm: !result.draftConfirmed,
+      catalogInboxCount: listCatalogInbox().length,
     });
     const [aliasResult, catalogResult] = await Promise.all([
       workspaceRequest('GET', '/customer-aliases', token).then(
@@ -248,7 +251,7 @@ Page({
     this.setData({ signedIn: false, busy: false, error: '', authGate: '', activationCode: '', disabledMessage: '',
       remarkName: '', revokeFailed: !!this.retiredToken,
       loaded: false, tripMode: '', tripDetail: '', partyCount: 0, canEditForm: false,
-      aliases: [], aliasesLoaded: false, aliasError: '', catalogSummary: null, catalogError: '' });
+      aliases: [], aliasesLoaded: false, aliasError: '', catalogSummary: null, catalogError: '', catalogInboxCount: 0 });
     return this.run(async () => {
       const generation = this.generation;
       try { await revokeSession(this.retiredToken); }
@@ -285,6 +288,12 @@ Page({
   openCustomers(): void {
     if (agentSession.token && !this.data.busy) {
       wx.navigateTo({ url: '/pages/customers/index' });
+    }
+  },
+
+  openCatalog(): void {
+    if (agentSession.token && !this.data.busy) {
+      wx.navigateTo({ url: '/pages/catalog/index' });
     }
   },
 

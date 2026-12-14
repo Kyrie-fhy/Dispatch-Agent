@@ -473,6 +473,10 @@ test('customers and catalog pages deduplicate create buttons and comply with sta
   assert.match(catalogWxml, /bottom-action-bar/);
   assert.match(catalogWxml, /待审核入库/);
   assert.match(catalogWxml, /标准挂牌价/);
+  assert.match(catalogWxss, /\.inbox-actions\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
+  assert.match(catalogWxss, /\.inbox-btn\{width:100%;height:84rpx;/);
+  assert.match(catalogWxss, /\.row-btn\{height:80rpx;/);
+  assert.match(catalogWxss, /\.modal-btn\{height:88rpx;/);
 
   // 设计规范与静态守卫
   const stripCssComments = css => css.replace(/\/\*[\s\S]*?\*\//g, '');

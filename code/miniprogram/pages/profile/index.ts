@@ -1,12 +1,12 @@
+import type { CatalogSummaryResponse, WechatSessionResponse } from '../../core/api-types';
 import type { TripDraft } from '../../core/trips';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import { newId } from '../../services/ids';
-import { revokeSession, wechatCode, Workspace, WorkspaceError, workspaceRequest } from '../../services/workspace';
+import { revokeSession, wechatCode, WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage } from '../order-view';
 
 type AliasView = { alias: string; canonicalName: string };
-type CatalogSummary = { productCount: number; variantCount: number; activeVariantCount: number;
-  discontinuedVariantCount: number; missingUnitVariantCount: number };
+type CatalogSummary = CatalogSummaryResponse;
 
 function draftCounts(draft: TripDraft) {
   let customers = 0;
@@ -100,7 +100,7 @@ Page({
     const token = agentSession.token;
     if (!token) return;
     const generation = this.generation;
-    const result = await workspaceRequest<Workspace>('GET', '/workspace', token);
+    const result = await workspaceRequest('GET', '/workspace', token);
     if (generation !== this.generation || token !== agentSession.token) return;
     const { customers, lines } = draftCounts(result.draft);
     this.setData({
@@ -113,10 +113,10 @@ Page({
       canEditForm: !result.draftConfirmed,
     });
     const [aliasResult, catalogResult] = await Promise.all([
-      workspaceRequest<{ aliases: AliasView[] }>('GET', '/customer-aliases', token).then(
+      workspaceRequest('GET', '/customer-aliases', token).then(
         ({ aliases }) => ({ aliases, error: '', failure: null as unknown }),
         (failure: unknown) => ({ aliases: null, error: '叫法列表没加载出来', failure })),
-      workspaceRequest<CatalogSummary>('GET', '/catalog/summary', token).then(
+      workspaceRequest('GET', '/catalog/summary', token).then(
         summary => ({ summary, error: '', failure: null as unknown }),
         (failure: unknown) => ({ summary: null, error: '货品库信息没加载出来', failure })),
     ]);
@@ -136,9 +136,9 @@ Page({
     return this.run(async () => {
       const generation = this.generation;
       const code = await wechatCode();
-      let result: { token: string; remarkName?: string };
+      let result: WechatSessionResponse;
       try {
-        result = await workspaceRequest<{ token: string; remarkName?: string }>('POST', '/session/wechat', '', { code });
+        result = await workspaceRequest('POST', '/session/wechat', '', { code });
       } catch (error) {
         if (error instanceof WorkspaceError && error.status === 403 && error.code === 'activation_required') {
           this.setData({ authGate: 'activation', activationCode: '', disabledMessage: '', error: '' });
@@ -185,9 +185,9 @@ Page({
       const generation = this.generation;
       // 微信登录 code 一次性有效，提交开通码前必须重新取得新凭证。
       const code = await wechatCode();
-      let result: { token: string; remarkName?: string };
+      let result: WechatSessionResponse;
       try {
-        result = await workspaceRequest<{ token: string; remarkName?: string }>('POST', '/session/wechat', '',
+        result = await workspaceRequest('POST', '/session/wechat', '',
           { code, activationCode });
       } catch (error) {
         if (error instanceof WorkspaceError && error.status === 403 && error.code === 'activation_required') {

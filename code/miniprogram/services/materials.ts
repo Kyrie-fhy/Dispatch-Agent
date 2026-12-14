@@ -173,7 +173,7 @@ export function readChunk(material: Material) {
 }
 
 export function uploadChunk(material: Material, content: ArrayBuffer, token: string) {
-  return workspaceRequest<{ material: Material }>('PUT', `/materials/${material.id}/chunks`, token, content,
+  return workspaceRequest('PUT', `/materials/${material.id}/chunks`, token, content,
     { 'Content-Type': 'application/octet-stream', 'X-Material-Offset': String(material.received) });
 }
 
@@ -181,8 +181,8 @@ export async function transferMaterial(source: MaterialSource, token: string,
   onProgress: (material: Material) => void, active: () => boolean, id?: string) {
   const { requestId, draftId, revision, name, size, digest } = source;
   let { material } = id
-    ? await workspaceRequest<{ material: Material }>('GET', `/materials/${id}`, token)
-    : await workspaceRequest<{ material: Material }>('POST', '/materials', token, { requestId, draftId, revision, name, size, digest });
+    ? await workspaceRequest('GET', `/materials/${id}`, token)
+    : await workspaceRequest('POST', '/materials', token, { requestId, draftId, revision, name, size, digest });
   while (active()) {
     onProgress(material);
     if (material.status === 'ready') return material;

@@ -4,6 +4,7 @@ import {
   catalogKey, matchCatalogChoice, matchCatalogItem, parseCatalogCsv, resolveCatalogAutoPrice,
   type CatalogMatch, type CatalogRow, type CatalogVariant,
 } from './catalog-core/catalog';
+import type { CatalogChoiceResponse, CatalogSearchResponse, CatalogSummaryResponse } from '../miniprogram/core/api-types';
 import { nullablePrice } from '../miniprogram/core/orders';
 import type { TripDraft } from '../miniprogram/core/trips';
 import { readAccount, requireActiveAccount, workspaceDraft, writeAccount } from './account-workspace';
@@ -156,11 +157,11 @@ export async function saveCatalogRows(client: PoolClient, accountId: string, imp
 export class CatalogStore {
   constructor(private readonly pool: Pool) {}
 
-  summary(accountId: string) {
+  summary(accountId: string): Promise<CatalogSummaryResponse> {
     return readAccount(this.pool, accountId, async client => summarizeCatalog(await loadCatalog(client, accountId)));
   }
 
-  search(accountId: string, query: string) {
+  search(accountId: string, query: string): Promise<CatalogSearchResponse> {
     return readAccount(this.pool, accountId, async client => {
       await requireActiveAccount(client, accountId);
       const catalog = await loadCatalog(client, accountId);
@@ -208,7 +209,7 @@ export class CatalogStore {
     });
   }
 
-  chooseDraftCatalog(accountId: string, value: unknown) {
+  chooseDraftCatalog(accountId: string, value: unknown): Promise<CatalogChoiceResponse> {
     const basis = readPreviewInput(value);
     const { choice, draftCustomerId, lineId, variantId } = value as Record<string, unknown>;
     if ((choice !== 'variant' && choice !== 'external') || !validSheetKey(draftCustomerId) || !validSheetKey(lineId)

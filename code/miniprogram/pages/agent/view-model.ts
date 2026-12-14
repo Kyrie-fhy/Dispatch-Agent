@@ -1,5 +1,6 @@
 import type { AgentEvent, AgentTurn, DeliveryCardState, DeliveryProgress, DeliveryProposal, PlanStep, Question,
   RoundReceiptSummary, StepState } from '../../core/agent';
+import type { CatalogCandidateItem, CatalogPriceItem } from '../../core/api-types';
 import type { DraftPriceSuggestion } from '../../core/memory';
 import { lineAmount, money, nullablePrice, validTextPrice, yuanToCents } from '../../core/orders';
 import type { ItemInput } from '../../core/orders';
@@ -8,10 +9,8 @@ import type { TripDraft } from '../../core/trips';
 import { catalogHintText, lineMetaLabel, lineNameOnly, priceSourceLabel, productLabel, tripView } from '../order-view';
 
 export type PictureView = { id: string; label: string; thumbPath: string };
-export type CatalogPrice = { draftCustomerId: string; lineId: string; variantId: string; priceCents: number;
-  unit: string | null; status: 'active' | 'discontinued' };
-export type CatalogCandidate = { productId: string; variantId: string; product: string; brand: string; specification: string;
-  unit: string | null; priceCents: number; status: 'active' | 'discontinued' };
+export type CatalogPrice = CatalogPriceItem;
+export type CatalogCandidate = CatalogCandidateItem;
 export type CatalogCandidateView = { variantId: string; label: string; name: string; priceLabel: string; warn: boolean };
 export type PriceOption = { cents: number; text: string; brand?: string; spec?: string };
 export type PriceHint = { draftCustomerId: string; lineId: string; text: string; options: PriceOption[]; adoptable: boolean };

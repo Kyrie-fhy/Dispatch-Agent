@@ -1,30 +1,25 @@
+import type {
+  CatalogCandidateItem, CustomerAliasItem, CustomerHistoryPriceItem, CustomerRegularPriceItem, CustomerSummary,
+} from '../../core/api-types';
 import { money, validTextPrice, yuanToCents } from '../../core/orders';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import { newId } from '../../services/ids';
 import { WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage } from '../order-view';
 
-type CustomerSummary = { id: string; name: string; aliasCount: number; regularPriceCount: number;
-  lastDeliveredAt: string | null };
 type CustomerRow = CustomerSummary & { meta: string; deliveredText: string };
-type AliasView = { alias: string; normalizedAlias: string };
-type RegularPrice = { id: string; catalogVariantId: string | null; product: string; brand: string;
-  specification: string; unit: string; priceCents: number; updatedAt: string;
-  catalogPriceCents: number | null; catalogStatus: string | null };
+type AliasView = CustomerAliasItem;
+type RegularPrice = CustomerRegularPriceItem;
 type PriceRow = { id: string; catalogVariantId: string | null; product: string; brand: string;
   specification: string; unit: string; priceCents: number; priceText: string; priceValue: string;
   metaLabel: string; catalogPriceText: string; warn: boolean };
-type HistoryPrice = { productName: string; brand: string; spec: string; unit: string; unitPriceCents: number;
-  issuedAt: string; catalogVariantId: string | null };
+type HistoryPrice = CustomerHistoryPriceItem;
 type HistoryRow = { key: string; productName: string; brand: string; specification: string; unit: string;
   unitPriceCents: number; priceText: string; dateText: string; catalogVariantId: string | null };
-type CatalogVariant = { productId: string; variantId: string; product: string; brand: string;
-  specification: string; unit: string | null; priceCents: number; status: 'active' | 'discontinued' };
+type CatalogVariant = CatalogCandidateItem;
 type CatalogRow = CatalogVariant & { label: string; metaLabel: string; priceLabel: string };
 type SelectedVariant = { variantId: string; product: string; brand: string; specification: string;
   unit: string | null; label: string };
-type CustomerDetail = { customer: { id: string; name: string }; aliases: AliasView[];
-  regularPrices: RegularPrice[]; recentHistory: HistoryPrice[] };
 
 function shortDate(value: string): string {
   const date = new Date(value);
@@ -165,7 +160,7 @@ Page({
     if (!token) return;
     const generation = this.generation;
     try {
-      const result = await workspaceRequest<{ customers: CustomerSummary[] }>('GET', '/customers', token);
+      const result = await workspaceRequest('GET', '/customers', token);
       if (generation !== this.generation || token !== agentSession.token) return;
       const customers = (result.customers ?? []).map(customerRow);
       this.setData({ customers, filteredCustomers: this.applyFilter(customers, this.data.search),
@@ -242,7 +237,7 @@ Page({
     return this.run(async () => {
       const generation = this.generation;
       try {
-        const result = await workspaceRequest<{ customer: { id: string; name: string } }>('POST', '/customers',
+        const result = await workspaceRequest('POST', '/customers',
           token, { requestId: newId(), name, ...(aliases.length ? { aliases } : {}) });
         if (generation !== this.generation || token !== agentSession.token) return;
         this.setData({ createOpen: false, createName: '', createAliases: '', createError: '' });
@@ -281,7 +276,7 @@ Page({
     if (!token) return;
     const generation = this.generation;
     try {
-      const detail = await workspaceRequest<CustomerDetail>('GET', `/customers/${encodeURIComponent(id)}`, token);
+      const detail = await workspaceRequest('GET', `/customers/${encodeURIComponent(id)}`, token);
       if (generation !== this.generation || token !== agentSession.token) return;
       this.setData({
         selectedCustomer: detail.customer,
@@ -458,7 +453,7 @@ Page({
     const run = ++this.searchRun;
     this.setData({ priceSearching: true });
     try {
-      const result = await workspaceRequest<{ variants: CatalogVariant[] }>('GET',
+      const result = await workspaceRequest('GET',
         `/catalog/search?q=${encodeURIComponent(term.trim())}`, token);
       if (run !== this.searchRun || token !== agentSession.token) return;
       this.setData({ priceResults: (result.variants ?? []).map(catalogRow), priceSearching: false });

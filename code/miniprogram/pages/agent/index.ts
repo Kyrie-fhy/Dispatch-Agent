@@ -1,10 +1,14 @@
-import type { AgentEvent, AgentStatus, AgentTurn, DeliveryProgress, DirectIntent } from '../../core/agent';
-import { resolveCustomerMention, type CustomerAlias, type CustomerMention, type DraftPriceSuggestion } from '../../core/memory';
+import type { AgentTurn, DeliveryProgress, DirectIntent } from '../../core/agent';
+import type {
+  AgentMemoryResponse, AgentTurnStartResponse, CatalogChoiceResponse,
+  CustomerChoiceResponse, DraftResponse, TripPreviewResponse, WechatSessionResponse,
+} from '../../core/api-types';
+import { resolveCustomerMention, type CustomerAlias } from '../../core/memory';
 import { money, nullablePrice, validTextPrice, yuanToCents } from '../../core/orders';
 import type { ItemInput } from '../../core/orders';
 import { materialImagePattern, Material, MaterialSource } from '../../core/materials';
 import { textOrderLimit } from '../../core/text-order';
-import type { PendingImageConflict, TripDraft, TripPreview } from '../../core/trips';
+import type { PendingImageConflict, TripDraft } from '../../core/trips';
 import { emptyCustomer, mergePendingConflicts } from '../../core/trips';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import { newId } from '../../services/ids';
@@ -16,29 +20,20 @@ import { errorMessage, catalogHintText, catalogReferencePrices, lineMetaLabel, l
   parseSingleSpokenPrice, tripView } from '../order-view';
 import { buildTodoChecklist, catalogCandidateView, customerItemsSummary, deliverySummaryView, draftSummary,
   findSimilarDraftCustomer, lineEditFlags, priceHintView, sameName, samePriceValue, view,
-  type CatalogCandidate, type CatalogCandidateView, type CatalogPrice, type PriceHint, type TodoGroup } from './view-model';
+  type CatalogCandidateView, type CatalogPrice, type PriceHint, type TodoGroup } from './view-model';
 
-type Conversation = { draft: TripDraft; draftConfirmed: boolean; confirmedPreviewId?: string | null; turns: AgentTurn[]; delivery?: DeliveryProgress | null };
-type PollResult = { status: AgentStatus; events: AgentEvent[] };
 type Attachment = { id: string; name: string; thumbPath?: string; order?: number };
 type UploadQueueItem = { localId: string; name: string; localPath: string; progress: number;
   status: 'uploading' | 'failed'; error?: string; source?: MaterialSource; materialId?: string; order: number };
 type VoiceFile = { draft: TripDraft; path: string };
-type AgentMemory = { draftId: string; revision: number; confirmed: boolean; customers: { id: string; name: string }[];
-  aliases?: CustomerAlias[];
-  mentions: { draftCustomerId: string; resolution: CustomerMention }[]; prices: DraftPriceSuggestion[];
-  catalogChoices?: CatalogChoice[]; catalogPrices?: CatalogPrice[] };
+type AgentMemory = AgentMemoryResponse;
 type ChoiceView = { draftCustomerId: string; spoken: string; remember: boolean;
   candidates: { id: string; name: string }[]; hint: string };
-type CatalogChoice = { draftCustomerId: string; lineId: string; status: 'ambiguous'; priceHint: string | null;
-  candidates: CatalogCandidate[] };
 type CatalogChoiceView = { draftCustomerId: string; lineId: string; customerName: string; lineLabel: string; hint: string;
   candidates: CatalogCandidateView[] };
-type PriceUpdate = { draftCustomerId: string; lineId: string; product: string; beforePrice: string | null;
-  beforeSource: string | null; price: string | null; priceSource: string | null; text: string };
-type CatalogChoiceResult = { revision: number; item: ItemInput; priceUpdates: PriceUpdate[] };
+type CatalogChoiceResult = CatalogChoiceResponse;
 type CustomerMerge = 'append' | 'keep_existing';
-type ChoiceResult = { revision: number; remembered: boolean | null; rememberIssue?: string; priceUpdates?: PriceUpdate[] };
+type ChoiceResult = CustomerChoiceResponse;
 type ChoicePayload = { draftCustomerId: string; choice: 'existing'; customerId: string; remember: boolean; merge?: CustomerMerge }
   | { draftCustomerId: string; choice: 'new' }
   | { draftCustomerId: string; choice: 'unlink'; spoken: string };
@@ -101,12 +96,12 @@ async function resolveOrCreatePartyId(
   const resolved = resolveCustomerMention(directory, customerName);
   if (resolved.status === 'resolved') return resolved.customerId;
   try {
-    const created = await workspaceRequest<{ customer: { id: string; name: string } }>('POST', '/customers',
+    const created = await workspaceRequest('POST', '/customers',
       token, { requestId: newId(), name: customerName });
     return created.customer.id;
   } catch (error) {
     if (!(error instanceof WorkspaceError) || error.code !== 'customer_already_exists') throw error;
-    const list = await workspaceRequest<{ customers: { id: string; name: string }[] }>('GET', '/customers', token);
+    const list = await workspaceRequest('GET', '/customers', token);
     const matches = list.customers.filter(customer => sameName(customer.name, customerName));
     if (matches.length === 1) return matches[0].id;
     if (matches.length > 1) throw new Error(AMBIGUOUS_SAME_NAME_MESSAGE);
@@ -403,9 +398,9 @@ Page({
     return this.run(async () => {
       const generation = this.generation;
       const code = await wechatCode();
-      let result: { token: string; remarkName?: string };
+      let result: WechatSessionResponse;
       try {
-        result = await workspaceRequest<{ token: string; remarkName?: string }>('POST', '/session/wechat', '', { code });
+        result = await workspaceRequest('POST', '/session/wechat', '', { code });
       } catch (error) {
         if (error instanceof WorkspaceError && error.status === 403 && error.code === 'activation_required') {
           // 首次开通不当成报错，安静切到输码界面。
@@ -452,9 +447,9 @@ Page({
       const generation = this.generation;
       // wx.login 的 code 只能用一次，输码后重新取一枚全新凭证再提交。
       const code = await wechatCode();
-      let result: { token: string; remarkName?: string };
+      let result: WechatSessionResponse;
       try {
-        result = await workspaceRequest<{ token: string; remarkName?: string }>('POST', '/session/wechat', '',
+        result = await workspaceRequest('POST', '/session/wechat', '',
           { code, activationCode });
       } catch (error) {
         if (error instanceof WorkspaceError && error.status === 403 && error.code === 'activation_required') {
@@ -507,7 +502,7 @@ Page({
     const token = agentSession.token;
     if (!token) return;
     const generation = this.generation;
-    const { draft, draftConfirmed, confirmedPreviewId, turns, delivery } = await workspaceRequest<Conversation>('GET', '/agent/conversation', token);
+    const { draft, draftConfirmed, confirmedPreviewId, turns, delivery } = await workspaceRequest('GET', '/agent/conversation', token);
     if (generation !== this.generation || token !== agentSession.token) return;
     const hadDraft = Boolean(this.draft);
     const sameTrip = !this.draft || this.draft.id === draft.id;
@@ -565,7 +560,7 @@ Page({
       return;
     }
     try {
-      const memory = await workspaceRequest<AgentMemory>('GET', `/agent/memory?draftId=${draft.id}`, token);
+      const memory = await workspaceRequest('GET', `/agent/memory?draftId=${draft.id}`, token);
       if (generation !== this.generation || token !== agentSession.token || this.draft?.id !== draft.id) return;
       this.memory = memory;
       this.setData({ memoryFailed: false });
@@ -663,7 +658,7 @@ Page({
     const generation = this.generation;
     try {
       const after = turn.events[turn.events.length - 1]?.seq ?? 0;
-      const result = await workspaceRequest<PollResult>('GET', `/agent/turns/${turn.id}/events?after=${after}`, token);
+      const result = await workspaceRequest('GET', `/agent/turns/${turn.id}/events?after=${after}`, token);
       if (generation !== this.generation || token !== agentSession.token || this.turns.find(item => item.id === turn.id) !== turn) return;
       turn.events.push(...result.events);
       if (this.data.confirmed && result.status !== 'running') {
@@ -837,7 +832,7 @@ Page({
       const generation = this.generation;
       const token = agentSession.token;
       try {
-        const { turnId } = await this.request<{ turnId: string }>('/agent/turns',
+        const { turnId } = await this.request<AgentTurnStartResponse>('/agent/turns',
           { draftId: draft.id, revision: draft.revision, text, materialIds,
             ...(direct ? { direct } : {}), ...(!direct && this.voiceMeta ? { voiceMeta: this.voiceMeta } : {}) });
         if (generation !== this.generation || token !== agentSession.token) return;
@@ -1397,7 +1392,7 @@ Page({
       productName: lineNameOnly(line), quantity: line.quantity, unit: line.unit,
       price: nullablePrice(line.price) ?? '',
       metaLabel: [lineMetaLabel(line), catalogHintText(line.priceHint, discontinued)].filter(Boolean).join(' · '),
-      discontinued, refButtons: catalogReferencePrices(line.priceHint),
+      discontinued, refButtons: catalogReferencePrices(line.priceHint, line.referencePrices),
       showSpec: false, inputQuantity: line.quantity, inputUnit: line.unit, inputSpecification: line.specification,
       originalQuantity: line.quantity, originalUnit: line.unit, originalSpecification: line.specification,
       partyId,
@@ -2150,9 +2145,9 @@ Page({
       .filter(entry => entry.items.length > 0);
     if (!customers.length) customers.push(emptyCustomer(newId));
     return this.run(async () => {
-      let saved: { draft: TripDraft };
+      let saved: DraftResponse;
       try {
-        saved = await this.putRequest<{ draft: TripDraft }>(`/drafts/${draft.id}`, { revision: draft.revision, customers });
+        saved = await this.putRequest<DraftResponse>(`/drafts/${draft.id}`, { revision: draft.revision, customers });
       } catch (error) {
         this.deletedLine = null;
         await this.reloadAfterConflict(error, draftConflicts);
@@ -2672,7 +2667,7 @@ Page({
     if (!draft || !id || !action || this.data.confirmed || this.data.busy || this.data.polling) return;
     return this.run(async () => {
       try {
-        await this.request<{ draft: TripDraft }>(`/drafts/${draft.id}/conflicts/${id}/resolve`, {
+        await this.request<DraftResponse>(`/drafts/${draft.id}/conflicts/${id}/resolve`, {
           revision: draft.revision, action,
         });
         await this.reload();
@@ -2721,7 +2716,7 @@ Page({
     }
     return this.run(async () => {
       try {
-        const { preview } = await this.request<{ preview: TripPreview }>('/trips/preview',
+        const { preview } = await this.request<TripPreviewResponse>('/trips/preview',
           { draftId: draft.id, revision: draft.revision });
         const view = tripView(preview);
         const customers = view.customers.map(customer => {
@@ -3314,7 +3309,7 @@ Page({
     } catch { local = []; }
     let materials: Material[];
     try {
-      const result = await workspaceRequest<{ materials: Material[] }>('GET', '/materials', agentSession.token);
+      const result = await workspaceRequest('GET', '/materials', agentSession.token);
       materials = result.materials;
     } catch { return; }
     const currentDraft = this.draft;

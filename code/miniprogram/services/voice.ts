@@ -132,8 +132,7 @@ export function transcribeVoice(draft: { id: string; revision: number }, bytes: 
   if (wave.length !== 4 * Math.ceil(bytes.byteLength / 3)) {
     throw new VoiceFileError('录音编码不完整，请重新录音。');
   }
-  return workspaceRequest<{ draftId: string; revision: number; text: string; rawText?: string;
-    corrections?: { from: string; to: string }[] }>(
+  return workspaceRequest(
     'POST', agent ? '/agent/transcription' : `/drafts/${draft.id}/transcription`, token, { wave },
     { 'X-Draft-Revision': String(draft.revision), ...(agent ? { 'X-Draft-Id': draft.id } : {}) }, 40_000);
 }

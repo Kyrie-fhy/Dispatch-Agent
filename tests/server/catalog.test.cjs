@@ -4382,3 +4382,80 @@ test('7.4-fix R10-P0-6 blocks omitted-row cross-store quote leakage when a trail
   assert.equal(Boolean(fullRes.decisions?.some(dec => dec.ruleId === 'catalog.ungrounded_text_price_cleared')), false);
   assert.equal(previewTrip(fullDraft, true).totalCents, 12600);
 });
+
+test('G7-B emits referencePrices on unit_mismatch, strips them on ungrounded-unit block, and clears them on manual pricing', async t => {
+  const catalog = variants([
+    ['GB1', '1', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '袋', '6.5', '在售', '已核实', ''],
+    ['GB1', '2', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '盒', '12', '在售', '已核实', ''],
+  ]);
+  const client = { query: async () => ({ rows: [] }) };
+
+  // 1. 跨层单位不符下发结构化 referencePrices 且保留原 priceHint
+  const mismatchDraft = draftWith(item('鱼丸', { unit: '箱', quantity: '1' }));
+  await applyCatalogToDraft(client, 'account', mismatchDraft, draftWith(), catalog, '甲店鱼丸 1 箱');
+  const [mismatchRow] = state(mismatchDraft);
+  assert.equal(mismatchRow.catalogStatus, 'unit_mismatch');
+  assert.equal(mismatchRow.priceHint, '原报整件「箱」 · 库内仅记 袋 ¥6.50 / 盒 ¥12.00');
+  assert.deepEqual(mismatchRow.referencePrices, [
+    { price: '6.5', unit: '袋' },
+    { price: '12', unit: '盒' },
+  ]);
+
+  // 2. 原话未报计价单位拦截（UNGROUNDED_UNIT_HINT）绝不泄漏库内 referencePrices
+  const ungroundedDraft = draftWith(item('鱼丸', { unit: '箱', quantity: '1' }));
+  await applyCatalogToDraft(client, 'account', ungroundedDraft, draftWith(), catalog, '甲店鱼丸 1');
+  const [ungroundedRow] = state(ungroundedDraft);
+  assert.equal(ungroundedRow.catalogStatus, 'unit_mismatch');
+  assert.match(ungroundedRow.priceHint, /原话未提到该计价单位/);
+  assert.equal(ungroundedRow.referencePrices, undefined);
+
+  // 3. 隔离 PG 端到端：草稿带 referencePrices 落库、回传保存、手动改价后清除 referencePrices
+  const db = await isolatedDatabase(t);
+  const api = await start(db);
+  try {
+    const token = await login(api, 'a');
+    await new CatalogStore(db.owner).importCsv('dev:a', csv([
+      ['GB1', '1', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '袋', '6.5', '在售', '已核实', ''],
+      ['GB1', '2', '冻品', '海欣鱼丸500g', '海欣', '鱼丸', '500g', '单规格', '盒', '12', '在售', '已核实', ''],
+    ]));
+    const initial = await read(api, token);
+    const lineId = randomUUID();
+    const customerId = randomUUID();
+    const seeded = await saveCustomers(api, token, initial, [{
+      id: customerId, customer: '甲店', partyId: null,
+      items: [item('鱼丸', { id: lineId, unit: '箱', quantity: '1', price: null })],
+    }]);
+    // 改单位触发服务端重查，拿到带 referencePrices 的草稿行
+    const repriced = await saveCustomers(api, token, seeded, [{
+      ...seeded.customers[0],
+      items: [{ ...seeded.customers[0].items[0], unit: '件' }],
+    }]);
+    const draftLine = repriced.customers[0].items[0];
+    assert.equal(draftLine.catalogStatus, 'unit_mismatch');
+    assert.deepEqual(draftLine.referencePrices, [
+      { price: '6.5', unit: '袋' },
+      { price: '12', unit: '盒' },
+    ]);
+
+    // 客户端原样回传带 referencePrices 的草稿只改数量 -> 服务端校验通过且保留 referencePrices
+    const qtyEdited = await saveCustomers(api, token, repriced, [{
+      ...repriced.customers[0],
+      items: [{ ...draftLine, quantity: '2' }],
+    }]);
+    assert.deepEqual(qtyEdited.customers[0].items[0].referencePrices, [
+      { price: '6.5', unit: '袋' },
+      { price: '12', unit: '盒' },
+    ]);
+
+    // 手动改价后清空 referencePrices
+    const priced = await post(api, token, '/v1/agent/customer-price', {
+      requestId: randomUUID(), draftId: qtyEdited.id, revision: qtyEdited.revision,
+      draftCustomerId: customerId, lineId, unitPriceCents: 6500, rememberRegular: false,
+    });
+    assert.equal(priced.status, 200);
+    assert.equal(priced.data.item.price, '65.00');
+    assert.equal(priced.data.item.referencePrices, undefined);
+  } finally {
+    await api.stop();
+  }
+});

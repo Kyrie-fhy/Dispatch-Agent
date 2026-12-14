@@ -1,6 +1,6 @@
 import { lookupDeliveredPrice, normalizeMemoryText, type CustomerPriceRecord, type HistoricalSale } from '../../miniprogram/core/memory';
 import { spokenNumbers } from '../../miniprogram/core/spoken-numbers';
-import { money, nullablePrice, yuanToCents, type ItemInput } from '../../miniprogram/core/orders';
+import { money, nullablePrice, yuanToCents, type ItemInput, type ReferencePrice } from '../../miniprogram/core/orders';
 import { pinyinSimilarity, toFuzzyPinyinTokens, toPinyinTokens } from './pinyin';
 import { bulkUnits, pieceUnits, sameUnitTier, unitTier, type UnitTier } from '../../miniprogram/core/units';
 
@@ -223,7 +223,7 @@ export type CatalogMatch = (
   | { status: 'active'; variant: CatalogVariant; unitSynonym?: { from: string; to: string };
     autoMatchedNote?: string; customerDisambiguated?: boolean }
   | { status: 'discontinued'; variant: CatalogVariant }
-  | { status: 'unit_mismatch'; candidates: CatalogVariant[]; hint: string; selectedVariant?: CatalogVariant }
+  | { status: 'unit_mismatch'; candidates: CatalogVariant[]; hint: string; referencePrices?: ReferencePrice[]; selectedVariant?: CatalogVariant }
   | { status: 'ambiguous' | 'unmatched' | 'external'; candidates: CatalogVariant[]; hint?: string }
 ) & { matchMethod?: 'homophone' | 'similar' };
 
@@ -353,21 +353,39 @@ function variantKeys(variant: CatalogVariant) {
   return { names, details, hardDetails, combined, brands, flavorKey: flavorOrGrade ? specKey(flavorOrGrade) : '' };
 }
 
+function referencePriceList(candidates: readonly CatalogVariant[]): ReferencePrice[] {
+  const entries: ReferencePrice[] = [];
+  const seen = new Set<string>();
+  for (const variant of candidates) {
+    if (!Number.isSafeInteger(variant.priceCents) || variant.priceCents <= 0) continue;
+    const price = money(variant.priceCents).replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+    const unit = variant.unit?.trim() || undefined;
+    const key = `${price}\u0000${unit ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push(unit ? { price, unit } : { price });
+    if (entries.length >= 8) break;
+  }
+  return entries;
+}
+
 function unitMismatch(item: MatchFields, candidates: CatalogVariant[]): Extract<CatalogMatch, { status: 'unit_mismatch' }> {
   const unit = item.unit.trim();
   const prices = [...new Set(candidates.map(variant => variant.unit
     ? `${variant.unit} ¥${money(variant.priceCents)}`
     : `¥${money(variant.priceCents)}（未标${unit ? unit + '价' : '计价单位'}）`))];
   const base = `库内仅记 ${prices.join(' / ')}`;
+  const referencePrices = referencePriceList(candidates);
+  const extra = referencePrices.length ? { referencePrices } : {};
   const reportedTier = unitTier(unit);
   const candidateTiers = new Set(candidates.map(variant => variant.unit ? unitTier(variant.unit) : null));
   if (unit && reportedTier === 'bulk' && candidateTiers.size === 1 && candidateTiers.has('piece')) {
-    return { status: 'unit_mismatch', candidates, hint: `原报整件「${unit}」 · ${base}` };
+    return { status: 'unit_mismatch', candidates, hint: `原报整件「${unit}」 · ${base}`, ...extra };
   }
   if (unit && reportedTier === 'piece' && candidateTiers.size === 1 && candidateTiers.has('bulk')) {
-    return { status: 'unit_mismatch', candidates, hint: `原报散件「${unit}」 · ${base}` };
+    return { status: 'unit_mismatch', candidates, hint: `原报散件「${unit}」 · ${base}`, ...extra };
   }
-  return { status: 'unit_mismatch', candidates, hint: base };
+  return { status: 'unit_mismatch', candidates, hint: base, ...extra };
 }
 
 export function matchCatalogChoice(item: MatchFields, variant: CatalogVariant): CatalogMatch {
@@ -569,7 +587,12 @@ function classifyCatalogMatches(item: MatchFields, candidates: CatalogVariant[])
     && (item.catalogStatus === 'unit_mismatch' || item.catalogStatus === 'discontinued')) {
     // A selection without a compatible unit identifies the product only.
     const mismatch = unitMismatch(item, candidates);
-    return { ...mismatch, hint: item.priceHint || mismatch.hint };
+    const keepHint = item.priceHint || mismatch.hint;
+    if (item.priceHint && !item.priceHint.includes('库内仅记')) {
+      const { referencePrices: _ignored, ...rest } = mismatch;
+      return { ...rest, hint: keepHint };
+    }
+    return { ...mismatch, hint: keepHint };
   }
   // A sales unit may distinguish packaging, but cannot choose between different products or flavors.
   if (new Set(candidates.map(variant => JSON.stringify([variant.productId, variant.flavorOrGrade]))).size > 1) {
@@ -673,9 +696,11 @@ export function resolveCatalogAutoPrice(item: ItemInput, match: CatalogMatch, cu
     ...item, price: protectedPrice ? price : null, priceSource: protectedPrice ? source : null,
     catalogProductId: null, catalogVariantId: null, catalogStatus: match.status, priceHint: null,
   };
+  delete next.referencePrices;
   if (!('variant' in match)) {
     next.priceHint = match.hint ?? null;
     if (match.status === 'unit_mismatch') {
+      if (match.referencePrices?.length) next.referencePrices = match.referencePrices;
       if (match.selectedVariant) {
         const { product, brand, specification, productId } = match.selectedVariant;
         Object.assign(next, { product, brand, specification, catalogProductId: productId });

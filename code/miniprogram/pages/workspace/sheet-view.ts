@@ -1,32 +1,16 @@
-import { DeliveryLine, deliverySummary } from '../../core/delivery-execution';
+import type { ServerLedger, ServerSheet } from '../../core/api-types';
+import { deliverySummary } from '../../core/delivery-execution';
 import { money, OrderLine } from '../../core/orders';
-import { customerDebts, deliveredBalance, localDay, OpeningPreview, orderDebtId, Receipt, ReceiptPreview, Sheet } from '../../core/settlement';
-import { DeliveryStatus, LineChange, PickingChange } from '../../core/trips';
+import { deliveredBalance, localDay, OpeningPreview, orderDebtId, ReceiptPreview, Sheet } from '../../core/settlement';
+import { LineChange, PickingChange } from '../../core/trips';
 import { balanceView } from '../delivery/settlement-view';
 import { amountLabel, deliveryLabel, lineView } from '../order-view';
+
+export type { ServerLedger, ServerSheet };
 
 type Amounts = ReturnType<typeof deliveredBalance>;
 export type DeliveryMark = 'pending' | 'delivered';
 export type SheetAction = 'review' | 'delivery' | 'opening' | 'receipt' | 'amendment';
-
-export interface ServerSheet extends Sheet {
-  customer: string;
-  reviewed: boolean;
-  version: number;
-  statusRevision: number;
-  amounts: Amounts;
-  orderCents: number;
-  lines: (DeliveryLine & { status: DeliveryStatus })[];
-  execution: ReturnType<typeof deliverySummary>;
-  deliveryCompleted: boolean;
-}
-
-export interface ServerLedger {
-  debts: ReturnType<typeof customerDebts>;
-  receipts: Receipt[];
-  remainingCents: number;
-  otherRemainingCents: number;
-}
 
 export interface DeliveryPreview {
   previewId: string;

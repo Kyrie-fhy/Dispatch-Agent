@@ -1,3 +1,7 @@
+import type { ReferencePrice } from './api-types';
+
+export type { ReferencePrice };
+
 export const catalogStatuses = ['active', 'discontinued', 'unmatched', 'ambiguous', 'unit_mismatch', 'external'] as const;
 export const itemPriceSources = ['spoken', 'manual', 'customer_price', 'customer_history', 'catalog'] as const;
 
@@ -9,6 +13,7 @@ export interface ItemInput {
   catalogStatus?: typeof catalogStatuses[number] | null;
   priceSource?: typeof itemPriceSources[number] | null;
   priceHint?: string | null;
+  referencePrices?: ReferencePrice[] | null;
   sourceMaterialId?: string | null;
 }
 export interface Draft { id: string; revision: number; customer: string; items: ItemInput[] }

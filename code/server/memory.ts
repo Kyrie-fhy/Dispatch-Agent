@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
+import type {
+  AgentMemoryResponse, AliasListResponse, CreateCustomerResponse, CustomerChoiceResponse,
+  CustomerDetailResponse, CustomersListResponse,
+} from '../miniprogram/core/api-types';
 import {
   collectHistoricalSales, CustomerAlias, CustomerDirectory, type CustomerPriceRecord, DraftPriceCustomer, draftCustomersForPriceSuggestions,
   HistoricalSheet, lookupHistoricalPrice, normalizeMemoryText, ProductMention, resolveCustomerMention,
@@ -27,12 +31,7 @@ export interface BindCustomerAliasInput extends AliasCommand {
   allowCanonicalConflict?: boolean;
 }
 
-export interface CustomerChoiceResult {
-  revision: number;
-  remembered: boolean | null;
-  rememberIssue?: 'name_conflict';
-  priceUpdates?: CatalogPriceUpdate[];
-}
+export type CustomerChoiceResult = CustomerChoiceResponse;
 
 type CustomerChoice = 'existing' | 'new' | 'unlink';
 type ParsedCustomerChoice = {
@@ -309,7 +308,7 @@ async function suggestPrices(client: PoolClient, accountId: string, customers: r
 export class MemoryStore {
   constructor(private readonly pool: Pool) {}
 
-  listCustomers(accountId: string) {
+  listCustomers(accountId: string): Promise<CustomersListResponse> {
     return readAccount(this.pool, accountId, async client => {
       await requireActiveAccount(client, accountId);
       const { rows } = await client.query<{
@@ -337,7 +336,7 @@ export class MemoryStore {
     });
   }
 
-  createCustomer(accountId: string, value: unknown) {
+  createCustomer(accountId: string, value: unknown): Promise<CreateCustomerResponse> {
     const { requestId, name, aliases = [] } = readCommand(value);
     if (!validSheetKey(name) || !normalizeMemoryText(name)) {
       throw new HttpError(400, 'invalid_customer_name', '请输入有效的客户名称');
@@ -368,7 +367,7 @@ export class MemoryStore {
     });
   }
 
-  customerDetail(accountId: string, customerId: string) {
+  customerDetail(accountId: string, customerId: string): Promise<CustomerDetailResponse> {
     readId(customerId, '客户编号');
     return readAccount(this.pool, accountId, async client => {
       await requireActiveAccount(client, accountId);
@@ -387,7 +386,7 @@ export class MemoryStore {
           && key.normalizedSpec === price.normalizedSpec && key.normalizedUnit === price.normalizedUnit ? current : undefined;
         return { id, catalogVariantId, priceCents, updatedAt,
           product: variant?.product ?? price.normalizedProduct, brand: variant?.brand ?? price.normalizedBrand,
-          specification: variant?.specification ?? price.normalizedSpec, unit: variant ? variant.unit : price.normalizedUnit,
+          specification: variant?.specification ?? price.normalizedSpec, unit: variant?.unit ?? price.normalizedUnit,
           catalogPriceCents: variant?.priceCents ?? null, catalogStatus: variant?.status ?? null };
       });
       const sales = (await readHistoricalSales(client, accountId, [customerId]))
@@ -396,6 +395,7 @@ export class MemoryStore {
       const seen = new Set<string>();
       const recentHistory = [];
       for (const { productName, brand, spec, unit, unitPriceCents, issuedAt, catalogVariantId = null } of sales) {
+        if (unitPriceCents === null) continue;
         const key = catalogVariantId || JSON.stringify([productName, brand, spec, unit]);
         if (seen.has(key)) continue;
         seen.add(key);
@@ -471,7 +471,7 @@ export class MemoryStore {
     return readAccount(this.pool, accountId, client => readAliases(client, accountId));
   }
 
-  aliasList(accountId: string) {
+  aliasList(accountId: string): Promise<AliasListResponse> {
     return readAccount(this.pool, accountId, async client => {
       const aliases = await readAliases(client, accountId);
       const customers = await readParties(client, accountId);
@@ -496,7 +496,7 @@ export class MemoryStore {
     });
   }
 
-  agentMemory(accountId: string, draftId: string) {
+  agentMemory(accountId: string, draftId: string): Promise<AgentMemoryResponse> {
     return readAccount(this.pool, accountId, async client => {
       const workspace = await readDraft(client, accountId, draftId);
       const directory = await readDirectory(client, accountId);
@@ -696,6 +696,7 @@ export class MemoryStore {
       if ((variant?.status === 'discontinued' || item.catalogStatus === 'discontinued')
         || previousHints.some(hint => hint.startsWith('已下架'))) warnings.unshift('已下架，请核实库存');
       item.priceHint = warnings.join(' · ') || null;
+      delete item.referencePrices;
 
       const { draft: saved } = readSaveDraft(draftId, { ...draft, revision, requestId });
       const nextRevision = revision + 1;

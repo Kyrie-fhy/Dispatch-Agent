@@ -1,29 +1,60 @@
-import type { DeliveryEdits } from '../core/delivery-execution';
+import type {
+  AgentConversationResponse, AgentMemoryResponse, AgentPollResponse, AliasListResponse,
+  CatalogSearchResponse, CatalogSummaryResponse, CreateCustomerResponse, CustomerDetailResponse,
+  CustomersListResponse, FormalTripResponse, MaterialResponse, MaterialsListResponse,
+  TripHistoryPage, TripTurnsResponse, VoiceTranscriptionResponse, WechatSessionResponse, WorkspaceResponse,
+} from '../core/api-types';
 import { isObject } from '../core/orders';
-import type { Account, Party } from '../core/settlement';
-import type { PickingLine, Trip, TripDraft } from '../core/trips';
 import { apiOrigin } from './workspace-config';
 
-export interface Workspace {
-  draft: TripDraft;
-  draftConfirmed: boolean;
-  parties: Party[];
-  currentTrip: { id: string; version: number; totalCents: number } | null;
-}
-
-export interface FormalTrip {
-  trip: Trip;
-  picking: PickingLine[];
-  deliveryEdits?: DeliveryEdits;
-  sheets?: (Account & { deliveryCompleted?: boolean })[];
-}
-
+export type Workspace = WorkspaceResponse;
+export type FormalTrip = FormalTripResponse;
 export type { TripPreview } from '../core/trips';
 
 export class WorkspaceError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
 
+export function workspaceRequest(method: 'POST', path: '/session/wechat', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<WechatSessionResponse>;
+export function workspaceRequest(method: 'GET', path: '/workspace', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<WorkspaceResponse>;
+export function workspaceRequest(method: 'GET', path: '/agent/conversation', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<AgentConversationResponse>;
+export function workspaceRequest(method: 'GET', path: `/agent/memory?draftId=${string}`, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<AgentMemoryResponse>;
+export function workspaceRequest(method: 'GET', path: `/agent/turns/${string}/events?after=${string}`, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<AgentPollResponse>;
+export function workspaceRequest(method: 'GET', path: '/customers', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<CustomersListResponse>;
+export function workspaceRequest(method: 'POST', path: '/customers', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<CreateCustomerResponse>;
+export function workspaceRequest(method: 'GET', path: `/customers/${string}`, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<CustomerDetailResponse>;
+export function workspaceRequest(method: 'GET', path: '/customer-aliases', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<AliasListResponse>;
+export function workspaceRequest(method: 'GET', path: '/catalog/summary', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<CatalogSummaryResponse>;
+export function workspaceRequest(method: 'GET', path: `/catalog/search?${string}`, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<CatalogSearchResponse>;
+export function workspaceRequest(method: 'GET', path: `/trips?${string}`, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<TripHistoryPage>;
+export function workspaceRequest(method: 'GET', path: `/trips/${string}/turns`, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<TripTurnsResponse>;
+export function workspaceRequest(method: 'GET', path: `/trips/${string}`, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<FormalTripResponse>;
+export function workspaceRequest(method: 'GET', path: '/materials', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<MaterialsListResponse>;
+export function workspaceRequest(method: 'POST', path: '/materials', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<MaterialResponse>;
+export function workspaceRequest(method: 'GET', path: `/materials/${string}`, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<MaterialResponse>;
+export function workspaceRequest(method: 'PUT', path: `/materials/${string}/chunks`, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<MaterialResponse>;
+export function workspaceRequest(method: 'POST', path: '/agent/transcription' | `/drafts/${string}/transcription`,
+  token?: string, data?: object, headers?: Record<string, string>, timeout?: number): Promise<VoiceTranscriptionResponse>;
+export function workspaceRequest<T = unknown>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<T>;
 export function workspaceRequest<T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, token = '', data?: object,
   headers?: Record<string, string>, timeout = 10_000): Promise<T> {
   return new Promise((resolve, reject) => {

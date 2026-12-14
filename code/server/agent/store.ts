@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
+import type { AgentConversationResponse, AgentPollResponse, AgentTurnStartResponse, TripTurnsResponse } from '../../miniprogram/core/api-types';
 import { deliveryLines, deliverySummary } from '../../miniprogram/core/delivery-execution';
 import type { AgentEvent, AgentStatus, AgentTurn, DeliveryCardState, DeliveryProposal, DirectIntent, RoundReceiptSummary } from '../../miniprogram/core/agent';
 import { isObject } from '../../miniprogram/core/orders';
@@ -187,7 +188,7 @@ async function previousQuestions(client: PoolClient, account: string, draftId: s
 export class AgentStore {
   constructor(private readonly pool: Pool) {}
 
-  start(account: string, input: Input, reserve: () => void) {
+  start(account: string, input: Input, reserve: () => void): Promise<AgentTurnStartResponse> {
     const { requestId, ...command } = input;
     return writeAccount(this.pool, account, requestId, { action: 'agent-turn', ...command }, async (client, workspace) => {
       const { draftId, revision, text, materialIds } = input;
@@ -224,14 +225,14 @@ export class AgentStore {
     });
   }
 
-  events(account: string, id: string, after: number) {
+  events(account: string, id: string, after: number): Promise<AgentPollResponse> {
     return readAccount(this.pool, account, async client => {
       const { status } = await getTurn(client, account, id);
       return { status, events: await visibleEvents(client, account, id, after) };
     });
   }
 
-  conversation(account: string) {
+  conversation(account: string): Promise<AgentConversationResponse> {
     return readAccount(this.pool, account, async client => {
       const workspace = await readWorkspace(client, account);
       const turns = await turnsForDraft(client, account, workspace.id, 60);
@@ -251,7 +252,7 @@ export class AgentStore {
     });
   }
 
-  tripTurns(account: string, tripId: string) {
+  tripTurns(account: string, tripId: string): Promise<TripTurnsResponse> {
     return readAccount(this.pool, account, async client => {
       const { rowCount } = await client.query('SELECT 1 FROM dispatch.trips WHERE account_id = $1 AND id = $2', [account, tripId]);
       if (!rowCount) throw new HttpError(404, 'trip_not_found', '未找到正式送货单');

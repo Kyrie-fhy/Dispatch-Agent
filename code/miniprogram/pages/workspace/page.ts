@@ -1,3 +1,4 @@
+import type { SheetDetailResponse, SheetLedgerResponse, WechatSessionResponse } from '../../core/api-types';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import { emptyItem, ItemInput, money, nullablePrice, validTextPrice, yuanToCents } from '../../core/orders';
 import { Material, materialImagePattern, MaterialSource } from '../../core/materials';
@@ -10,7 +11,7 @@ import { readVoiceFile, startVoiceRecording, transcribeVoice, VoiceFileError, Vo
 import { FormalTrip, revokeSession, TripPreview, wechatCode, Workspace, WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { deliveryMvp } from '../../services/workspace-config';
 import { deliveryLabel, editLines, errorMessage, formLines, lineView, productLabel, tripView } from '../order-view';
-import { AmendmentPreview, balanceChange, DeliveryMark, DeliveryPreview, ServerLedger, ServerSheet, settlementPreview,
+import { AmendmentPreview, balanceChange, DeliveryMark, DeliveryPreview, settlementPreview,
   SheetAction, sheetPath, sheetView } from './sheet-view';
 
 import { formalTripView, FormalView } from './trip-view';
@@ -216,9 +217,9 @@ Page({
     return this.run(async generation => {
       const code = await wechatCode();
       if (generation !== this.generation) return;
-      let result: { token: string; remarkName?: string };
+      let result: WechatSessionResponse;
       try {
-        result = await workspaceRequest<{ token: string; remarkName?: string }>('POST', '/session/wechat', '', { code });
+        result = await workspaceRequest('POST', '/session/wechat', '', { code });
       } catch (error) {
         if (error instanceof WorkspaceError && error.status === 403 && error.code === 'activation_required') {
           throw new Error('当前微信尚未开通，请先在「助手」页输入管理员提供的开通码完成开通');
@@ -272,7 +273,7 @@ Page({
   },
 
   async readWorkspace(token: string) {
-    const result = await workspaceRequest<Workspace>('GET', '/workspace', token);
+    const result = await workspaceRequest('GET', '/workspace', token);
     if (!result || !isTripDraft(result.draft) || !Array.isArray(result.parties)) {
       throw new Error('工作区数据读取失败，请重试');
     }
@@ -283,7 +284,7 @@ Page({
     const workspace = known ?? await this.readWorkspace(token);
     if (generation !== this.generation) return;
     const formal = workspace.currentTrip && (!tab || workspace.draftConfirmed)
-      ? await workspaceRequest<FormalTrip>('GET', `/trips/${workspace.currentTrip.id}`, token)
+      ? await workspaceRequest('GET', `/trips/${workspace.currentTrip.id}`, token)
       : null;
     if (generation !== this.generation) return;
     const current = this.data.draft?.id === workspace.draft.id ? this.data.active?.id : undefined;
@@ -681,7 +682,7 @@ Page({
     const { sheetTarget, sheetNeedsRefresh, formal } = this.data;
     if (sheetNeedsRefresh && formal && sheetTarget?.tripId === formal.id) {
       return this.run(async generation => {
-        const latest = await workspaceRequest<FormalTrip>('GET', `/trips/${formal.id}`, this.token);
+        const latest = await workspaceRequest('GET', `/trips/${formal.id}`, this.token);
         if (generation !== this.generation) return;
         this.setData({ formal: formalTripView(latest) });
         close();
@@ -693,10 +694,10 @@ Page({
   async readSheet(generation: number, token: string, target: Sheet, refreshTrip: boolean) {
     const path = sheetPath(target);
     const [details, account, formal] = await Promise.all([
-      workspaceRequest<{ sheet: ServerSheet }>('GET', path, token),
-      this.data.deliveryMvp ? null : workspaceRequest<{ ledger: ServerLedger }>('GET', path + '/ledger', token),
+      workspaceRequest<SheetDetailResponse>('GET', path, token),
+      this.data.deliveryMvp ? null : workspaceRequest<SheetLedgerResponse>('GET', path + '/ledger', token),
       refreshTrip && target.tripId === this.data.formal?.id
-        ? workspaceRequest<FormalTrip>('GET', `/trips/${target.tripId}`, token) : null,
+        ? workspaceRequest('GET', `/trips/${target.tripId}`, token) : null,
     ]);
     if (generation !== this.generation) return;
     this.setData({ sheet: sheetView(details.sheet, account?.ledger), sheetNeedsRefresh: false,
@@ -1030,7 +1031,7 @@ Page({
   },
 
   async loadMaterials(generation: number, token: string) {
-    const { materials } = await workspaceRequest<{ materials: Material[] }>('GET', '/materials', token);
+    const { materials } = await workspaceRequest('GET', '/materials', token);
     if (generation !== this.generation) return;
     this.materials = materials;
     forgetStaged(materials.filter(material => material.status === 'ready'));

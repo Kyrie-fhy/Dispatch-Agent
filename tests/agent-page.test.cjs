@@ -7779,3 +7779,99 @@ test('7.4-fix-3 renders structured roundReceipt header and per-store list with l
   assert.ok(wxss.includes('.receipt-shop-name') && wxss.includes('overflow-wrap: anywhere;'));
   assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 *');
 });
+
+test('G7-B prioritizes structured referencePrices over priceHint regex, keeps legacy fallback, and verifies zero-runtime api-types', async t => {
+  const { catalogReferencePrices } = require('../code/dist/pages/order-view');
+
+  // 1. 优先读取服务端结构化 referencePrices，不再依赖 priceHint 正则
+  assert.deepEqual(
+    catalogReferencePrices('旧文案无关内容', [{ price: '8.00' }]),
+    [{ value: '8', label: '用 ¥8' }],
+  );
+  assert.deepEqual(
+    catalogReferencePrices('库内仅记 袋 ¥99.00', [
+      { price: '3.50', unit: '袋' },
+      { price: '80.00', unit: '箱' },
+    ]),
+    [
+      { value: '3.5', label: '用 ¥3.5（袋）' },
+      { value: '80', label: '用 ¥80（箱）' },
+    ],
+  );
+  // 去重并限制最多 4 项
+  assert.deepEqual(
+    catalogReferencePrices('', [
+      { price: '3.50', unit: '袋' },
+      { price: '3.5', unit: '袋' },
+      { price: '8', unit: '盒' },
+      { price: '12', unit: '包' },
+      { price: '80', unit: '箱' },
+      { price: '100', unit: '件' },
+    ]),
+    [
+      { value: '3.5', label: '用 ¥3.5（袋）' },
+      { value: '8', label: '用 ¥8（盒）' },
+      { value: '12', label: '用 ¥12（包）' },
+      { value: '80', label: '用 ¥80（箱）' },
+    ],
+  );
+  // 显式空数组表示服务端确认无参考价，绝不误回退旧正则
+  assert.deepEqual(catalogReferencePrices('库内仅记 袋 ¥6.00', []), []);
+  // 旧草稿缺失 referencePrices 时向后兼容回退正则
+  assert.deepEqual(catalogReferencePrices('原报整件「件」 · 库内仅记 袋 ¥6.00 / 盒 ¥8.50', undefined), [
+    { value: '6', label: '用 ¥6（袋）' },
+    { value: '8.5', label: '用 ¥8.5（盒）' },
+  ]);
+  assert.deepEqual(catalogReferencePrices('库内仅记 ¥8.00（未标袋价）', null), [{ value: '8', label: '用 ¥8' }]);
+
+  // 2. 页面事件模拟：待填价抽屉同时兼容带结构化 referencePrices 与旧草稿两路行
+  const draft = order();
+  draft.customers = [{
+    id: 'c-g7b', customer: '老王餐饮', partyId: null,
+    items: [
+      {
+        ...draft.customers[0].items[0],
+        id: 'line-structured', product: '鱼豆腐', unit: '箱', quantity: '1', price: null,
+        catalogStatus: 'unit_mismatch', priceHint: '已变更展示文案',
+        referencePrices: [{ price: '6.5', unit: '袋' }, { price: '12', unit: '盒' }],
+      },
+      {
+        ...draft.customers[0].items[0],
+        id: 'line-legacy', product: '香酥卷', unit: '箱', quantity: '1', price: null,
+        catalogStatus: 'unit_mismatch', priceHint: '库内仅记 ¥8.00（未标箱价）',
+      },
+    ],
+  }];
+  const { page, setDraft } = setup(t, draft);
+  setDraft(draft);
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet({ currentTarget: { dataset: { tab: 'pending' } } });
+  const rowsById = new Map(page.data.priceDrawerRows.map(row => [row.lineId, row]));
+  assert.deepEqual(rowsById.get('line-structured').refButtons, [
+    { value: '6.5', label: '用 ¥6.5（袋）' },
+    { value: '12', label: '用 ¥12（盒）' },
+  ]);
+  assert.deepEqual(rowsById.get('line-legacy').refButtons, [
+    { value: '8', label: '用 ¥8' },
+  ]);
+
+  // 3. 纯类型模块 api-types.js 零业务逻辑守卫，且已编译页面不产生运行时 require
+  const apiTypesPath = require.resolve('../code/dist/core/api-types.js');
+  const apiTypesCompiled = fs.readFileSync(apiTypesPath, 'utf8').trim();
+  assert.equal(
+    apiTypesCompiled,
+    '"use strict";\nObject.defineProperty(exports, "__esModule", { value: true });',
+    'code/dist/core/api-types.js 必须保持纯类型零运行时代码',
+  );
+  const path = require('node:path');
+  const pagesDir = path.resolve(__dirname, '../code/dist/pages');
+  const walkJs = dir => fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
+    const full = path.join(dir, entry.name);
+    return entry.isDirectory() ? walkJs(full) : entry.name.endsWith('.js') ? [full] : [];
+  });
+  for (const file of walkJs(pagesDir)) {
+    const js = fs.readFileSync(file, 'utf8');
+    assert.equal(/require\([^)]*api-types[^)]*\)/.test(js), false, `页面编译产物不应运行时 require api-types: ${file}`);
+  }
+});

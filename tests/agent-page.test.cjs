@@ -8523,3 +8523,339 @@ test('G8-A invariant: per-page instance isolation and zero external dependencies
   assert.equal(/^\s*(import|export\s+.*from)\b/m.test(overlaySource), false, 'overlay-state.ts 必须保持零外部模块依赖');
   assert.equal(/\brequire\s*\(/.test(overlaySource), false, 'overlay-state.ts 不得调用 require');
 });
+
+function createUndoableTurn(event, revision, id = 'undo-turn', lines = ['老王 水饺 +2 箱', '老王 虾丸 +1 袋']) {
+  return {
+    id,
+    text: '老王两箱水饺一袋虾丸',
+    materialIds: [],
+    revision,
+    status: 'completed',
+    events: [
+      event('change', { lines }),
+      event('end', { status: 'completed', text: '订单本已更新。', revision }),
+    ],
+  };
+}
+
+test('Agent undo requires modal confirmation, respects terminology, and cancels with zero side effects', async t => {
+  const draft = order();
+  const { page, requests, event, setTurns } = setup(t, draft);
+  const turn = createUndoableTurn(event, draft.revision);
+  setTurns([turn]);
+  const modals = [];
+  const toasts = [];
+  global.wx.showModal = spec => modals.push(spec);
+  global.wx.showToast = spec => toasts.push(spec);
+
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.turns[0].canUndo, true);
+  const reqCountBefore = requests.length;
+
+  page.undo(tap({ id: turn.id }));
+  assert.equal(modals.length, 1);
+  const modal = modals[0];
+  assert.equal(modal.title, '撤回这一步');
+  assert.equal(
+    modal.content,
+    '撤回后本趟订单将退回这一步之前（取消本轮 2 条改动），无法恢复，确定撤回吗？',
+  );
+  assert.equal(modal.content.includes('草稿'), false, '弹窗文案不得出现「草稿」');
+  assert.equal(modal.content.includes('单据本'), false, '弹窗文案不得出现「单据本」');
+  assert.equal(modal.confirmText, '确认撤回');
+  assert.ok(modal.confirmText.length <= 4, 'confirmText 最多 4 字');
+  assert.equal(modal.cancelText, '取消');
+  assert.ok(modal.cancelText.length <= 4, 'cancelText 最多 4 字');
+  assert.equal(modal.confirmColor, '#C81E1E');
+  assert.equal(requests.length, reqCountBefore, '未确认前不得发任何请求或埋点');
+
+  modal.success({ confirm: false });
+  await settle();
+  assert.equal(requests.length, reqCountBefore, '取消确认必须零副作用');
+  assert.equal(requests.some(r => r.path === '/agent/card-actions' && r.data.action === 'undo'), false);
+  assert.equal(requests.some(r => r.path === `/agent/turns/${turn.id}/undo`), false);
+  assert.equal(page.data.turns[0].undone, false);
+  assert.equal(page.data.turns[0].canUndo, true);
+  assert.equal(page.data.error, '');
+  assert.equal(toasts.length, 0);
+
+  // 变更条数为 0 时走兜底文案
+  page.setData({ turns: [{ ...page.data.turns[0], changes: [] }] });
+  page.undo(tap({ id: turn.id }));
+  assert.equal(modals.length, 2);
+  assert.equal(
+    modals[1].content,
+    '撤回后本趟订单将退回这一步之前，无法恢复，确定撤回吗？',
+  );
+  modals[1].success({ confirm: false });
+});
+
+test('Agent undo executes on confirm with toast and reports error honestly on failure', async t => {
+  // 1. 确认成功路径
+  {
+    const draft = order();
+    const { page, requests, event, setTurns, setDraft, handle } = setup(t, draft);
+    const turn = createUndoableTurn(event, draft.revision);
+    setTurns([turn]);
+    const modals = [];
+    const toasts = [];
+    global.wx.showModal = spec => modals.push(spec);
+    global.wx.showToast = spec => toasts.push(spec);
+    handle(request => {
+      if (request.path === `/agent/turns/${turn.id}/undo`) {
+        assert.ok(request.data.requestId, '撤回请求必须带 requestId');
+        const next = { ...draft, revision: draft.revision + 1 };
+        setDraft(next);
+        setTurns([{ ...turn, events: [...turn.events, event('undo', { revision: next.revision })] }]);
+        request.ok({ revision: next.revision });
+        return true;
+      }
+      return false;
+    });
+
+    await page.onShow();
+    await page.login();
+    page.undo(tap({ id: turn.id }));
+    assert.equal(modals.length, 1);
+    modals[0].success({ confirm: true });
+    await settle();
+
+    assert.equal(
+      requests.filter(r => r.path === '/agent/card-actions' && r.data.action === 'undo').length,
+      1,
+    );
+    assert.equal(
+      requests.filter(r => r.path === `/agent/turns/${turn.id}/undo`).length,
+      1,
+    );
+    assert.equal(page.data.turns[0].undone, true);
+    assert.equal(page.data.turns[0].canUndo, false);
+    assert.equal(page.data.error, '');
+    assert.equal(toasts.at(-1)?.title, '已撤回这一步');
+  }
+
+  // 2. 撤回接口失败路径：绝不误报成功
+  {
+    const draft = order();
+    const { page, requests, event, setTurns, handle } = setup(t, draft);
+    const turn = createUndoableTurn(event, draft.revision, 'undo-fail-turn');
+    setTurns([turn]);
+    const modals = [];
+    const toasts = [];
+    global.wx.showModal = spec => modals.push(spec);
+    global.wx.showToast = spec => toasts.push(spec);
+    handle(request => {
+      if (request.path === `/agent/turns/${turn.id}/undo`) {
+        request.ok({ error: 'undo_failed', message: '撤回失败，请稍后重试' }, 500);
+        return true;
+      }
+      return false;
+    });
+
+    await page.onShow();
+    await page.login();
+    page.undo(tap({ id: turn.id }));
+    modals[0].success({ confirm: true });
+    await settle();
+
+    assert.equal(
+      requests.filter(r => r.path === `/agent/turns/${turn.id}/undo`).length,
+      1,
+    );
+    assert.match(page.data.error, /撤回失败/);
+    assert.equal(toasts.some(item => item.title === '已撤回这一步'), false, '接口失败绝不误报已撤回');
+    assert.equal(page.data.turns[0].undone, false);
+  }
+});
+
+test('Agent undo blocks re-entry while modal is open and prevents stale callbacks after clear from unlocking new modal', async t => {
+  const draft = order();
+  const { page, requests, event, setTurns } = setup(t, draft);
+  const turn = createUndoableTurn(event, draft.revision);
+  setTurns([turn]);
+  const modals = [];
+  global.wx.showModal = spec => modals.push(spec);
+
+  await page.onShow();
+  await page.login();
+
+  // 连点防重入
+  page.undo(tap({ id: turn.id }));
+  page.undo(tap({ id: turn.id }));
+  assert.equal(modals.length, 1, '弹窗未关闭前连点不得重复弹窗');
+
+  // 取消后释放锁
+  modals[0].success({ confirm: false });
+  page.undo(tap({ id: turn.id }));
+  assert.equal(modals.length, 2, '取消后锁应释放');
+
+  // clear() 后旧弹窗延迟回调不得误清后续新弹窗的锁，也不得污染新会话报错
+  const staleModal = modals[1];
+  page.clear();
+  await page.login();
+  page.undo(tap({ id: turn.id }));
+  assert.equal(modals.length, 3, 'clear 后应可正常打开新弹窗');
+
+  const reqCountBeforeStale = requests.length;
+  staleModal.success({ confirm: false });
+  staleModal.fail({ errMsg: 'showModal:fail stale' });
+  assert.equal(page.data.error, '', '旧弹窗延迟 fail 不得污染新会话错误');
+  assert.equal(requests.length, reqCountBeforeStale);
+
+  // 新弹窗仍在展示中，再点 undo 仍应被防重入拦截
+  page.undo(tap({ id: turn.id }));
+  assert.equal(modals.length, 3, '旧弹窗延迟回调不得误解锁新弹窗');
+
+  // 关闭新弹窗后锁释放
+  modals[2].success({ confirm: false });
+  page.undo(tap({ id: turn.id }));
+  assert.equal(modals.length, 4);
+  modals[3].success({ confirm: false });
+});
+
+test('Agent undo reports modal.fail honestly without side effects and releases lock', async t => {
+  const draft = order();
+  const { page, requests, event, setTurns } = setup(t, draft);
+  const turn = createUndoableTurn(event, draft.revision);
+  setTurns([turn]);
+  const modals = [];
+  global.wx.showModal = spec => modals.push(spec);
+
+  await page.onShow();
+  await page.login();
+  const reqCountBefore = requests.length;
+
+  page.undo(tap({ id: turn.id }));
+  assert.equal(modals.length, 1);
+  modals[0].fail({ errMsg: 'showModal:fail' });
+  await settle();
+
+  assert.equal(requests.length, reqCountBefore, 'modal.fail 不得发埋点或撤回请求');
+  assert.equal(page.data.error, '确认框打开失败，请重试。');
+
+  // 锁已释放，可重试打开弹窗
+  page.undo(tap({ id: turn.id }));
+  assert.equal(modals.length, 2);
+  modals[1].success({ confirm: false });
+
+  // wx.showModal 同步抛错时同样诚实报错且释放锁
+  page.setData({ error: '' });
+  global.wx.showModal = () => { throw new Error('showModal sync failure'); };
+  assert.doesNotThrow(() => page.undo(tap({ id: turn.id })));
+  await settle();
+  assert.equal(requests.length, reqCountBefore, '同步抛错不得发埋点或撤回请求');
+  assert.equal(page.data.error, '确认框打开失败，请重试。');
+
+  global.wx.showModal = spec => modals.push(spec);
+  page.undo(tap({ id: turn.id }));
+  assert.equal(modals.length, 3, '同步抛错后防重入锁必须已释放');
+  modals[2].success({ confirm: false });
+});
+
+test('Agent undo blocks stale confirmation when state changes while modal is open', async t => {
+  const scenarios = [
+    {
+      name: 'revision changed',
+      mutate: page => { page.draft = { ...page.draft, revision: page.draft.revision + 1 }; },
+      expectNotify: true,
+    },
+    {
+      name: 'draftId changed',
+      mutate: page => { page.draft = { ...page.draft, id: 'other-draft' }; },
+      expectNotify: true,
+    },
+    {
+      name: 'confirmed became true',
+      mutate: page => { page.setData({ confirmed: true }); },
+      expectNotify: true,
+    },
+    {
+      name: 'polling became true',
+      mutate: page => { page.setData({ polling: true }); },
+      expectNotify: true,
+    },
+    {
+      name: 'busy became true',
+      mutate: page => { page.setData({ busy: true }); },
+      expectNotify: true,
+    },
+    {
+      name: 'turn.canUndo became false',
+      mutate: page => { page.setData({ turns: [{ ...page.data.turns[0], canUndo: false }] }); },
+      expectNotify: true,
+    },
+    {
+      name: 'logged out via clear()',
+      mutate: page => { page.clear(); },
+      expectNotify: false,
+    },
+  ];
+
+  for (const scenario of scenarios) {
+    const draft = order();
+    const { page, requests, event, setTurns } = setup(t, draft);
+    const turn = createUndoableTurn(event, draft.revision);
+    setTurns([turn]);
+    const modals = [];
+    const toasts = [];
+    global.wx.showModal = spec => modals.push(spec);
+    global.wx.showToast = spec => toasts.push(spec);
+
+    await page.onShow();
+    await page.login();
+    const reqCountBefore = requests.length;
+
+    page.undo(tap({ id: turn.id }));
+    assert.equal(modals.length, 1, scenario.name);
+    scenario.mutate(page);
+    modals[0].success({ confirm: true });
+    await settle();
+
+    assert.equal(requests.length, reqCountBefore, `${scenario.name}: 状态变化后不得发埋点或撤回请求`);
+    if (scenario.expectNotify) {
+      assert.equal(toasts.at(-1)?.title, '本趟订单已更新，请重新核对', scenario.name);
+    } else {
+      assert.equal(toasts.length, 0, `${scenario.name}: clear 后静默中止不弹提示`);
+    }
+  }
+});
+
+test('Agent undo ignores non-undoable states without opening modal or sending requests', async t => {
+  const draft = order();
+  const { page, requests, event, setTurns } = setup(t, draft);
+  const turn = createUndoableTurn(event, draft.revision);
+  setTurns([turn]);
+  const modals = [];
+  global.wx.showModal = spec => modals.push(spec);
+
+  await page.onShow();
+  await page.login();
+  const reqCountBefore = requests.length;
+
+  // canUndo === false
+  page.setData({ turns: [{ ...page.data.turns[0], canUndo: false }] });
+  page.undo(tap({ id: turn.id }));
+  page.setData({ turns: [{ ...page.data.turns[0], canUndo: true }] });
+
+  // busy === true
+  page.setData({ busy: true });
+  page.undo(tap({ id: turn.id }));
+  page.setData({ busy: false });
+
+  // polling === true
+  page.setData({ polling: true });
+  page.undo(tap({ id: turn.id }));
+  page.setData({ polling: false });
+
+  // confirmed === true
+  page.setData({ confirmed: true });
+  page.undo(tap({ id: turn.id }));
+  page.setData({ confirmed: false });
+
+  // 不存在的 turn id
+  page.undo(tap({ id: 'missing-turn' }));
+
+  assert.equal(modals.length, 0, '非可撤回态不得弹窗');
+  assert.equal(requests.length, reqCountBefore, '非可撤回态不得发任何请求或埋点');
+});

@@ -156,6 +156,86 @@ export interface CatalogSearchResponse {
   variants: CatalogCandidateItem[];
 }
 
+export interface CatalogManageItem {
+  productId: string;
+  variantId: string;
+  productCode: string;
+  variantCode: string;
+  category: string;
+  product: string;
+  brand: string;
+  packaging: string;
+  flavorOrGrade: string | null;
+  specification: string;
+  unit: string | null;
+  priceCents: number;
+  status: 'active' | 'discontinued';
+  aliases: string[];
+  brandAliases: string[];
+}
+
+export interface CatalogItemsResponse {
+  catalogRevision: number;
+  summary: CatalogSummaryResponse;
+  categories: string[];
+  total: number;
+  hasMore: boolean;
+  items: CatalogManageItem[];
+}
+
+export interface CatalogFieldChange {
+  field: string;
+  label: string;
+  before: string;
+  after: string;
+}
+
+export type CatalogSaveWarningCode =
+  | 'price_jump'
+  | 'customer_prices_affected'
+  | 'ambiguous_duplicate'
+  | 'broad_alias'
+  | 'shared_product_fields';
+
+export interface CatalogSaveWarning {
+  code: CatalogSaveWarningCode;
+  level: 'warn';
+  message: string;
+  affectedCount?: number;
+  changePercent?: number;
+}
+
+export interface CatalogDraftItem {
+  category: string;
+  product: string;
+  brand: string;
+  packaging: string;
+  flavorOrGrade: string | null;
+  specification: string;
+  unit: string | null;
+  priceCents: number;
+  status: 'active' | 'discontinued';
+  aliases: string[];
+  brandAliases: string[];
+}
+
+export interface CatalogItemPreviewResponse {
+  mode: 'create' | 'update';
+  catalogRevision: number;
+  previewToken: string;
+  expiresAt: string;
+  before: CatalogManageItem | null;
+  after: CatalogDraftItem;
+  changes: CatalogFieldChange[];
+  warnings: CatalogSaveWarning[];
+}
+
+export interface CatalogItemSaveResponse {
+  catalogRevision: number;
+  item: CatalogManageItem;
+  summary: CatalogSummaryResponse;
+}
+
 export interface CatalogPriceItem {
   draftCustomerId: string;
   lineId: string;

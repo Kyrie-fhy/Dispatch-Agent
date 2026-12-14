@@ -63,7 +63,7 @@
         <view class="metric-note">{{loaded ? '已建档熟客' : '正在同步…'}}</view>
         <view class="metric-link">管理叫法与熟客价 ›</view>
       </view>
-      <view class="metric-card">
+      <view class="metric-card metric-card-link" bindtap="openCatalog">
         <view class="metric-label">货品库</view>
         <block wx:if="{{catalogSummary && catalogSummary.productCount > 0}}">
           <view class="metric-value num">{{catalogSummary.productCount}} 种</view>
@@ -79,6 +79,7 @@
         <block wx:else>
           <view class="metric-value metric-value-idle">正在同步…</view>
         </block>
+        <view class="metric-link">维护货品与挂牌价 ›</view>
       </view>
     </view>
 

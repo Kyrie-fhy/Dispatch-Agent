@@ -14,6 +14,7 @@ import { databaseOptions, requireApplicationRole, trialMode } from './database';
 import { readAmendmentInput, readSaveDraft } from './draft-input';
 import { AmendmentStore } from './amendments';
 import { CatalogStore, loadCatalog } from './catalog';
+import { CatalogSelfService } from './catalog-service';
 import { DraftStore } from './drafts';
 import { DeliveryStore, readDeliveryApply } from './delivery';
 import { LedgerStore } from './ledger';
@@ -77,7 +78,7 @@ function resourceId(path: string, collection: 'drafts' | 'trips'): string | null
 }
 
 async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery: DeliveryStore, ledger: LedgerStore, amendments: AmendmentStore,
-  materials: MaterialStore, textOrders: TextOrders, agent: AgentRuntime, memory: MemoryStore, catalog: CatalogStore, request: IncomingMessage, response: ServerResponse,
+  materials: MaterialStore, textOrders: TextOrders, agent: AgentRuntime, memory: MemoryStore, catalog: CatalogStore, catalogSelf: CatalogSelfService, request: IncomingMessage, response: ServerResponse,
   wechat?: WechatLogin, speechModel?: SpeechModel, adminToken?: string, voiceCorrector?: VoiceCorrector, adminRuntime?: AdminRuntime): Promise<void> {
   if (await handleAdmin(pool, adminToken, request, response, adminRuntime)) return;
   const host = request.headers.host ?? '';
@@ -152,6 +153,27 @@ async function handle(pool: Pool, store: DraftStore, trips: TripStore, delivery:
   if (method === 'GET' && path === '/v1/catalog/search') {
     const query = new URL(request.url ?? path, 'http://127.0.0.1').searchParams.get('q') ?? '';
     sendJson(response, 200, await catalog.search(account, query));
+    return;
+  }
+  if (method === 'GET' && path === '/v1/catalog/items') {
+    const search = new URL(request.url ?? path, 'http://127.0.0.1').searchParams;
+    const rawLimit = search.get('limit');
+    const rawOffset = search.get('offset');
+    sendJson(response, 200, await catalogSelf.listItems(account, {
+      q: search.get('q') ?? '',
+      status: search.get('status') ?? 'all',
+      category: search.get('category') ?? '',
+      limit: rawLimit && /^\d+$/.test(rawLimit) ? Number(rawLimit) : undefined,
+      offset: rawOffset && /^\d+$/.test(rawOffset) ? Number(rawOffset) : undefined,
+    }));
+    return;
+  }
+  if (method === 'POST' && path === '/v1/catalog/items/preview') {
+    sendJson(response, 200, await catalogSelf.previewItem(account, await readJson(request, response)));
+    return;
+  }
+  if (method === 'POST' && path === '/v1/catalog/items/confirm') {
+    sendJson(response, 200, await catalogSelf.confirmItem(account, await readJson(request, response)));
     return;
   }
   if (method === 'GET' && path === '/v1/customers') {
@@ -464,13 +486,14 @@ export async function startLocalServer(pool: Pool, port: number, wechat?: Wechat
   const materials = new MaterialStore(pool);
   const memory = new MemoryStore(pool);
   const catalog = new CatalogStore(pool);
+  const catalogSelf = new CatalogSelfService(pool, adminToken);
   const textOrders = new TextOrders(pool, textModel, imageModel);
   const agent = new AgentRuntime(pool, trips, textOrders, agentModel, intentModel, deliveryModel);
   await agent.store.interrupt();
   const httpLogger = options.httpLogger ?? createHttpLogger();
   const server = createServer({ requestTimeout: 15_000 }, (request, response) => businessSession.run({}, () => {
     const reqLog = httpLogger.attach(request, response);
-    void handle(pool, store, trips, delivery, ledger, amendments, materials, textOrders, agent, memory, catalog, request, response,
+    void handle(pool, store, trips, delivery, ledger, amendments, materials, textOrders, agent, memory, catalog, catalogSelf, request, response,
       wechat, speechModel, adminToken, voiceCorrector, adminRuntime).catch(error => {
       if (error instanceof HttpError) {
         reqLog.setErrorCode(error.code);

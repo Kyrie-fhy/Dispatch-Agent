@@ -47,7 +47,8 @@ type PriceDrawerRow = { lineId: string; draftCustomerId: string; customerName: s
   refButtons: { value: string; label: string }[]; showSpec: boolean;
   inputQuantity: string; inputUnit: string; inputSpecification: string;
   originalQuantity: string; originalUnit: string; originalSpecification: string;
-  partyId: string | null; catalogVariantId: string | null; product: string; brand: string; rememberRegular: boolean };
+  partyId: string | null; catalogVariantId: string | null; product: string; brand: string; rememberRegular: boolean;
+  canSaveToCatalog: boolean };
 type LineEdit = { quantity: string; unit: string; specification?: string };
 type LineEditSheet = { draftCustomerId: string; lineId: string; customerName: string; productName: string;
   quantity: string; unit: string; specification: string;
@@ -64,7 +65,8 @@ type PriceEditSheet = { draftCustomerId: string; lineId: string; customerName: s
   quantity: string; unit: string; price: string; originalPrice: string; catalogPriceCents: number | null; catalogPriceText: string;
   partyId: string | null; originalPriceSource: string; remember: boolean; forgetRegular: boolean; error: string;
   createAndRemember: boolean; rememberTouched: boolean;
-  openedRevision: number };
+  openedRevision: number;
+  canSaveToCatalog: boolean; rawProduct: string; brand: string; specification: string };
 type LinkPartySheet = { draftCustomerId: string; spoken: string; candidates: { id: string; name: string }[];
   quickList: { id: string; name: string }[]; remember: boolean; hasMoreCustomers: boolean };
 type SheetPreviewCustomer = ReturnType<typeof tripView>['customers'][number] & {
@@ -1103,6 +1105,10 @@ Page({
       createAndRemember: !partyId && customerName !== '未命名客户',
       rememberTouched: false,
       openedRevision: this.draft.revision,
+      canSaveToCatalog: !catalog && !line.catalogVariantId && Boolean(line.product.trim()),
+      rawProduct: line.product,
+      brand: line.brand,
+      specification: line.specification,
     };
     this.lineTouch = null;
     this.overlays().openTop('priceEdit', sheet, {
@@ -1157,6 +1163,44 @@ Page({
     if (!sheet || sheet.catalogPriceCents === null) return;
     this.setData({ priceEditSheet: { ...sheet, price: money(sheet.catalogPriceCents), remember: false,
       createAndRemember: false, forgetRegular: sheet.originalPriceSource === 'customer_price', rememberTouched: true, error: '' } });
+  },
+
+  openCatalogCreatePrefill(item: { product: string; brand: string; specification: string; unit: string; price: string }) {
+    if (!agentSession.token || this.data.busy) return;
+    const params = [
+      'mode=create',
+      `product=${encodeURIComponent(item.product.trim())}`,
+      ...(item.brand.trim() ? [`brand=${encodeURIComponent(item.brand.trim())}`] : []),
+      ...(item.specification.trim() ? [`spec=${encodeURIComponent(item.specification.trim())}`] : []),
+      ...(item.unit.trim() ? [`unit=${encodeURIComponent(item.unit.trim())}`] : []),
+      ...(item.price.trim() ? [`price=${encodeURIComponent(item.price.trim())}`] : []),
+    ].join('&');
+    wx.navigateTo({ url: `/pages/catalog/index?${params}` });
+  },
+
+  savePriceSheetToCatalog() {
+    const sheet = this.data.priceEditSheet;
+    if (!sheet || !sheet.canSaveToCatalog || this.data.busy) return;
+    this.openCatalogCreatePrefill({
+      product: sheet.rawProduct,
+      brand: sheet.brand,
+      specification: sheet.specification,
+      unit: sheet.unit,
+      price: sheet.price || sheet.originalPrice,
+    });
+  },
+
+  saveDrawerRowToCatalog(event: WechatMiniprogram.TouchEvent) {
+    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const row = this.data.priceDrawerRows.find(entry => entry.lineId === lineId);
+    if (!row || !row.canSaveToCatalog || this.data.busy) return;
+    this.openCatalogCreatePrefill({
+      product: row.product,
+      brand: row.brand,
+      specification: row.inputSpecification,
+      unit: row.inputUnit || row.unit,
+      price: row.price,
+    });
   },
 
   savePriceEditSheet(): Promise<void> | undefined {
@@ -1326,7 +1370,8 @@ Page({
       originalQuantity: line.quantity, originalUnit: line.unit, originalSpecification: line.specification,
       partyId,
       catalogVariantId: line.catalogVariantId ?? null, product: line.product, brand: line.brand,
-      rememberRegular: canRemember };
+      rememberRegular: canRemember,
+      canSaveToCatalog: !line.catalogVariantId && Boolean(line.product.trim()) };
   },
 
   buildPriceRows(): PriceDrawerRow[] {

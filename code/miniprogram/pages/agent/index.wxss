@@ -1472,7 +1472,9 @@ page {
 .drawer-price-trigger.has-value .drawer-price-trigger-text { color: var(--ink); }
 .drawer-refs { display: flex; flex-wrap: wrap; gap: 12rpx; }
 .drawer-ref-btn { flex: 0 0 auto; min-width: 160rpx; min-height: 80rpx; padding: 10rpx 20rpx; }
-.drawer-spec-toggle { width: 100%; height: 80rpx; margin: 0; }
+.drawer-tool-row { display: flex; gap: 12rpx; }
+.drawer-spec-toggle { flex: 1; height: 80rpx; margin: 0; }
+.drawer-catalog-btn { flex: none; width: auto; min-width: 196rpx; height: 80rpx; margin: 0; padding: 0 22rpx; white-space: nowrap; color: var(--primary); border-color: var(--primary); background: var(--primary-weak); }
 .drawer-spec { display: flex; gap: 12rpx; animation: dp-fade-up var(--dur-fast) var(--ease-out); }
 .drawer-field-wrap { flex: 1 1 0; width: 0; min-width: 0; }
 .drawer-field-input {

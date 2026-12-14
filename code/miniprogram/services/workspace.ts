@@ -1,5 +1,6 @@
 import type {
   AgentConversationResponse, AgentMemoryResponse, AgentPollResponse, AliasListResponse,
+  CatalogItemPreviewResponse, CatalogItemSaveResponse, CatalogItemsResponse,
   CatalogSearchResponse, CatalogSummaryResponse, CreateCustomerResponse, CustomerDetailResponse,
   CustomersListResponse, FormalTripResponse, MaterialResponse, MaterialsListResponse,
   TripHistoryPage, TripTurnsResponse, VoiceTranscriptionResponse, WechatSessionResponse, WorkspaceResponse,
@@ -37,6 +38,12 @@ export function workspaceRequest(method: 'GET', path: '/catalog/summary', token?
   headers?: Record<string, string>, timeout?: number): Promise<CatalogSummaryResponse>;
 export function workspaceRequest(method: 'GET', path: `/catalog/search?${string}`, token?: string, data?: object,
   headers?: Record<string, string>, timeout?: number): Promise<CatalogSearchResponse>;
+export function workspaceRequest(method: 'GET', path: '/catalog/items' | `/catalog/items?${string}`, token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<CatalogItemsResponse>;
+export function workspaceRequest(method: 'POST', path: '/catalog/items/preview', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<CatalogItemPreviewResponse>;
+export function workspaceRequest(method: 'POST', path: '/catalog/items/confirm', token?: string, data?: object,
+  headers?: Record<string, string>, timeout?: number): Promise<CatalogItemSaveResponse>;
 export function workspaceRequest(method: 'GET', path: `/trips?${string}`, token?: string, data?: object,
   headers?: Record<string, string>, timeout?: number): Promise<TripHistoryPage>;
 export function workspaceRequest(method: 'GET', path: `/trips/${string}/turns`, token?: string, data?: object,

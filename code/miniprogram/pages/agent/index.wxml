@@ -706,7 +706,11 @@
                   <button wx:for="{{row.refButtons}}" wx:for-item="btn" wx:key="label" class="option-btn drawer-ref-btn"
                     data-line="{{row.lineId}}" data-value="{{btn.value}}" bindtap="applyRefPrice">{{btn.label}}</button>
                 </view>
-                <button class="card-btn-ghost drawer-spec-toggle" data-line="{{row.lineId}}" bindtap="toggleDrawerSpec">{{row.showSpec ? '收起单位/规格' : '改单位/规格'}}</button>
+                <view class="drawer-tool-row">
+                  <button class="card-btn-ghost drawer-spec-toggle" data-line="{{row.lineId}}" bindtap="toggleDrawerSpec">{{row.showSpec ? '收起单位/规格' : '改单位/规格'}}</button>
+                  <button wx:if="{{row.canSaveToCatalog}}" class="card-btn-ghost drawer-catalog-btn"
+                    data-line="{{row.lineId}}" disabled="{{busy}}" bindtap="saveDrawerRowToCatalog">存进货品库</button>
+                </view>
                 <view wx:if="{{row.showSpec}}" class="drawer-spec">
                   <input class="drawer-field-input drawer-qty-input num" type="number" value="{{row.inputQuantity}}" placeholder="数量"
                     cursor-spacing="28" data-line="{{row.lineId}}" data-field="quantity" bindinput="editPriceDrawerField" />
@@ -934,6 +938,10 @@
         <view wx:if="{{priceEditSheetRender.catalogPriceCents}}" class="price-edit-catalog">
           <text class="price-edit-catalog-text num">货品库挂牌原价：{{priceEditSheetRender.catalogPriceText}}</text>
           <button class="price-edit-restore" bindtap="restoreCatalogPriceInSheet">恢复原价</button>
+        </view>
+        <view wx:elif="{{priceEditSheetRender.canSaveToCatalog}}" class="price-edit-catalog">
+          <text class="price-edit-catalog-text">库外新货 · 存库后下次自动配价</text>
+          <button class="price-edit-restore" bindtap="savePriceSheetToCatalog">存进货品库</button>
         </view>
         <view wx:if="{{priceEditSheetRender.partyId}}" class="price-edit-remember" bindtap="togglePriceModalRemember">
           <view class="choice-check {{priceEditSheet && priceEditSheet.remember ? 'checked' : ''}}">{{priceEditSheet && priceEditSheet.remember ? '✓' : ''}}</view>

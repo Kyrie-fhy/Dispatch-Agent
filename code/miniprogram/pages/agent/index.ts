@@ -21,6 +21,9 @@ import { errorMessage, catalogHintText, catalogReferencePrices, lineMetaLabel, l
 import { buildTodoChecklist, catalogCandidateView, customerItemsSummary, deliverySummaryView, draftSummary,
   findSimilarDraftCustomer, lineEditFlags, priceHintView, sameName, samePriceValue, view,
   type CatalogCandidateView, type CatalogPrice, type PriceHint, type TodoGroup } from './view-model';
+import { createOverlayController, createTimerRegistry, DRAWER_HIGHLIGHT_MS, NON_POLL_TIMER_KEYS,
+  POLL_INTERVAL_MS, TEMP_NOTICE_MS, UNDO_DELETE_MS,
+  type AgentOverlayController, type TimerRegistry } from './overlay-state';
 
 type Attachment = { id: string; name: string; thumbPath?: string; order?: number };
 type UploadQueueItem = { localId: string; name: string; localPath: string; progress: number;
@@ -161,18 +164,10 @@ Page({
   drawerVoiceRunId: 0,
   imageOrder: 0,
   visible: false,
-  timer: null as ReturnType<typeof setTimeout> | null,
-  orderSheetTimer: null as ReturnType<typeof setTimeout> | null,
-  customerSheetTimer: null as ReturnType<typeof setTimeout> | null,
-  linkPartySheetTimer: null as ReturnType<typeof setTimeout> | null,
-  priceSheetTimer: null as ReturnType<typeof setTimeout> | null,
-  priceEditFocusTimer: null as ReturnType<typeof setTimeout> | null,
-  lineEditSheetTimer: null as ReturnType<typeof setTimeout> | null,
-  noticeTimer: null as ReturnType<typeof setTimeout> | null,
+  timerRegistry: null as TimerRegistry | null,
+  overlayController: null as AgentOverlayController | null,
   lastChoiceResult: null as ChoiceResult | null,
   drawerVoiceCapture: null as ReturnType<typeof startVoiceRecording> | null,
-  drawerHighlightTimer: null as ReturnType<typeof setTimeout> | null,
-  undoDeleteTimer: null as ReturnType<typeof setTimeout> | null,
   lineTouch: null as { lineId: string; x: number; y: number } | null,
   deletedLine: null as DeletedLine | null,
   confirmedPreviewId: '',
@@ -212,35 +207,30 @@ Page({
 
   noop() {},
 
-  clearSheetTimers() {
-    if (this.orderSheetTimer !== null) clearTimeout(this.orderSheetTimer);
-    if (this.customerSheetTimer !== null) clearTimeout(this.customerSheetTimer);
-    if (this.linkPartySheetTimer !== null) clearTimeout(this.linkPartySheetTimer);
-    if (this.priceSheetTimer !== null) clearTimeout(this.priceSheetTimer);
-    if (this.priceEditFocusTimer !== null) clearTimeout(this.priceEditFocusTimer);
-    if (this.lineEditSheetTimer !== null) clearTimeout(this.lineEditSheetTimer);
-    if (this.noticeTimer !== null) clearTimeout(this.noticeTimer);
-    this.orderSheetTimer = null;
-    this.customerSheetTimer = null;
-    this.linkPartySheetTimer = null;
-    this.priceSheetTimer = null;
-    this.priceEditFocusTimer = null;
-    this.lineEditSheetTimer = null;
-    this.noticeTimer = null;
+  timers(): TimerRegistry {
+    if (!this.timerRegistry) this.timerRegistry = createTimerRegistry();
+    return this.timerRegistry;
+  },
+
+  overlays(): AgentOverlayController {
+    if (!this.overlayController) {
+      this.overlayController = createOverlayController({
+        getOverlayData: () => this.data,
+        applyPatch: patch => this.setData(patch),
+      }, this.timers());
+    }
+    return this.overlayController;
   },
 
   setTempNotice(text: string) {
-    if (this.noticeTimer !== null) clearTimeout(this.noticeTimer);
     this.setData({ notice: text });
-    this.noticeTimer = setTimeout(() => {
-      this.noticeTimer = null;
+    this.timers().set('notice', () => {
       if (this.data.notice === text) this.setData({ notice: '' });
-    }, 4000);
+    }, TEMP_NOTICE_MS);
   },
 
   clearTempNotice() {
-    if (this.noticeTimer !== null) clearTimeout(this.noticeTimer);
-    this.noticeTimer = null;
+    this.timers().clear('notice');
     if (this.data.notice) this.setData({ notice: '' });
   },
 
@@ -249,8 +239,7 @@ Page({
     const capture = this.drawerVoiceCapture;
     this.drawerVoiceCapture = null;
     if (capture) capture.cancel();
-    if (this.drawerHighlightTimer !== null) clearTimeout(this.drawerHighlightTimer);
-    this.drawerHighlightTimer = null;
+    this.timers().clear('drawerHighlight');
     if (this.data.drawerVoiceTarget || this.data.drawerVoicePhase || this.data.drawerVoiceLineId ||
       Object.keys(this.data.priceFlash).length) {
       this.setData({ drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '', priceFlash: {} });
@@ -258,8 +247,7 @@ Page({
   },
 
   resetUndoDelete() {
-    if (this.undoDeleteTimer !== null) clearTimeout(this.undoDeleteTimer);
-    this.undoDeleteTimer = null;
+    this.timers().clear('undoDelete');
     this.deletedLine = null;
     if (this.data.undoDeleteBar) this.setData({ undoDeleteBar: null });
   },
@@ -295,23 +283,14 @@ Page({
 
   onHide() {
     this.visible = false;
-    this.stopPolling();
+    this.timers().clearAll();
     this.clearTempNotice();
-    this.clearSheetTimers();
     this.resetDrawerVoice();
     this.resetUndoDelete();
     this.resetQuickPriceBar();
     this.lineTouch = null;
     if (this.data.swipedLineId) this.setData({ swipedLineId: '' });
-    if (!this.data.orderSheetOpen && this.data.orderSheetMounted) {
-      this.setData({ orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
-        priceDrawerRows: [], orderSheetSettled: false });
-    }
-    if (!this.data.customerSheet && this.data.customerSheetRender) this.setData({ customerSheetRender: null });
-    if (!this.data.linkPartySheet && this.data.linkPartySheetRender) this.setData({ linkPartySheetRender: null });
-    if (!this.data.priceEditSheet && this.data.priceEditSheetRender) this.setData({ priceEditSheetRender: null });
-    if (!this.data.lineEditSheet && this.data.lineEditSheetRender) this.setData({ lineEditSheetRender: null });
-    if (this.data.priceEditFocus) this.setData({ priceEditFocus: false });
+    this.overlays().settleClosingOnHide();
     this.voiceCapture?.cancel();
     this.pauseUpload = true;
   },
@@ -325,8 +304,7 @@ Page({
 
   clear() {
     this.generation++;
-    this.stopPolling();
-    this.clearSheetTimers();
+    this.timers().clearAll();
     this.resetDrawerVoice();
     this.resetUndoDelete();
     this.lineTouch = null;
@@ -352,21 +330,14 @@ Page({
       scrollTo: '', draftSummary: null, deliverySummary: null, navTitle: '录单助手', focusInput: false,
       issuedCard: false, voiceRetry: false, inputMode: 'text', revokeFailed: !!this.retiredToken,
       voiceCorrectionHint: '', choices: [], memoryNames: [], rememberOff: {}, memoryFailed: false, notice: '', priceHints: {}, adoptableCount: 0,
-      catalogChoices: [], memoryCustomers: [], quickCustomers: [], priceDrawerOpen: false, priceDrawerRows: [],
-      priceDrawerError: '', priceDrawerFocusId: '', orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list',
-      orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false, activeJumpCustomerId: '',
-      activePriceLineId: '', activePriceRow: null, activePriceIndex: -1, activePriceInput: '', quickPriceFocus: false,
-      priceDrawerFilledCount: 0, quickPriceActionLabel: '下一项',
+      catalogChoices: [], memoryCustomers: [], quickCustomers: [],
+      ...this.overlays().resetImmediatePatch(),
+      ...this.quickPriceResetPatch(),
       expandedQuestions: {}, expandedChangeTurns: {},
-      sheetPreview: null, priceDrawerDirty: false, customerSheet: null, customerSheetRender: null,
-      linkPartySheet: null, linkPartySheetRender: null, inlineCustomerDrafts: {},
+      inlineCustomerDrafts: {},
       drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '', priceFlash: {},
       swipedLineId: '', undoDeleteBar: null,
-      todoChecklist: [], todoTotalCount: 0, todoTurnId: '',
-      editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '',
-      lineEditSheet: null, lineEditSheetRender: null, lineEditKeyboardHeight: 0,
-      priceEditSheet: null, priceEditSheetRender: null, priceEditFocus: false,
-      priceEditKeyboardHeight: 0, customerSheetFocus: false, customerSheetKeyboardHeight: 0 });
+      todoChecklist: [], todoTotalCount: 0, todoTurnId: '' });
     applyNavTitle('录单助手');
   },
 
@@ -518,7 +489,7 @@ Page({
     if (changedMode || !sameTrip) {
       this.voiceFile = null;
       this.voiceMeta = null;
-      this.clearSheetTimers();
+      this.timers().clearGroup(NON_POLL_TIMER_KEYS);
       this.resetDrawerVoice();
       this.resetUndoDelete();
       this.lineTouch = null;
@@ -534,22 +505,15 @@ Page({
         materialThumbs: sameTrip && changedMode ? this.data.materialThumbs : {},
         readyImages: [], uploadRows: [],
         pendingMaterial: '', voiceRetry: false, inputMode: 'text', voiceCorrectionHint: '',
-        orderSheetOpen: false, orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
-        orderSheetScrollTop: 0, orderSheetFocusId: '', orderSheetSettled: false, activeJumpCustomerId: '', customerSheet: null, customerSheetRender: null,
-        linkPartySheet: null, linkPartySheetRender: null,
-        customerSheetFocus: false, customerSheetKeyboardHeight: 0,
-        activePriceLineId: '', activePriceRow: null, activePriceIndex: -1, activePriceInput: '', quickPriceFocus: false,
-        priceDrawerFilledCount: 0, quickPriceActionLabel: '下一项',
-        expandedQuestions: {}, expandedChangeTurns: {},
-        editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '',
-        lineEditSheet: null, lineEditSheetRender: null, lineEditKeyboardHeight: 0,
-        priceEditSheet: null, priceEditSheetRender: null, priceEditFocus: false, priceEditKeyboardHeight: 0,
-        priceDrawerOpen: false, priceDrawerRows: [], priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '' } : {}),
+        ...this.overlays().resetImmediatePatch(),
+        ...this.quickPriceResetPatch(),
+        expandedQuestions: {}, expandedChangeTurns: {} } : {}),
       ...(prefill ? { text: `${target.name}：`, focusInput: !active, inputMode: 'text' } : { focusInput: false }) });
     await this.loadMemory(draft, draftConfirmed, generation, token);
     if (generation !== this.generation || token !== agentSession.token) return;
     this.render(scrollToLatest ?? (!hadDraft || !sameTrip || changedMode));
     if (active) this.schedule();
+    else this.stopPolling();
     if (!draftConfirmed) void this.syncMaterials(draft, generation);
   },
 
@@ -642,13 +606,14 @@ Page({
   },
 
   stopPolling() {
-    if (this.timer !== null) clearTimeout(this.timer);
-    this.timer = null;
+    this.timers().clear('poll');
   },
 
   schedule() {
     this.stopPolling();
-    if (this.visible && this.data.polling) this.timer = setTimeout(() => { void this.poll(); }, 650);
+    if (this.visible && this.data.polling) {
+      this.timers().set('poll', () => { void this.poll(); }, POLL_INTERVAL_MS);
+    }
   },
 
   async poll(): Promise<void> {
@@ -984,21 +949,11 @@ Page({
       remember: !this.data.rememberOff[id],
       hasMoreCustomers: allCustomers.length > candidates.length + quickList.length,
     };
-    if (this.linkPartySheetTimer !== null) {
-      clearTimeout(this.linkPartySheetTimer);
-      this.linkPartySheetTimer = null;
-    }
-    this.setData({ error: '', linkPartySheet: sheet, linkPartySheetRender: sheet });
+    this.overlays().openTop('linkParty', sheet, { error: '' });
   },
 
   closeLinkPartySheet(): void {
-    if (this.linkPartySheetTimer !== null) clearTimeout(this.linkPartySheetTimer);
-    this.setData({ linkPartySheet: null });
-    if (!this.data.linkPartySheetRender) return;
-    this.linkPartySheetTimer = setTimeout(() => {
-      this.linkPartySheetTimer = null;
-      if (!this.data.linkPartySheet) this.setData({ linkPartySheetRender: null });
-    }, 220);
+    this.overlays().closeTop('linkParty');
   },
 
   toggleLinkPartyRemember(): void {
@@ -1036,11 +991,7 @@ Page({
   },
 
   showCustomerSheet(sheet: CustomerSheet): void {
-    if (this.customerSheetTimer !== null) {
-      clearTimeout(this.customerSheetTimer);
-      this.customerSheetTimer = null;
-    }
-    this.setData({ error: '', customerSheet: sheet, customerSheetRender: sheet, customerSheetFocus: false });
+    this.overlays().openTop('customer', sheet, { error: '' });
   },
 
   openCustomerSheet(event: WechatMiniprogram.TouchEvent): void {
@@ -1056,13 +1007,7 @@ Page({
   },
 
   closeCustomerSheet(): void {
-    if (this.customerSheetTimer !== null) clearTimeout(this.customerSheetTimer);
-    this.setData({ customerSheet: null, customerSheetFocus: false, customerSheetKeyboardHeight: 0 });
-    if (!this.data.customerSheetRender) return;
-    this.customerSheetTimer = setTimeout(() => {
-      this.customerSheetTimer = null;
-      if (!this.data.customerSheet) this.setData({ customerSheetRender: null });
-    }, 220);
+    this.overlays().closeTop('customer');
   },
 
   editInlineCustomerName(event: WechatMiniprogram.Input) {
@@ -1155,34 +1100,14 @@ Page({
       rememberTouched: false,
       openedRevision: this.draft.revision,
     };
-    if (this.priceSheetTimer !== null) {
-      clearTimeout(this.priceSheetTimer);
-      this.priceSheetTimer = null;
-    }
-    if (this.priceEditFocusTimer !== null) {
-      clearTimeout(this.priceEditFocusTimer);
-      this.priceEditFocusTimer = null;
-    }
     this.lineTouch = null;
-    this.setData({ priceEditSheet: sheet, priceEditSheetRender: sheet, priceEditFocus: false,
-      ...(this.data.swipedLineId ? { swipedLineId: '' } : {}) });
-    // 7.1-polish-2A 6E：等 300ms 进场动画稳定后再聚焦，避免原生输入框被动画顶飞。
-    this.priceEditFocusTimer = setTimeout(() => {
-      this.priceEditFocusTimer = null;
-      if (this.data.priceEditSheet) this.setData({ priceEditFocus: true });
-    }, 300);
+    this.overlays().openTop('priceEdit', sheet, {
+      ...(this.data.swipedLineId ? { swipedLineId: '' } : {}),
+    });
   },
 
   closePriceEditSheet(): void {
-    if (this.priceSheetTimer !== null) clearTimeout(this.priceSheetTimer);
-    if (this.priceEditFocusTimer !== null) clearTimeout(this.priceEditFocusTimer);
-    this.priceEditFocusTimer = null;
-    this.setData({ priceEditSheet: null, priceEditFocus: false, priceEditKeyboardHeight: 0 });
-    if (!this.data.priceEditSheetRender) return;
-    this.priceSheetTimer = setTimeout(() => {
-      this.priceSheetTimer = null;
-      if (!this.data.priceEditSheet) this.setData({ priceEditSheetRender: null });
-    }, 220);
+    this.overlays().closeTop('priceEdit');
   },
 
   editPriceModalInput(event: WechatMiniprogram.Input) {
@@ -1638,10 +1563,6 @@ Page({
   },
 
   showLineEditSheet(customer: TripDraft['customers'][number], line: ItemInput, focusLine = false): void {
-    if (this.lineEditSheetTimer !== null) {
-      clearTimeout(this.lineEditSheetTimer);
-      this.lineEditSheetTimer = null;
-    }
     const originalPrice = nullablePrice(line.price);
     const hadPrice = originalPrice !== null;
     const flags = lineEditFlags(line.quantity, line.unit, line.specification, line.unit, line.specification, hadPrice);
@@ -1662,13 +1583,10 @@ Page({
       error: '',
     };
     this.lineTouch = null;
-    this.setData({
+    this.overlays().openTop('lineEdit', sheet, {
       editingLineId: line.id,
       lineEdit: { quantity: line.quantity, unit: line.unit, specification: line.specification },
       lineEditError: '',
-      lineEditSheet: sheet,
-      lineEditSheetRender: sheet,
-      lineEditKeyboardHeight: 0,
       ...(focusLine ? { orderSheetFocusId: `dl-${line.id}` } : {}),
       ...(this.data.quickPriceFocus ? { quickPriceFocus: false } : {}),
       ...(this.data.swipedLineId ? { swipedLineId: '' } : {}),
@@ -1676,21 +1594,7 @@ Page({
   },
 
   closeLineEditSheet(): void {
-    if (this.lineEditSheetTimer !== null) clearTimeout(this.lineEditSheetTimer);
-    this.lineEditSheetTimer = null;
-    this.setData({
-      editingLineId: '',
-      lineEdit: { quantity: '', unit: '', specification: '' },
-      lineEditError: '',
-      orderSheetFocusId: '',
-      lineEditSheet: null,
-      lineEditKeyboardHeight: 0,
-    });
-    if (!this.data.lineEditSheetRender) return;
-    this.lineEditSheetTimer = setTimeout(() => {
-      this.lineEditSheetTimer = null;
-      if (!this.data.lineEditSheet) this.setData({ lineEditSheetRender: null });
-    }, 220);
+    this.overlays().closeTop('lineEdit');
   },
 
   onLineEditKeyboardHeight(event: { detail?: { height?: number } }): void {
@@ -1849,37 +1753,24 @@ Page({
     });
   },
 
-  armOrderSheetSettled(): void {
-    if (this.orderSheetTimer !== null) clearTimeout(this.orderSheetTimer);
-    this.orderSheetTimer = setTimeout(() => {
-      this.orderSheetTimer = null;
-      if (this.data.orderSheetOpen) this.setData({ orderSheetSettled: true });
-    }, 320);
-  },
-
   openOrderSheet(event?: WechatMiniprogram.TouchEvent): void {
     if (!this.draft || this.data.confirmed || this.data.busy || this.data.polling) return;
-    if (this.orderSheetTimer !== null) {
-      clearTimeout(this.orderSheetTimer);
-      this.orderSheetTimer = null;
-    }
     const tab = event?.currentTarget?.dataset?.tab === 'pending' ? 'pending' : 'all';
     const lineId = String(event?.currentTarget?.dataset?.line ?? '');
     const keepDirty = Boolean(this.data.orderSheetOpen && this.data.priceDrawerDirty);
     const rows = keepDirty ? this.data.priceDrawerRows : this.buildPriceRows();
     this.resetDrawerVoice();
     this.resetUndoDelete();
-    this.closeLinkPartySheet();
     this.lineTouch = null;
-    this.setData({ error: '', orderSheetMounted: true, orderSheetOpen: true, orderSheetTab: tab, orderSheetStep: 'list', sheetPreview: null,
+    this.overlays().openOrderSheet({
+      error: '', orderSheetTab: tab, orderSheetStep: 'list', sheetPreview: null,
       priceDrawerOpen: tab === 'pending', priceDrawerRows: rows, priceDrawerDirty: keepDirty, priceDrawerError: '',
       priceDrawerFilledCount: this.countFilledDrawerRows(rows), quickPriceActionLabel: '下一项',
-      editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '', orderSheetFocusId: '', swipedLineId: '',
-      lineEditSheet: null, lineEditSheetRender: null, lineEditKeyboardHeight: 0,
-      orderSheetSettled: false, activeJumpCustomerId: '',
+      editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '',
+      orderSheetFocusId: '', swipedLineId: '', activeJumpCustomerId: '',
       priceDrawerFocusId: tab === 'pending' && lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '',
-      ...this.quickPriceResetPatch() });
-    this.armOrderSheetSettled();
+      ...this.quickPriceResetPatch(),
+    });
   },
 
   openPriceDrawer(event?: WechatMiniprogram.TouchEvent): void {
@@ -1890,24 +1781,19 @@ Page({
       this.notify('当前没有待填价货品');
       return;
     }
-    if (this.orderSheetTimer !== null) {
-      clearTimeout(this.orderSheetTimer);
-      this.orderSheetTimer = null;
-    }
     const lineId = String(event?.currentTarget.dataset.line ?? '');
     this.resetDrawerVoice();
     this.resetUndoDelete();
-    this.closeLinkPartySheet();
     this.lineTouch = null;
-    this.setData({ error: '', orderSheetMounted: true, orderSheetOpen: true, orderSheetTab: 'pending', orderSheetStep: 'list', sheetPreview: null,
+    this.overlays().openOrderSheet({
+      error: '', orderSheetTab: 'pending', orderSheetStep: 'list', sheetPreview: null,
       priceDrawerOpen: true, priceDrawerRows: rows, priceDrawerDirty: false, priceDrawerError: '',
       priceDrawerFilledCount: this.countFilledDrawerRows(rows), quickPriceActionLabel: '下一项',
-      editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '', orderSheetFocusId: '', swipedLineId: '',
-      lineEditSheet: null, lineEditSheetRender: null, lineEditKeyboardHeight: 0,
-      orderSheetSettled: false,
+      editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '',
+      orderSheetFocusId: '', swipedLineId: '',
       priceDrawerFocusId: lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '',
-      ...this.quickPriceResetPatch() });
-    this.armOrderSheetSettled();
+      ...this.quickPriceResetPatch(),
+    });
   },
 
   switchOrderSheetTab(event: WechatMiniprogram.TouchEvent): void {
@@ -1920,11 +1806,13 @@ Page({
     const priceDrawerRows = tab === 'pending'
       ? (this.data.priceDrawerDirty ? this.data.priceDrawerRows : this.buildPriceRows())
       : this.data.priceDrawerRows;
-    this.setData({ orderSheetTab: tab, orderSheetStep: 'list', sheetPreview: null, priceDrawerOpen: tab === 'pending',
+    this.overlays().switchOrderSheetTab({
+      orderSheetTab: tab, orderSheetStep: 'list', sheetPreview: null, priceDrawerOpen: tab === 'pending',
       priceDrawerRows, priceDrawerError: '', priceDrawerFocusId: '', swipedLineId: '',
       priceDrawerFilledCount: this.countFilledDrawerRows(priceDrawerRows), quickPriceActionLabel: '下一项',
-      editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '', orderSheetFocusId: '', activeJumpCustomerId: '',
-      lineEditSheet: null, lineEditSheetRender: null, lineEditKeyboardHeight: 0 });
+      editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '',
+      orderSheetFocusId: '', activeJumpCustomerId: '',
+    });
   },
 
   onOrderSheetMaskTap(): void {
@@ -1957,36 +1845,17 @@ Page({
   },
 
   closeOrderSheet(): void {
-    if (this.orderSheetTimer !== null) clearTimeout(this.orderSheetTimer);
-    if (this.lineEditSheetTimer !== null) {
-      clearTimeout(this.lineEditSheetTimer);
-      this.lineEditSheetTimer = null;
-    }
     this.resetDrawerVoice();
     this.resetUndoDelete();
-    this.closeLinkPartySheet();
     this.lineTouch = null;
-    if (!this.data.orderSheetMounted) {
-      this.setData({ orderSheetOpen: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
-        priceDrawerOpen: false, priceDrawerRows: [], priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '',
-        priceDrawerFilledCount: 0, quickPriceActionLabel: '下一项',
-        orderSheetSettled: false, swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' },
-        lineEditError: '', lineEditSheet: null, lineEditSheetRender: null, lineEditKeyboardHeight: 0,
-        orderSheetFocusId: '', activeJumpCustomerId: '', ...this.quickPriceResetPatch() });
-      return;
-    }
-    this.setData({ orderSheetOpen: false, priceDrawerOpen: false, priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '',
+    const commonPatch = {
+      priceDrawerOpen: false, priceDrawerDirty: false, priceDrawerError: '', priceDrawerFocusId: '',
       priceDrawerFilledCount: 0, quickPriceActionLabel: '下一项',
-      orderSheetSettled: false, swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' },
-      lineEditError: '', lineEditSheet: null, lineEditSheetRender: null, lineEditKeyboardHeight: 0,
-      orderSheetFocusId: '', activeJumpCustomerId: '', ...this.quickPriceResetPatch() });
-    this.orderSheetTimer = setTimeout(() => {
-      this.orderSheetTimer = null;
-      if (!this.data.orderSheetOpen) {
-        this.setData({ orderSheetMounted: false, orderSheetTab: 'all', orderSheetStep: 'list', sheetPreview: null,
-          priceDrawerRows: [], orderSheetSettled: false });
-      }
-    }, 240);
+      swipedLineId: '', editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' },
+      lineEditError: '', orderSheetFocusId: '', activeJumpCustomerId: '',
+      ...this.quickPriceResetPatch(),
+    };
+    this.overlays().closeOrderSheet(commonPatch, { ...commonPatch, priceDrawerRows: [] });
   },
 
   closePriceDrawer(): void {
@@ -2057,11 +1926,8 @@ Page({
     if (staged.length) {
       try { forgetStaged(staged); } catch { /* 本机暂存清理失败不影响清除 */ }
     }
+    this.clearTempNotice();
     this.closeOrderSheet();
-    this.closeCustomerSheet();
-    this.closeLinkPartySheet();
-    this.closePriceEditSheet();
-    this.closeLineEditSheet();
     this.thumbFailures.clear();
     this.thumbErrorRetried.clear();
     this.setData({ text: '', attachments: [], uploadQueue: [], readyImages: [], uploadRows: [],
@@ -2171,20 +2037,17 @@ Page({
   },
 
   armUndoDelete() {
-    if (this.undoDeleteTimer !== null) clearTimeout(this.undoDeleteTimer);
-    this.undoDeleteTimer = setTimeout(() => {
-      this.undoDeleteTimer = null;
+    this.timers().set('undoDelete', () => {
       this.deletedLine = null;
       if (this.data.undoDeleteBar) this.setData({ undoDeleteBar: null });
-    }, 4500);
+    }, UNDO_DELETE_MS);
   },
 
   undoDeleteLine(): Promise<void> | undefined {
     const snapshot = this.deletedLine;
     const draft = this.draft;
     if (!snapshot || !draft || this.data.busy || this.data.polling) return;
-    if (this.undoDeleteTimer !== null) clearTimeout(this.undoDeleteTimer);
-    this.undoDeleteTimer = null;
+    this.timers().clear('undoDelete');
     this.setData({ swipedLineId: '' });
     const isPlaceholder = (item: ItemInput) => !item.product.trim() && !item.brand.trim() &&
       !item.specification.trim() && !item.quantity.trim() && !(item.price ?? '').trim();
@@ -2471,7 +2334,6 @@ Page({
       return { ...row, price };
     });
     if (!filled) return false;
-    if (this.drawerHighlightTimer !== null) clearTimeout(this.drawerHighlightTimer);
     const activeIndex = priceDrawerRows.findIndex(row => row.lineId === this.data.activePriceLineId);
     const activePatch = activeIndex >= 0
       ? { activePriceRow: priceDrawerRows[activeIndex], activePriceIndex: activeIndex,
@@ -2482,10 +2344,9 @@ Page({
       priceDrawerFilledCount: this.countFilledDrawerRows(priceDrawerRows),
       quickPriceActionLabel: this.quickPriceActionLabelFor(priceDrawerRows, activeIndex, priceDrawerDirty),
       ...activePatch });
-    this.drawerHighlightTimer = setTimeout(() => {
-      this.drawerHighlightTimer = null;
+    this.timers().set('drawerHighlight', () => {
       if (Object.keys(this.data.priceFlash).length) this.setData({ priceFlash: {} });
-    }, 1600);
+    }, DRAWER_HIGHLIGHT_MS);
     return true;
   },
 
@@ -2554,8 +2415,7 @@ Page({
       try {
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
         await this.reload();
-        if (this.drawerHighlightTimer !== null) clearTimeout(this.drawerHighlightTimer);
-        this.drawerHighlightTimer = null;
+        this.timers().clear('drawerHighlight');
         const nextRows = this.buildPriceRows();
         this.setData({ priceDrawerRows: nextRows, priceDrawerDirty: false, priceDrawerError: '',
           priceDrawerFilledCount: this.countFilledDrawerRows(nextRows), quickPriceActionLabel: '下一项',

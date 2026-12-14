@@ -7875,3 +7875,651 @@ test('G7-B prioritizes structured referencePrices over priceHint regex, keeps le
     assert.equal(/require\([^)]*api-types[^)]*\)/.test(js), false, `页面编译产物不应运行时 require api-types: ${file}`);
   }
 });
+
+// ---- G8-A：5 组弹层切换/打断与 10 定时器清理行为锁定测试 ----
+
+function installFakeTimers(t) {
+  const realSetTimeout = global.setTimeout;
+  const realClearTimeout = global.clearTimeout;
+  let now = 0;
+  let nextId = 1;
+  const pending = new Map();
+  global.setTimeout = (fn, delay = 0, ...args) => {
+    const id = nextId++;
+    const ms = Math.max(0, Number(delay) || 0);
+    pending.set(id, { id, fn, args, dueAt: now + ms });
+    return id;
+  };
+  global.clearTimeout = id => {
+    pending.delete(id);
+  };
+  t.after(() => {
+    global.setTimeout = realSetTimeout;
+    global.clearTimeout = realClearTimeout;
+    pending.clear();
+  });
+  return {
+    tick(ms) {
+      const target = now + ms;
+      while (true) {
+        let earliest = null;
+        for (const entry of pending.values()) {
+          if (entry.dueAt <= target && (!earliest || entry.dueAt < earliest.dueAt || (entry.dueAt === earliest.dueAt && entry.id < earliest.id))) {
+            earliest = entry;
+          }
+        }
+        if (!earliest) break;
+        pending.delete(earliest.id);
+        now = earliest.dueAt;
+        earliest.fn(...earliest.args);
+      }
+      now = target;
+    },
+    activeCount() {
+      return pending.size;
+    },
+  };
+}
+
+test('G8-A lock: orderSheet lifecycle timing, preview exit guard, and interruptible reopen', async t => {
+  const timers = installFakeTimers(t);
+  const draft = order();
+  draft.customers[0].items.push({
+    ...draft.customers[0].items[0],
+    id: 'line-pending',
+    product: '虾丸',
+    price: null,
+  });
+  const { page } = setup(t, draft);
+  await page.onShow();
+  await page.login();
+
+  // 未挂载态关闭不产生多余定时器
+  page.closeOrderSheet();
+  assert.equal(page.data.orderSheetMounted, false);
+  assert.equal(timers.activeCount(), 0);
+
+  // 打开 -> 320ms 后进入 settled
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(page.data.orderSheetMounted, true);
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetSettled, false);
+  timers.tick(319);
+  assert.equal(page.data.orderSheetSettled, false);
+  timers.tick(1);
+  assert.equal(page.data.orderSheetSettled, true);
+  assert.equal(timers.activeCount(), 0);
+
+  // 预览态关闭：240ms 退场期内保留 preview 不闪回、拦确认出单；240ms 后卸载并重置
+  page.setData({
+    orderSheetStep: 'preview',
+    sheetPreview: { id: 'pre-exit', customers: [], totalCents: 0, pendingPrices: 0, allPending: false, displayTotal: '¥0.00' },
+  });
+  page.closeOrderSheet();
+  assert.equal(page.data.orderSheetOpen, false);
+  assert.equal(page.data.orderSheetMounted, true);
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(page.data.orderSheetSettled, false);
+  assert.equal(page.confirmSheetPreview(), undefined);
+  timers.tick(239);
+  assert.equal(page.data.orderSheetMounted, true);
+  assert.equal(page.data.orderSheetStep, 'preview');
+  timers.tick(1);
+  assert.equal(page.data.orderSheetMounted, false);
+  assert.equal(page.data.orderSheetTab, 'all');
+  assert.equal(page.data.orderSheetStep, 'list');
+  assert.equal(page.data.sheetPreview, null);
+  assert.deepEqual(page.data.priceDrawerRows, []);
+  assert.equal(timers.activeCount(), 0);
+
+  // 退场 240ms 途中打断重开：越过原 240ms 节点不被误卸载，320ms 后正常 settled
+  page.openOrderSheet(tap({ tab: 'all' }));
+  timers.tick(320);
+  page.closeOrderSheet();
+  timers.tick(100);
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetMounted, true);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.orderSheetSettled, false);
+  timers.tick(200);
+  assert.equal(page.data.orderSheetOpen, true, '打断重开后原 240ms 退场定时器不得误卸载');
+  assert.equal(page.data.orderSheetMounted, true);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  timers.tick(120);
+  assert.equal(page.data.orderSheetSettled, true);
+  assert.equal(timers.activeCount(), 0);
+});
+
+test('G8-A lock: four top sheets exit transition, interruptible reopen, and priceEdit 300ms focus guard', async t => {
+  const timers = installFakeTimers(t);
+  const draft = order();
+  draft.customers[0].partyId = undefined;
+  const customerId = draft.customers[0].id;
+  const lineId = draft.customers[0].items[0].id;
+  const { page, handle } = setup(t, draft);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({
+        draftId: draft.id,
+        revision: draft.revision,
+        confirmed: false,
+        customers: [{ id: 'party-wang', name: '王记餐饮' }],
+        aliases: [],
+        mentions: [],
+        prices: [],
+        catalogPrices: [],
+      });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+
+  // 1. customerSheet：220ms 退场 + 退场中打断重开
+  page.openCustomerSheet(tap({ customer: customerId }));
+  assert.ok(page.data.customerSheet);
+  assert.ok(page.data.customerSheetRender);
+  page.onCustomerSheetKeyboardHeight({ detail: { height: 260 } });
+  page.setData({ customerSheetFocus: true });
+  page.closeCustomerSheet();
+  assert.equal(page.data.customerSheet, null);
+  assert.ok(page.data.customerSheetRender);
+  assert.equal(page.data.customerSheetFocus, false);
+  assert.equal(page.data.customerSheetKeyboardHeight, 0);
+  timers.tick(219);
+  assert.ok(page.data.customerSheetRender);
+  timers.tick(1);
+  assert.equal(page.data.customerSheetRender, null);
+  page.openCustomerSheet(tap({ customer: customerId }));
+  page.closeCustomerSheet();
+  timers.tick(100);
+  page.openCustomerSheet(tap({ customer: customerId }));
+  timers.tick(200);
+  assert.ok(page.data.customerSheet);
+  assert.ok(page.data.customerSheetRender);
+  page.closeCustomerSheet();
+  timers.tick(220);
+  assert.equal(page.data.customerSheetRender, null);
+
+  // 2. linkPartySheet：220ms 退场 + 退场中打断重开
+  page.openLinkPartySheet(tap({ customer: customerId }));
+  assert.ok(page.data.linkPartySheet);
+  assert.ok(page.data.linkPartySheetRender);
+  page.closeLinkPartySheet();
+  assert.equal(page.data.linkPartySheet, null);
+  assert.ok(page.data.linkPartySheetRender);
+  timers.tick(219);
+  assert.ok(page.data.linkPartySheetRender);
+  timers.tick(1);
+  assert.equal(page.data.linkPartySheetRender, null);
+  page.openLinkPartySheet(tap({ customer: customerId }));
+  page.closeLinkPartySheet();
+  timers.tick(100);
+  page.openLinkPartySheet(tap({ customer: customerId }));
+  timers.tick(200);
+  assert.ok(page.data.linkPartySheet);
+  assert.ok(page.data.linkPartySheetRender);
+  page.closeLinkPartySheet();
+  timers.tick(220);
+  assert.equal(page.data.linkPartySheetRender, null);
+
+  // 3. priceEditSheet：300ms 延迟聚焦 + 提前关闭防反弹 + 220ms 退场与打断重开
+  page.openPriceEditSheet(tap({ line: lineId }));
+  assert.ok(page.data.priceEditSheet);
+  assert.equal(page.data.priceEditFocus, false);
+  timers.tick(299);
+  assert.equal(page.data.priceEditFocus, false);
+  timers.tick(1);
+  assert.equal(page.data.priceEditFocus, true);
+  page.onPriceEditKeyboardHeight({ detail: { height: 280 } });
+  page.closePriceEditSheet();
+  assert.equal(page.data.priceEditSheet, null);
+  assert.equal(page.data.priceEditFocus, false);
+  assert.equal(page.data.priceEditKeyboardHeight, 0);
+  assert.ok(page.data.priceEditSheetRender);
+  timers.tick(220);
+  assert.equal(page.data.priceEditSheetRender, null);
+  // 300ms 前提前关闭，到期后不得把 focus 翻回 true
+  page.openPriceEditSheet(tap({ line: lineId }));
+  timers.tick(100);
+  page.closePriceEditSheet();
+  timers.tick(300);
+  assert.equal(page.data.priceEditFocus, false);
+  assert.equal(page.data.priceEditSheetRender, null);
+  // 退场 220ms 内打断重开
+  page.openPriceEditSheet(tap({ line: lineId }));
+  page.closePriceEditSheet();
+  timers.tick(100);
+  page.openPriceEditSheet(tap({ line: lineId }));
+  timers.tick(200);
+  assert.ok(page.data.priceEditSheet);
+  assert.ok(page.data.priceEditSheetRender);
+  assert.equal(page.data.priceEditFocus, false);
+  timers.tick(100);
+  assert.equal(page.data.priceEditFocus, true);
+  page.closePriceEditSheet();
+  timers.tick(220);
+  assert.equal(page.data.priceEditSheetRender, null);
+
+  // 4. lineEditSheet：220ms 退场 + 退场中打断重开
+  page.openLineEditor(tap({ line: lineId }));
+  assert.ok(page.data.lineEditSheet);
+  assert.equal(page.data.editingLineId, lineId);
+  page.onLineEditKeyboardHeight({ detail: { height: 240 } });
+  page.closeLineEditSheet();
+  assert.equal(page.data.lineEditSheet, null);
+  assert.equal(page.data.editingLineId, '');
+  assert.equal(page.data.lineEditKeyboardHeight, 0);
+  assert.equal(page.data.orderSheetFocusId, '');
+  assert.ok(page.data.lineEditSheetRender);
+  timers.tick(219);
+  assert.ok(page.data.lineEditSheetRender);
+  timers.tick(1);
+  assert.equal(page.data.lineEditSheetRender, null);
+  page.openLineEditor(tap({ line: lineId }));
+  page.closeLineEditSheet();
+  timers.tick(100);
+  page.openLineEditor(tap({ line: lineId }));
+  timers.tick(200);
+  assert.ok(page.data.lineEditSheet);
+  assert.ok(page.data.lineEditSheetRender);
+  page.closeLineEditSheet();
+  timers.tick(220);
+  assert.equal(page.data.lineEditSheetRender, null);
+  assert.equal(timers.activeCount(), 0);
+});
+
+test('G8-A lock: orderSheet stacks with lineEditSheet and customerSheet without losing drawer state', async t => {
+  const timers = installFakeTimers(t);
+  const draft = order();
+  draft.customers[0].items.push({
+    ...draft.customers[0].items[0],
+    id: 'line-p2',
+    product: '鸡排',
+    price: null,
+  });
+  const lineId = draft.customers[0].items[0].id;
+  const { page, setDraft } = setup(t, draft);
+  draft.customers[0].customer = '';
+  setDraft(draft);
+  await page.onShow();
+  await page.login();
+
+  // openOrderSheetToLine 同时打开 orderSheet 与 lineEditSheet
+  page.openOrderSheetToLine(tap({ line: lineId, tab: 'all' }));
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetMounted, true);
+  assert.equal(page.data.lineEditSheet?.lineId, lineId);
+  assert.equal(page.data.orderSheetFocusId, `dl-${lineId}`);
+  page.closeLineEditSheet();
+  timers.tick(220);
+  assert.equal(page.data.lineEditSheetRender, null);
+  assert.equal(page.data.orderSheetOpen, true, '关闭顶层弹层后订单本抽屉保持打开');
+
+  // previewInSheet 遇未命名客户：在订单本上方叠开 customerSheet，关闭后仍留在订单本
+  page.previewInSheet();
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.customerSheet?.id, draft.customers[0].id);
+  page.closeCustomerSheet();
+  timers.tick(220);
+  assert.equal(page.data.customerSheetRender, null);
+  assert.equal(page.data.orderSheetOpen, true);
+  timers.tick(100);
+  assert.equal(timers.activeCount(), 0);
+});
+
+test('G8-A lock: onHide, clear, onUnload, reload mode/trip change, and clearCurrentTrip leave zero dangling timers', async t => {
+  const timers = installFakeTimers(t);
+  const draft = order();
+  draft.customers[0].partyId = undefined;
+  draft.customers[0].items.push({
+    ...draft.customers[0].items[0],
+    id: 'line-pending',
+    product: '蟹棒',
+    price: null,
+  });
+  const customerId = draft.customers[0].id;
+  const pricedLineId = draft.customers[0].items[0].id;
+  const pendingLineId = 'line-pending';
+  let pollHits = 0;
+  const { page, handle, setConfirmed, setDraft, setTurns } = setup(t, draft);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({
+        draftId: draft.id,
+        revision: draft.revision,
+        confirmed: false,
+        customers: [{ id: 'party-wang', name: '王记餐饮' }],
+        aliases: [],
+        mentions: [],
+        prices: [],
+        catalogPrices: [],
+      });
+      return true;
+    }
+    if (request.path.startsWith('/agent/turns/')) {
+      pollHits += 1;
+      request.ok({ status: 'running', events: [] });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+
+  // 场景 A1：onHide 立即卸载 closing 弹层并清空全部活跃定时器
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  page.closeOrderSheet(); // orderSheet closing (240ms)
+  page.openCustomerSheet(tap({ customer: customerId }));
+  page.closeCustomerSheet(); // customerSheet closing (220ms)
+  page.setTempNotice('临时提示'); // 挂 notice 4000ms
+  setTurns([{ id: 't-run', text: '测试', materialIds: [], revision: draft.revision, status: 'running', events: [] }]);
+  page.turns = [{ id: 't-run', text: '测试', materialIds: [], revision: draft.revision, status: 'running', events: [] }];
+  page.setData({ polling: true });
+  page.schedule(); // 挂 poll 650ms
+  assert.equal(timers.activeCount(), 4, 'onHide 前应有 4 个活跃定时器（orderSheet/customerSheetClose/notice/poll）');
+
+  page.onHide();
+  assert.equal(timers.activeCount(), 0, 'onHide 必须清空全部定时器');
+  assert.equal(page.data.orderSheetMounted, false, 'onHide 立即卸载退场中的 orderSheet');
+  assert.equal(page.data.customerSheetRender, null, 'onHide 立即卸载退场中的 customerSheet');
+  assert.equal(page.data.notice, '');
+  timers.tick(10000);
+  assert.equal(pollHits, 0, 'onHide 后推进时间不应再触发轮询');
+
+  // 场景 A2：onHide 保留仍处于打开态的弹层但清 focus 与所有瞬态定时器（6 路并存）
+  page.visible = true;
+  page.setData({ polling: false });
+  page.openOrderSheet(tap({ tab: 'pending' })); // 挂 orderSheet settle 320ms
+  page.fillDrawerPrices([{ lineId: pendingLineId, price: '45' }]); // 挂 drawerHighlight 1600ms
+  page.setTempNotice('打开态提示'); // 挂 notice 4000ms
+  page.setData({ undoDeleteBar: { text: '已删除', lineId: pendingLineId } });
+  page.armUndoDelete(); // 挂 undoDelete 4500ms
+  page.openPriceEditSheet(tap({ line: pricedLineId })); // open + priceEditFocus 300ms
+  page.setData({ polling: true });
+  page.schedule(); // 挂 poll 650ms
+  assert.equal(timers.activeCount(), 6, 'onHide 前应有 6 个合法并存定时器');
+
+  page.onHide();
+  assert.equal(timers.activeCount(), 0, 'onHide 必须清空全部 6 个活跃定时器');
+  assert.equal(page.data.orderSheetOpen, true, 'onHide 保留仍处于打开态的 orderSheet');
+  assert.ok(page.data.priceEditSheet, 'onHide 保留仍处于打开态的 priceEditSheet');
+  assert.equal(page.data.priceEditFocus, false, 'onHide 清空 priceEditFocus');
+  assert.equal(page.data.notice, '');
+  assert.equal(page.data.undoDeleteBar, null);
+  assert.deepEqual(page.data.priceFlash, {});
+  timers.tick(10000);
+  assert.equal(pollHits, 0, 'onHide 后推进时间不应再触发轮询');
+  assert.equal(page.data.priceEditFocus, false, 'onHide 后推进时间不应触发延迟聚焦');
+
+  // 场景 B：reload 发生 changedMode（录单 -> 送货）彻底清理所有弹层与非轮询定时器
+  page.turns = [];
+  setTurns([]);
+  page.setData({ polling: false });
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openPriceEditSheet(tap({ line: pricedLineId }));
+  page.setTempNotice('切模式前提示');
+  setConfirmed(true, 'pre-done');
+  await page.reload();
+  assert.equal(page.data.orderSheetOpen, false);
+  assert.equal(page.data.orderSheetMounted, false);
+  assert.equal(page.data.priceEditSheet, null);
+  assert.equal(page.data.priceEditSheetRender, null);
+  assert.equal(page.data.notice, '');
+  assert.equal(timers.activeCount(), 0);
+  timers.tick(10000);
+  assert.equal(page.data.priceEditFocus, false);
+
+  // 场景 C：reload 发生 !sameTrip（换趟）同样清空全部弹层与非轮询定时器
+  const nextDraft = order();
+  nextDraft.id = 'trip-next-g8a';
+  setConfirmed(false, null);
+  setDraft(nextDraft);
+  await page.reload();
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openCustomerSheet(tap({ customer: nextDraft.customers[0].id }));
+  const thirdDraft = order();
+  thirdDraft.id = 'trip-third-g8a';
+  setDraft(thirdDraft);
+  await page.reload();
+  assert.equal(page.data.orderSheetMounted, false);
+  assert.equal(page.data.customerSheet, null);
+  assert.equal(page.data.customerSheetRender, null);
+  assert.equal(timers.activeCount(), 0);
+
+  // 场景 D：clear() 与 onUnload() 清空全部 5 组弹层与所有定时器
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openPriceEditSheet(tap({ line: thirdDraft.customers[0].items[0].id }));
+  page.setTempNotice('退出前提示');
+  page.onUnload();
+  assert.equal(page.data.orderSheetMounted, false);
+  assert.equal(page.data.priceEditSheet, null);
+  assert.equal(page.data.priceEditSheetRender, null);
+  assert.equal(page.data.notice, '');
+  assert.equal(timers.activeCount(), 0);
+  timers.tick(10000);
+  assert.equal(page.data.priceEditFocus, false);
+
+  // 场景 E：纯本地 clearCurrentTrip 关闭所有弹层并释放全部定时器
+  const emptyLocalDraft = order();
+  emptyLocalDraft.id = 'trip-local-clear';
+  emptyLocalDraft.customers[0].items[0].product = '';
+  setDraft(emptyLocalDraft);
+  await page.onShow();
+  await page.login();
+  page.setData({ text: '本地草稿未发送' });
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openCustomerSheet(tap({ customer: emptyLocalDraft.customers[0].id }));
+  page.setTempNotice('清除前提示');
+  page.clearCurrentTrip();
+  assert.equal(page.data.orderSheetOpen, false);
+  assert.equal(page.data.customerSheet, null);
+  timers.tick(4500);
+  assert.equal(page.data.orderSheetMounted, false);
+  assert.equal(page.data.customerSheetRender, null);
+  assert.equal(timers.activeCount(), 0);
+});
+
+test('G8-A invariant: four top sheets are strictly mutually exclusive and cancel superseded timers', async t => {
+  const timers = installFakeTimers(t);
+  const draft = order();
+  draft.customers[0].partyId = undefined;
+  const customerId = draft.customers[0].id;
+  const lineId = draft.customers[0].items[0].id;
+  const { page, handle } = setup(t, draft);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({
+        draftId: draft.id,
+        revision: draft.revision,
+        confirmed: false,
+        customers: [{ id: 'party-wang', name: '王记餐饮' }],
+        aliases: [],
+        mentions: [],
+        prices: [],
+        catalogPrices: [],
+      });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+
+  const countOpenTop = () => [
+    page.data.customerSheet,
+    page.data.linkPartySheet,
+    page.data.priceEditSheet,
+    page.data.lineEditSheet,
+  ].filter(Boolean).length;
+
+  // customer -> priceEdit（同时验证键盘高度清零与互斥）
+  page.openCustomerSheet(tap({ customer: customerId }));
+  page.onCustomerSheetKeyboardHeight({ detail: { height: 220 } });
+  assert.equal(page.overlays().snapshot().activeTop, 'customer');
+  assert.equal(countOpenTop(), 1);
+
+  page.openPriceEditSheet(tap({ line: lineId })); // 挂 300ms priceEditFocus 定时器
+  assert.equal(page.overlays().snapshot().activeTop, 'priceEdit');
+  assert.equal(countOpenTop(), 1);
+  assert.equal(page.data.customerSheet, null);
+  assert.equal(page.data.customerSheetRender, null);
+  assert.equal(page.data.customerSheetKeyboardHeight, 0);
+  assert.equal(page.timers().has('priceEditFocus'), true);
+
+  // priceEdit（300ms 聚焦未到期）-> lineEdit：取消 priceEditFocus 定时器，推进时间不得反弹 focus
+  timers.tick(100);
+  page.openLineEditor(tap({ line: lineId }));
+  assert.equal(page.overlays().snapshot().activeTop, 'lineEdit');
+  assert.equal(countOpenTop(), 1);
+  assert.equal(page.data.priceEditSheet, null);
+  assert.equal(page.data.priceEditSheetRender, null);
+  assert.equal(page.data.priceEditFocus, false);
+  assert.equal(page.timers().has('priceEditFocus'), false);
+  timers.tick(350);
+  assert.equal(page.data.priceEditFocus, false, '被取代的 priceEditSheet 不得在 300ms 后反弹聚焦');
+
+  // lineEdit -> linkParty：清零 editingLineId 与 lineEditSheetRender
+  page.onLineEditKeyboardHeight({ detail: { height: 260 } });
+  page.openLinkPartySheet(tap({ customer: customerId }));
+  assert.equal(page.overlays().snapshot().activeTop, 'linkParty');
+  assert.equal(countOpenTop(), 1);
+  assert.equal(page.data.lineEditSheet, null);
+  assert.equal(page.data.lineEditSheetRender, null);
+  assert.equal(page.data.editingLineId, '');
+  assert.equal(page.data.lineEditKeyboardHeight, 0);
+
+  // closing 态的 customerSheet 被 linkPartySheet 互斥取代：立即卸载旧 Render 并取消旧 220ms 退场定时器
+  page.openCustomerSheet(tap({ customer: customerId }));
+  page.closeCustomerSheet();
+  assert.ok(page.data.customerSheetRender);
+  assert.equal(page.timers().has('customerSheetClose'), true);
+  timers.tick(80);
+  page.openLinkPartySheet(tap({ customer: customerId }));
+  assert.equal(page.data.customerSheetRender, null);
+  assert.equal(page.timers().has('customerSheetClose'), false);
+  assert.equal(page.overlays().snapshot().activeTop, 'linkParty');
+  timers.tick(250);
+  assert.ok(page.data.linkPartySheet);
+  assert.ok(page.data.linkPartySheetRender);
+  assert.equal(timers.activeCount(), 0);
+});
+
+test('G8-A invariant: orderSheet open/tab-switch/close collapses attached top sheets and clears timers', async t => {
+  const timers = installFakeTimers(t);
+  const draft = order();
+  draft.customers[0].partyId = undefined;
+  draft.customers[0].items.push({
+    ...draft.customers[0].items[0],
+    id: 'line-pending',
+    product: '蟹棒',
+    price: null,
+  });
+  const customerId = draft.customers[0].id;
+  const pricedLineId = draft.customers[0].items[0].id;
+  const { page, handle } = setup(t, draft);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({
+        draftId: draft.id,
+        revision: draft.revision,
+        confirmed: false,
+        customers: [{ id: 'party-wang', name: '王记餐饮' }],
+        aliases: [],
+        mentions: [],
+        prices: [],
+        catalogPrices: [],
+      });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+
+  // 1. 切 Tab 收拢打开中的 priceEditSheet 并取消 300ms 聚焦定时器
+  page.openOrderSheet(tap({ tab: 'all' }));
+  timers.tick(320);
+  page.openPriceEditSheet(tap({ line: pricedLineId }));
+  assert.equal(page.timers().has('priceEditFocus'), true);
+  page.switchOrderSheetTab(tap({ tab: 'pending' }));
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.priceEditSheet, null);
+  assert.equal(page.data.priceEditSheetRender, null);
+  assert.equal(page.data.priceEditFocus, false);
+  assert.equal(page.timers().has('priceEditFocus'), false);
+  timers.tick(350);
+  assert.equal(page.data.priceEditFocus, false);
+
+  // 2. 关闭 orderSheet 收拢 lineEditSheet
+  page.openLineEditor(tap({ line: pricedLineId }));
+  assert.ok(page.data.lineEditSheet);
+  page.closeOrderSheet();
+  assert.equal(page.data.lineEditSheet, null);
+  assert.equal(page.data.lineEditSheetRender, null);
+  assert.equal(page.data.editingLineId, '');
+  timers.tick(240);
+  assert.equal(page.data.orderSheetMounted, false);
+
+  // 3. 关闭 orderSheet 收拢 customerSheet，不留孤儿弹层
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openCustomerSheet(tap({ customer: customerId }));
+  assert.ok(page.data.customerSheet);
+  page.closeOrderSheet();
+  assert.equal(page.data.customerSheet, null);
+  assert.equal(page.data.customerSheetRender, null);
+  timers.tick(240);
+  assert.equal(page.data.orderSheetMounted, false);
+
+  // 4. 重开 orderSheet 收拢 linkPartySheet（无残留定时器）
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openLinkPartySheet(tap({ customer: customerId }));
+  assert.ok(page.data.linkPartySheet);
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  assert.equal(page.data.linkPartySheet, null);
+  assert.equal(page.data.linkPartySheetRender, null);
+  assert.equal(page.timers().has('linkPartySheetClose'), false);
+  timers.tick(320);
+  assert.equal(page.data.orderSheetSettled, true);
+  page.closeOrderSheet();
+  timers.tick(240);
+
+  // 5. orderSheet 关闭状态下，customerSheet 仍可独立打开与退场
+  assert.equal(page.data.orderSheetMounted, false);
+  page.openCustomerSheet(tap({ customer: customerId }));
+  assert.ok(page.data.customerSheet);
+  page.closeCustomerSheet();
+  timers.tick(220);
+  assert.equal(page.data.customerSheetRender, null);
+  assert.equal(timers.activeCount(), 0);
+});
+
+test('G8-A invariant: per-page instance isolation and zero external dependencies in overlay-state', t => {
+  const timers = installFakeTimers(t);
+  const draft = order();
+  const { pageFor } = setup(t, draft);
+  const pageA = pageFor('agent');
+  const pageB = pageFor('agent');
+  t.after(() => { pageA.onHide(); pageB.onHide(); });
+
+  assert.notEqual(pageA.timers(), pageB.timers(), '不同页面实例不得共享 TimerRegistry');
+  assert.notEqual(pageA.overlays(), pageB.overlays(), '不同页面实例不得共享 OverlayController');
+
+  let firedA = false;
+  pageA.timers().set('notice', () => { firedA = true; }, 200);
+  pageB.timers().clearAll();
+  assert.equal(pageA.timers().has('notice'), true, '实例 B 清空定时器不得影响实例 A');
+  timers.tick(200);
+  assert.equal(firedA, true);
+
+  // 静态红线：overlay-state.ts 零外部运行时依赖
+  const path = require('node:path');
+  const overlaySource = fs.readFileSync(
+    path.resolve(__dirname, '../code/miniprogram/pages/agent/overlay-state.ts'),
+    'utf8',
+  );
+  assert.equal(/^\s*(import|export\s+.*from)\b/m.test(overlaySource), false, 'overlay-state.ts 必须保持零外部模块依赖');
+  assert.equal(/\brequire\s*\(/.test(overlaySource), false, 'overlay-state.ts 不得调用 require');
+});

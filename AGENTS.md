@@ -7,7 +7,7 @@
 | `code/miniprogram/` | 微信小程序源码（五标签主界面与页面）；共用业务规则位于 `code/miniprogram/core/` |
 | `code/server/` | TypeScript 工作区 API、Agent 运行时（`agent/`）、`/admin` 后台（`admin/`）与 SQL 迁移（`migrations/`） |
 | `tests/` | 小程序业务与页面事件模拟测试（`tests/*.test.cjs`）及服务端集成/离线测试（`tests/server/*.test.cjs`） |
-| `scripts/` | 增量构建（`build.cjs` / `build-server.cjs`）、L0 静态与棘轮门禁（`check-static.cjs` / `ratchet-baseline.json`）、文档断链校验与 Git 钩子初始化（`setup-hooks.cjs`） |
+| `scripts/` | 增量构建（`build.cjs` / `build-server.cjs`）、L0 静态与棘轮门禁（`check-static.cjs` / `ratchet-baseline.json`）、只读环境自检（`doctor.cjs`）、文档断链校验与 Git 钩子初始化（`setup-hooks.cjs`） |
 | `docs/` | 受追踪的需求、架构、联调、部署与阶段验收文档 |
 
 | 当前任务 | 必读文档（按需查阅，不靠记忆猜测） |
@@ -73,11 +73,13 @@
 ```bash
 # 新克隆或新工作树首次启用本地 Git 钩子（pre-commit / commit-msg / pre-push）
 npm run setup:hooks
+# 只读环境与工作树自检（Node、钩子、dist、8787 端口、隔离 PG）
+npm run doctor
 # L0：≤3 秒零编译静态检查（WXSS、重模块依赖、不可变迁移、棘轮基线、文档断链）
 npm run check:static
 # L1：增量构建 + 定向小程序单测（code/dist 已最新时可直接 npm run test:fast）
 npm run build && node --test tests/<目标文件>.test.cjs
-# L1：服务端离线单测（无需 PG；数据库用例需配隔离 PG）
+# L1：服务端离线单测（无需 PG，含 retry.test.cjs / logger.test.cjs；数据库用例需配隔离 PG）
 npm run test:server:unit
 ```
 

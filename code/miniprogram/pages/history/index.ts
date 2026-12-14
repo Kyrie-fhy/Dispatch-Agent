@@ -1,9 +1,9 @@
 import type { AgentTurn, DeliveryCardState, DeliveryProposal } from '../../core/agent';
 import { money } from '../../core/orders';
 import { localDay } from '../../core/settlement';
-import type { TripHistoryPage, TripHistoryRow } from '../../core/trips';
+import type { TripHistoryRow } from '../../core/trips';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
-import { FormalTrip, WorkspaceError, workspaceRequest } from '../../services/workspace';
+import { WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { amountLabel, errorMessage, tripView } from '../order-view';
 import { formalTripView, FormalView } from '../workspace/trip-view';
 
@@ -119,7 +119,7 @@ Page({
 
   loadList(before = ''): Promise<void> {
     return this.run(async (current, token) => {
-      const page = await workspaceRequest<TripHistoryPage>('GET', '/trips?limit=20' + (before ? '&before=' + before : ''), token);
+      const page = await workspaceRequest('GET', `/trips?limit=20${before ? `&before=${before}` : ''}`, token);
       if (!current()) return;
       this.setData({ trips: [...(before ? this.data.trips : []), ...page.trips.map(present)], nextBefore: page.nextBefore ?? '' });
       syncTitle('历史');
@@ -139,7 +139,7 @@ Page({
 
   async loadTrip(id: string): Promise<void> {
     await this.run(async (current, token) => {
-      const result = await workspaceRequest<FormalTrip>('GET', '/trips/' + id, token);
+      const result = await workspaceRequest('GET', `/trips/${id}`, token);
       if (!current()) return;
       const formal = formalTripView(result);
       const selectedShop = formal.deliveryRows.find(row => row.id === this.data.selectedShopId) ?? null;
@@ -161,7 +161,7 @@ Page({
     this.setData({ turnsLoading: true });
     try {
       await this.run(async (current, token) => {
-        const result = await workspaceRequest<{ tripId: string; turns: AgentTurn[] }>('GET', '/trips/' + tripId + '/turns', token);
+        const result = await workspaceRequest('GET', `/trips/${tripId}/turns`, token);
         if (!current()) return;
         this.setData({ tripTurns: result.turns.map(historyTurnView), turnsLoadedId: tripId });
       });

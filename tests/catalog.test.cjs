@@ -1819,3 +1819,64 @@ test('7.4-fix R10-P0-6 tightens segment customer check to segment + effectiveCla
   // 分号后直接前置报价接逗号甲店 -> 不被领起客户校验误杀，正常放行 [6000]
   assert.deepEqual(quotedLinePrices('甲店春卷500g 1袋；每袋60元，甲店春卷500g 2袋', row500Req), [6000]);
 });
+
+test('G7-B emits structured referencePrices on unit_mismatch, clears them on active/discontinued matches, and validates draft input round-trip', () => {
+  const { readSaveDraft, reconcileManualItem, clearCatalogIdentity } = require('../code/server-dist/server/draft-input');
+  const catalog = variants([
+    record({ code: 'G1', variant: '1', product: '鱼豆腐', brand: '海欣', packaging: '500g', unit: '袋', price: '6.50' }),
+    record({ code: 'G1', variant: '2', product: '鱼豆腐', brand: '海欣', packaging: '500g', unit: '盒', price: '12.00' }),
+    record({ code: 'G2', variant: '1', product: '香酥卷', brand: '星原', packaging: '120g', unit: '', price: '8.00' }),
+    record({ code: 'G3', variant: '1', product: '旧款虾丸', brand: '北禾', packaging: '1kg', unit: '袋', price: '4.50', status: '已下架' }),
+  ]);
+
+  // 1. 多规格 unit_mismatch：同时保留原 priceHint 与结构化 referencePrices
+  const multi = priceFor(line({ product: '鱼豆腐', unit: '箱', quantity: '1' }), catalog);
+  assert.equal(multi.catalogStatus, 'unit_mismatch');
+  assert.equal(multi.priceHint, '原报整件「箱」 · 库内仅记 袋 ¥6.50 / 盒 ¥12.00');
+  assert.deepEqual(multi.referencePrices, [
+    { price: '6.5', unit: '袋' },
+    { price: '12', unit: '盒' },
+  ]);
+
+  // 2. 缺单位商品：referencePrices 不附 unit 字段
+  const noUnit = priceFor(line({ product: '香酥卷', unit: '箱', quantity: '1' }), catalog);
+  assert.equal(noUnit.catalogStatus, 'unit_mismatch');
+  assert.equal(noUnit.priceHint, '库内仅记 ¥8.00（未标箱价）');
+  assert.deepEqual(noUnit.referencePrices, [{ price: '8' }]);
+
+  // 3. 全下架且跨层：保留已下架前缀文案与结构化 referencePrices
+  const disMismatch = priceFor(line({ product: '旧款虾丸', unit: '箱', quantity: '1' }), catalog);
+  assert.equal(disMismatch.catalogStatus, 'discontinued');
+  assert.equal(disMismatch.priceHint, '已下架，请核实库存。 原报整件「箱」 · 库内仅记 袋 ¥4.50');
+  assert.deepEqual(disMismatch.referencePrices, [{ price: '4.5', unit: '袋' }]);
+
+  // 4. 精确命中（在售或单品已下架）清除旧 referencePrices，不挂载冗余键
+  const active = priceFor({ ...multi, unit: '袋' }, catalog);
+  assert.equal(active.catalogStatus, 'active');
+  assert.equal(active.price, '6.50');
+  assert.equal('referencePrices' in active, false);
+  const disExact = priceFor({ ...disMismatch, unit: '袋' }, catalog);
+  assert.equal(disExact.catalogStatus, 'discontinued');
+  assert.equal('referencePrices' in disExact, false);
+
+  // 5. draft-input 校验、同身份继承与改单位/清理移除
+  const draftId = '11111111-1111-4111-8111-111111111111';
+  const reqId = '22222222-2222-4222-8222-222222222222';
+  const parsed = readSaveDraft(draftId, {
+    requestId: reqId, revision: 1,
+    customers: [{ id: 'c1', customer: '老王', items: [multi] }],
+  });
+  assert.deepEqual(parsed.draft.customers[0].items[0].referencePrices, multi.referencePrices);
+  assert.throws(() => readSaveDraft(draftId, {
+    requestId: reqId, revision: 1,
+    customers: [{ id: 'c1', customer: '老王', items: [{ ...multi, referencePrices: [{ price: '-1' }] }] }],
+  }), /货品规格或价格来源不正确/);
+
+  const kept = reconcileManualItem({ ...multi, quantity: '3', referencePrices: undefined }, multi);
+  assert.deepEqual(kept.referencePrices, multi.referencePrices);
+  const unitChanged = reconcileManualItem({ ...multi, unit: '袋' }, multi);
+  assert.equal(unitChanged.referencePrices, undefined);
+  const cleared = structuredClone(multi);
+  clearCatalogIdentity(cleared);
+  assert.equal('referencePrices' in cleared, false);
+});

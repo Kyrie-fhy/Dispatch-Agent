@@ -1,4 +1,4 @@
-import { catalogStatuses, isDraft, isObject, itemPriceSources, ItemInput, nullablePrice } from '../miniprogram/core/orders';
+import { catalogStatuses, isDraft, isObject, itemPriceSources, ItemInput, nullablePrice, validTextPrice, type ReferencePrice } from '../miniprogram/core/orders';
 import { isTripDraft, TripDraft } from '../miniprogram/core/trips';
 import { HttpError } from './http-error';
 
@@ -17,18 +17,40 @@ function itemFields({ id, product, brand, specification, unit, quantity, price }
   return { id, product, brand, specification, unit, quantity, price };
 }
 
-const catalogFields = ['catalogProductId', 'catalogVariantId', 'catalogStatus', 'priceSource', 'priceHint', 'sourceMaterialId'] as const;
+const catalogFields = ['catalogProductId', 'catalogVariantId', 'catalogStatus', 'priceSource', 'priceHint', 'referencePrices', 'sourceMaterialId'] as const;
+
+function parseReferencePrices(value: unknown): ReferencePrice[] | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!Array.isArray(value) || value.length > 8) return undefined;
+  const parsed: ReferencePrice[] = [];
+  for (const entry of value) {
+    if (!isObject(entry)) return undefined;
+    if (typeof entry.price !== 'string' || !validTextPrice(entry.price.trim())) return undefined;
+    const price = entry.price.trim();
+    if (entry.unit !== undefined) {
+      if (typeof entry.unit !== 'string' || !entry.unit.trim() || !cleanText(entry.unit, 40)) return undefined;
+      parsed.push({ price, unit: entry.unit.trim() });
+    } else {
+      parsed.push({ price });
+    }
+  }
+  return parsed;
+}
 
 function draftItemFields(item: ItemInput): ItemInput {
   const validId = (id: string | null | undefined) => id == null || (typeof id === 'string' && uuidPattern.test(id));
+  const referencePrices = parseReferencePrices(item.referencePrices);
   if (!validId(item.catalogProductId) || !validId(item.catalogVariantId) || !validId(item.sourceMaterialId)
     || (item.catalogStatus != null && !catalogStatuses.includes(item.catalogStatus))
     || (item.priceSource != null && !itemPriceSources.includes(item.priceSource))
-    || (item.priceHint != null && (typeof item.priceHint !== 'string' || !cleanText(item.priceHint, 4000)))) {
+    || (item.priceHint != null && (typeof item.priceHint !== 'string' || !cleanText(item.priceHint, 4000)))
+    || (item.referencePrices !== undefined && referencePrices === undefined)) {
     throw new HttpError(400, 'invalid_catalog_metadata', '本趟订单的货品规格或价格来源不正确');
   }
   return Object.assign(itemFields(item), Object.fromEntries(
-    catalogFields.filter(key => item[key] !== undefined).map(key => [key, item[key]])));
+    catalogFields.filter(key => item[key] !== undefined)
+      .map(key => [key, key === 'referencePrices' ? referencePrices : item[key]])));
 }
 
 export function itemIdentityChanged(item: ItemInput, prior: ItemInput) {
@@ -40,6 +62,7 @@ export function clearCatalogIdentity(item: ItemInput) {
   delete item.catalogVariantId;
   delete item.catalogStatus;
   delete item.priceHint;
+  delete item.referencePrices;
 }
 
 export function reconcileManualItem(item: ItemInput, previous?: ItemInput, sameCustomer = true): ItemInput {

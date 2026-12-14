@@ -1,5 +1,5 @@
 import { deliverySummary } from '../core/delivery-execution';
-import { ItemInput, money, OrderLine, validTextPrice, yuanToCents } from '../core/orders';
+import { ItemInput, money, OrderLine, ReferencePrice, validTextPrice, yuanToCents } from '../core/orders';
 import { localDay } from '../core/settlement';
 import { spokenNumbers } from '../core/spoken-numbers';
 import { CustomerOrder, DeliveryStatus, latest, TripState, TripVersion } from '../core/trips';
@@ -82,14 +82,34 @@ export function catalogHintText(priceHint: string | null | undefined, discontinu
   return plainHint(text);
 }
 
-// 「库内仅记 …」里的参考价只拆成可点按钮；配送员亲手点按后才填本地输入框，绝不自动提交。
-export function catalogReferencePrices(priceHint: string | null | undefined): { value: string; label: string }[] {
-  const text = (priceHint ?? '').replace(/已下架，请核实库存[。.]?\s*/g, '').trim();
-  if (!text) return [];
+// 参考价只拆成可点按钮；配送员亲手点按后才填本地输入框，绝不自动提交。
+// 优先使用服务端下发的结构化 referencePrices；仅旧草稿缺失该字段时回退 priceHint 正则解析。
+export function catalogReferencePrices(
+  priceHint: string | null | undefined,
+  referencePrices?: readonly ReferencePrice[] | null,
+): { value: string; label: string }[] {
   const amountValue = (raw: string) => {
-    const value = raw.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+    const value = raw.trim().replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
     return /^\d+(?:\.\d+)?$/.test(value) && Number(value) > 0 ? value : '';
   };
+  const formatEntries = (entries: readonly { value: string; unit?: string }[]) => {
+    const valid = entries.filter(entry => entry.value);
+    const withUnit = valid.length > 1;
+    const prices: { value: string; label: string }[] = [];
+    for (const entry of valid) {
+      const label = withUnit && entry.unit ? `用 ¥${entry.value}（${entry.unit}）` : `用 ¥${entry.value}`;
+      if (!prices.some(item => item.value === entry.value && item.label === label)) prices.push({ value: entry.value, label });
+    }
+    return prices.slice(0, 4);
+  };
+  if (Array.isArray(referencePrices)) {
+    return formatEntries(referencePrices.map(entry => ({
+      value: typeof entry?.price === 'string' ? amountValue(entry.price) : '',
+      unit: typeof entry?.unit === 'string' ? entry.unit.trim() || undefined : undefined,
+    })));
+  }
+  const text = (priceHint ?? '').replace(/已下架，请核实库存[。.]?\s*/g, '').trim();
+  if (!text) return [];
   const found: { value: string; unit?: string }[] = [];
   for (const rawClause of text.split(' · ')) {
     const clause = rawClause.trim();
@@ -103,14 +123,7 @@ export function catalogReferencePrices(priceHint: string | null | undefined): { 
       if (bare) found.push({ value: amountValue(bare[1]) });
     }
   }
-  const valid = found.filter(entry => entry.value);
-  const withUnit = valid.length > 1;
-  const prices: { value: string; label: string }[] = [];
-  for (const entry of valid) {
-    const label = withUnit && entry.unit ? `用 ¥${entry.value}（${entry.unit}）` : `用 ¥${entry.value}`;
-    if (!prices.some(item => item.value === entry.value && item.label === label)) prices.push({ value: entry.value, label });
-  }
-  return prices.slice(0, 4);
+  return formatEntries(found);
 }
 
 export function editLines(items: ItemInput[], id: string, field: string, value: string): ItemInput[] {

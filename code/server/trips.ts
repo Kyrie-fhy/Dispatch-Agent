@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { Pool, PoolClient } from 'pg';
+import type { FormalTripResponse, WorkspaceResponse } from '../miniprogram/core/api-types';
 import { DeliveryEdits, deliveryLines, deliverySummary } from '../miniprogram/core/delivery-execution';
 import { normalizeMemoryText } from '../miniprogram/core/memory';
 import { Account, Party } from '../miniprogram/core/settlement';
@@ -13,7 +14,7 @@ import { readConfirmInput, readNextInput, readPreviewInput } from './request-inp
 
 type OrderSummary = Pick<TripVersion, 'customers' | 'totalCents'>;
 
-interface FormalTrip {
+interface FormalTrip extends FormalTripResponse {
   trip: Trip;
   sheets: (Account & { deliveryCompleted: boolean })[];
   picking: PickingLine[];
@@ -57,7 +58,7 @@ function checkDuplicateUnboundCustomers(
 export class TripStore {
   constructor(private readonly pool: Pool) {}
 
-  async workspace(accountId: string) {
+  async workspace(accountId: string): Promise<WorkspaceResponse> {
     return readAccount(this.pool, accountId, async client => {
       const workspace = await readWorkspace(client, accountId);
       const parties = await readParties(client, accountId);
@@ -70,7 +71,8 @@ export class TripStore {
         draft: workspaceDraft(workspace),
         draftConfirmed: workspace.id === workspace.currentTripId,
         parties,
-        currentTrip: current ? { id: workspace.currentTripId, version: current.version, totalCents: Number(current.totalCents) } : null,
+        currentTrip: current && workspace.currentTripId
+          ? { id: workspace.currentTripId, version: current.version, totalCents: Number(current.totalCents) } : null,
       };
     });
   }

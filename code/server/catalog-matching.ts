@@ -3,6 +3,7 @@ import {
   resolveCatalogAutoPrice, sameUnitTier,
   type CatalogMatch, type CatalogVariant,
 } from './catalog-core/catalog';
+import type { CatalogChoiceItem, CatalogPriceUpdateItem, CatalogSummaryResponse, ReferencePrice } from '../miniprogram/core/api-types';
 import type { CustomerDirectory, CustomerPriceRecord, HistoricalSale } from '../miniprogram/core/memory';
 import { nullablePrice, yuanToCents, type ItemInput } from '../miniprogram/core/orders';
 import type { CustomerDraft, TripDraft } from '../miniprogram/core/trips';
@@ -14,16 +15,7 @@ import {
 } from './catalog-grounding';
 import { itemIdentityChanged } from './draft-input';
 
-export type CatalogPriceUpdate = {
-  draftCustomerId: string;
-  lineId: string;
-  product: string;
-  beforePrice: string | null;
-  beforeSource: ItemInput['priceSource'];
-  price: string | null;
-  priceSource: ItemInput['priceSource'];
-  text: string;
-};
+export type CatalogPriceUpdate = CatalogPriceUpdateItem;
 
 export function catalogPriceUpdate(customer: CustomerDraft, before: ItemInput, item: ItemInput): CatalogPriceUpdate | null {
   if (nullablePrice(before.price) === item.price && (before.priceSource ?? null) === item.priceSource) return null;
@@ -35,6 +27,13 @@ export function catalogPriceUpdate(customer: CustomerDraft, before: ItemInput, i
     price: item.price, priceSource: item.priceSource ?? null,
     text: `${item.product}：${describe(before)} → ${describe(item)}`,
   };
+}
+
+function sameReferencePrices(left?: readonly ReferencePrice[] | null, right?: readonly ReferencePrice[] | null): boolean {
+  const a = left ?? [];
+  const b = right ?? [];
+  if (a.length !== b.length) return false;
+  return a.every((entry, index) => entry.price === b[index].price && (entry.unit ?? '') === (b[index].unit ?? ''));
 }
 
 function sameDraftItem(left: ItemInput, right: ItemInput): boolean {
@@ -50,10 +49,11 @@ function sameDraftItem(left: ItemInput, right: ItemInput): boolean {
     && (left.catalogVariantId ?? null) === (right.catalogVariantId ?? null)
     && (left.catalogStatus ?? null) === (right.catalogStatus ?? null)
     && (left.priceHint ?? null) === (right.priceHint ?? null)
+    && sameReferencePrices(left.referencePrices, right.referencePrices)
     && (left.sourceMaterialId ?? null) === (right.sourceMaterialId ?? null);
 }
 
-export function summarizeCatalog(catalog: readonly CatalogVariant[]) {
+export function summarizeCatalog(catalog: readonly CatalogVariant[]): CatalogSummaryResponse {
   return {
     productCount: new Set(catalog.map(variant => variant.productId)).size,
     variantCount: catalog.length,
@@ -76,7 +76,7 @@ export function catalogChoiceCandidates(match: CatalogMatch): CatalogVariant[] {
   return [...products.values()].flatMap(variants => variants.slice(0, products.size === 1 ? 6 : 1));
 }
 
-export function suggestCatalogChoices(draft: TripDraft, catalog: readonly CatalogVariant[]) {
+export function suggestCatalogChoices(draft: TripDraft, catalog: readonly CatalogVariant[]): CatalogChoiceItem[] {
   if (!catalog.length) return [];
   return draft.customers.flatMap(customer => customer.items.flatMap(item => {
     if (!item.product.trim()) return [];
@@ -397,7 +397,10 @@ export function applyCatalogMatchesToDraft(params: {
         ? { status: 'unit_mismatch', candidates: [rawMatch.variant], matchMethod: rawMatch.matchMethod,
           hint: UNGROUNDED_UNIT_HINT }
         : rawMatch.status === 'unit_mismatch'
-          ? { ...rawMatch, hint: UNGROUNDED_UNIT_HINT }
+          ? (() => {
+            const { referencePrices: _ignored, ...rest } = rawMatch;
+            return { ...rest, hint: UNGROUNDED_UNIT_HINT };
+          })()
           : rawMatch.status === 'ambiguous'
             ? { ...rawMatch, hint: [UNGROUNDED_UNIT_HINT, rawMatch.hint].filter(Boolean).join(' · ') }
             : rawMatch
@@ -490,6 +493,7 @@ export function applyCatalogMatchesToDraft(params: {
       && (next.catalogStatus === 'unmatched' || next.catalogStatus === 'external')) {
       next.catalogStatus = 'unit_mismatch';
       next.priceHint = UNGROUNDED_UNIT_HINT;
+      delete next.referencePrices;
     }
     const lineTarget = `${customer.customer} ${next.product || item.product}`.trim();
     if (match.status === 'active' && match.customerDisambiguated) {

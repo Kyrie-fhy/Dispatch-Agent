@@ -122,6 +122,6 @@ test('catalog self-service API enforces preview-confirm, +-30% warning, customer
     const offOnly = expect(await get('/v1/catalog/items?status=discontinued&q=%E9%B8%A1%E6%8E%92'), 200);
     assert.equal(offOnly.items.length, 1);
   } finally {
-    await api.close();
+    await api.stop();
   }
 });

@@ -18,7 +18,7 @@
     "catalog:import": "npm run build:server && node code/server-dist/server/import-catalog.js",
     "db:migrate": "npm run build:server && node code/server-dist/server/migrate.js",
     "serve:local": "npm run build:server && node code/server-dist/server/main.js",
-    "test:server:unit": "npm run build:server && node --test tests/server/retry.test.cjs tests/server/logger.test.cjs",
+    "test:server:unit": "npm run build:server && node --test tests/server/retry.test.cjs tests/server/logger.test.cjs tests/server/admin-page-data.test.cjs tests/server/image-pipeline.test.cjs",
     "test:server": "npm run build:server && node --test tests/server/*.test.cjs",
     "setup:hooks": "node scripts/setup-hooks.cjs",
     "doctor": "node scripts/doctor.cjs",

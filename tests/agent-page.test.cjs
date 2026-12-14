@@ -5984,7 +5984,7 @@ test('7.1-r3-3 moves the remember row above the price input and dodges the keybo
 test('7.1-r3-3 guards every btn-* flex:none class with an explicit width across delivery MVP pages', () => {
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pages = ['agent', 'trip-picking', 'trip-delivery', 'history', 'profile', 'customers'];
+  const pages = ['agent', 'trip-picking', 'trip-delivery', 'history', 'profile', 'customers', 'catalog'];
   const violations = [];
   for (const name of pages) {
     const wxml = read(`pages/${name}/index.wxml`).replace(/<!--[\s\S]*?-->/g, '');
@@ -5999,7 +5999,7 @@ test('7.1-r3-3 guards every btn-* flex:none class with an explicit width across 
         if (!/^[A-Za-z_][\w-]*$/.test(token) || /^btn-/.test(token)) continue;
         for (const rule of rules) {
           if (!new RegExp(`\\.${escape(token)}(?![\\w-])`).test(rule.selector)) continue;
-          if (!/(?:^|[;{\s])flex:\s*none\s*;/.test(rule.body)) continue;
+          if (!/(?:^|[;{\s])flex:\s*none(?:\s*;|\s*$)/.test(rule.body)) continue;
           if (/(?:^|[;{\s])width\s*:/.test(rule.body)) continue;
           violations.push(`${name}: .${token} 声明了 flex:none 但缺少显式 width`);
         }
@@ -6009,8 +6009,9 @@ test('7.1-r3-3 guards every btn-* flex:none class with an explicit width across 
   assert.deepEqual([...new Set(violations)], []);
 
   const customersWxss = read('pages/customers/index.wxss');
-  assert.match(wxssRule(customersWxss, '.head-create'), /width:\s*auto/);
-  assert.match(wxssRule(customersWxss, '.head-create'), /white-space:\s*nowrap/);
+  assert.equal(/\.head-create\b/.test(customersWxss), false, '熟客档案页已移除顶部重复新建按钮样式');
+  assert.match(wxssRule(customersWxss, '.bottom-create'), /width:\s*100%/);
+  assert.match(wxssRule(customersWxss, '.bottom-action-bar'), /safe-area-inset-bottom/);
   assert.match(wxssRule(customersWxss, '.section-add'), /width:\s*auto/);
   assert.match(wxssRule(customersWxss, '.section-add'), /white-space:\s*nowrap/);
 });

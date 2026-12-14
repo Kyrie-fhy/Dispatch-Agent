@@ -1,107 +1,135 @@
-<view class="catalog">
+<view class="catalog {{signedIn && loaded && (items.length || listError || search || statusFilter !== 'all') ? 'has-bottom-bar' : ''}}">
 <view wx:if="{{error && signedIn}}" class="error">{{error}}</view>
 <block wx:if="{{!signedIn}}">
 <view wx:if="{{authGate === 'disabled'}}" class="card gate-card"><view class="gate-badge">账号受限</view><view class="gate-title">当前账号已暂停使用</view><view class="gate-desc">{{disabledMessage || '当前账号已暂停使用，请联系管理员'}}</view><button class="btn-primary gate-btn" bindtap="goAssistant">回助手页</button></view>
 <view wx:else class="card account-card"><view class="empty-title">微信登录后管理货品库</view><view class="hint">登录后可新增货品、改挂牌价与上下架。</view><button class="btn-primary" bindtap="goAssistant">去助手登录</button></view>
 </block>
 <block wx:else>
-  <view class="page-head">
-    <view class="page-head-main"><view class="page-title">货品库</view><view class="page-sub num">{{summaryText}}</view></view>
-    <button class="btn-primary head-create" bindtap="openCreate" disabled="{{busy}}">+ 新增货品</button>
-  </view>
-  <view class="search-row">
-    <view class="input-clear-wrap search-wrap">
-      <input class="search-input" value="{{search}}" placeholder="按品名、品牌、规格或叫法搜索" maxlength="40" cursor-spacing="28" confirm-type="search" bindinput="onSearchInput" bindconfirm="runSearch" disabled="{{busy}}" />
-      <view wx:if="{{search && !busy}}" class="input-clear-btn" aria-label="清空搜索" catchtap="clearSearch"><text class="input-clear-icon">×</text></view>
-    </view>
-    <button class="btn-ghost search-btn" bindtap="runSearch" disabled="{{busy}}">查找</button>
-  </view>
-  <view class="filter-bar">
-    <view wx:for="{{statusTabs}}" wx:key="key" class="filter-chip {{statusFilter === item.key ? 'is-active' : ''}}" data-status="{{item.key}}" bindtap="setStatusFilter">{{item.label}}</view>
-  </view>
-  <view wx:if="{{listError}}" class="retry-banner error-row">
-    <text class="retry-text">{{listError}}</text>
-    <button class="btn-ghost retry-inline-btn" bindtap="retryLoad" disabled="{{busy}}">重试</button>
-  </view>
-<view wx:if="{{loaded && !items.length && !listError}}" class="card empty-card"><view class="empty-title">{{search || statusFilter !== 'all' ? '没有符合条件的货品' : '货品库还是空的'}}</view><view class="hint">{{search || statusFilter !== 'all' ? '可换关键词或直接新增货品。' : '新增货品和挂牌价后录单自动配价。'}}</view><button class="btn-primary" bindtap="openCreate" disabled="{{busy}}">+ 新增货品</button></view>
-  <view wx:if="{{items.length}}" class="item-list">
-    <view wx:for="{{items}}" wx:key="variantId" class="item-card {{item.status === 'discontinued' ? 'is-off' : ''}}">
-      <view class="item-top">
-        <view class="item-main">
-          <view class="item-name">{{item.title}}</view>
-          <view wx:if="{{item.metaText}}" class="item-meta">{{item.metaText}}</view>
-          <view wx:if="{{item.aliasText}}" class="item-alias">叫法：{{item.aliasText}}</view>
-        </view>
-        <view class="item-price-col">
-          <view class="item-price num">{{item.priceText}}</view>
-          <view class="item-unit {{item.unit ? '' : 'is-warn'}}">{{item.unit ? '/' + item.unit : '缺计价单位'}}</view>
-        </view>
-      </view>
-      <view class="item-foot">
-        <view class="item-tags">
-          <text class="{{item.status === 'discontinued' ? 'badge-off' : 'badge-on'}}">{{item.status === 'discontinued' ? '已下架' : '在售'}}</text>
-          <text wx:if="{{!item.unit}}" class="badge-warn">待补单位</text>
-        </view>
-        <view class="item-actions">
-          <button class="btn-ghost row-btn" data-id="{{item.variantId}}" bindtap="openEdit" disabled="{{busy}}">编辑</button>
-          <button class="{{item.status === 'active' ? 'btn-danger-ghost' : 'btn-secondary'}} row-btn" data-id="{{item.variantId}}" bindtap="toggleStatusPreview" disabled="{{busy}}">{{item.status === 'active' ? '下架' : '重新上架'}}</button>
-        </view>
-      </view>
-    </view>
-    <button wx:if="{{hasMore}}" class="btn-ghost more-btn" bindtap="loadMore" loading="{{loadingMore}}" disabled="{{busy || loadingMore}}">加载更多（{{items.length}}/{{total}}）</button>
-  </view>
-  <view wx:if="{{modalOpen}}" class="modal-mask" bindtap="closeModal">
-    <view class="modal-panel" catchtap="noop">
-      <view class="modal-head">
-        <text class="modal-title">{{modalTitle}}</text>
-        <button class="modal-close" bindtap="closeModal" disabled="{{busy}}">关闭</button>
-      </view>
-      <scroll-view scroll-y class="modal-body">
-        <block wx:if="{{modalStep === 'form'}}">
-          <block wx:for="{{formFields}}" wx:key="field">
-            <text class="field-label">{{item.label}}</text>
-            <view class="input-clear-wrap">
-              <input class="field-input" value="{{form[item.field]}}" placeholder="{{item.placeholder}}" maxlength="{{item.max}}" cursor-spacing="28" data-field="{{item.field}}" bindinput="onFormInput" disabled="{{busy}}" />
-              <view wx:if="{{form[item.field] && !busy}}" class="input-clear-btn" aria-label="{{item.clearLabel}}" data-field="{{item.field}}" catchtap="clearFormField"><text class="input-clear-icon">×</text></view>
-            </view>
-            <view wx:if="{{item.field === 'unit'}}" class="chip-row">
-              <view wx:for="{{commonUnits}}" wx:for-item="u" wx:key="*this" class="pick-chip {{form.unit === u ? 'is-active' : ''}}" data-field="unit" data-value="{{u}}" bindtap="pickFormValue">{{u}}</view>
-            </view>
-            <view wx:elif="{{item.field === 'category' && categories.length}}" class="chip-row">
-              <view wx:for="{{categories}}" wx:for-item="c" wx:key="*this" class="pick-chip {{form.category === c ? 'is-active' : ''}}" data-field="category" data-value="{{c}}" bindtap="pickFormValue">{{c}}</view>
-            </view>
-          </block>
-          <text class="field-label">挂牌价（元，必填）</text>
-          <view class="price-input-box form-price-box">
-            <input class="field-input form-price-input num" type="digit" value="{{form.price}}" placeholder="输入单价（元）" cursor-spacing="28" confirm-type="done" data-field="price" bindinput="onFormInput" disabled="{{busy}}" />
-            <view wx:if="{{form.price && !busy}}" class="input-clear-pill" aria-label="清空单价" data-field="price" catchtap="clearFormField"><text class="input-clear-pill-x">×</text><text>清空</text></view>
-          </view>
-          <text class="field-label">销售状态</text>
-          <view class="status-switch">
-            <button class="status-opt {{form.status === 'active' ? 'is-on' : ''}}" data-field="status" data-value="active" bindtap="pickFormValue" disabled="{{busy}}">在售</button>
-            <button class="status-opt {{form.status === 'discontinued' ? 'is-off' : ''}}" data-field="status" data-value="discontinued" bindtap="pickFormValue" disabled="{{busy}}">已下架</button>
-          </view>
-          <text class="field-label">常用叫法 / 别名（选填）</text>
-          <textarea class="field-textarea" value="{{form.aliasesText}}" placeholder="多个叫法用逗号或换行分隔，方便自动识别" maxlength="400" auto-height data-field="aliasesText" bindinput="onFormInput" disabled="{{busy}}" />
-        </block>
-        <block wx:elif="{{preview}}">
+<view class="page-head">
+<view class="page-head-main"><view class="page-title">货品库</view><view class="page-sub num">{{summaryText}}</view></view>
+</view>
+<view wx:if="{{inbox.length}}" class="inbox-box">
+<view class="inbox-head">
+<text class="inbox-title num">待审核入库（{{inbox.length}}）</text>
+<text class="inbox-sub">核对标准挂牌价后入库</text>
+</view>
+<view wx:for="{{inbox}}" wx:key="key" class="inbox-card">
+<view class="inbox-name">{{item.title}}</view>
+<view class="inbox-meta">{{item.specUnit}}</view>
+<view class="inbox-hint num {{item.hasCustomerPrice ? 'is-warn' : ''}}">{{item.summaryText}}</view>
+<view class="inbox-actions">
+<button class="btn-ghost inbox-btn" data-key="{{item.key}}" bindtap="ignoreInboxItem" disabled="{{busy}}">忽略</button>
+<button class="btn-primary inbox-btn" data-key="{{item.key}}" bindtap="reviewInboxItem" disabled="{{busy}}">完善并入库</button>
+</view>
+</view>
+</view>
+<view class="search-row">
+<view class="input-clear-wrap search-wrap">
+<input class="search-input" value="{{search}}" placeholder="按品名、品牌、规格或叫法搜索" maxlength="40" cursor-spacing="28" confirm-type="search" bindinput="onSearchInput" bindconfirm="runSearch" disabled="{{busy}}" />
+<view wx:if="{{search && !busy}}" class="input-clear-btn" aria-label="清空搜索" catchtap="clearSearch"><text class="input-clear-icon">×</text></view>
+</view>
+<button class="btn-ghost search-btn" bindtap="runSearch" disabled="{{busy}}">查找</button>
+</view>
+<view class="filter-bar">
+<view wx:for="{{statusTabs}}" wx:key="key" class="filter-chip {{statusFilter === item.key ? 'is-active' : ''}}" data-status="{{item.key}}" bindtap="setStatusFilter">{{item.label}}</view>
+</view>
+<view wx:if="{{listError}}" class="retry-banner error-row">
+<text class="retry-text">{{listError}}</text>
+<button class="btn-ghost retry-inline-btn" bindtap="retryLoad" disabled="{{busy}}">重试</button>
+</view>
+<view wx:if="{{loaded && !items.length && !listError}}" class="card empty-card">
+<view class="empty-title">{{search || statusFilter !== 'all' ? '没有符合条件的货品' : '货品库还是空的'}}</view>
+<view class="hint">{{search || statusFilter !== 'all' ? '可换关键词或点下方按钮新增货品。' : '新增货品和标准挂牌价后录单自动配价。'}}</view>
+<button wx:if="{{!search && statusFilter === 'all'}}" class="btn-primary" bindtap="openCreate" disabled="{{busy}}">+ 新增货品</button>
+</view>
+<view wx:if="{{items.length}}" class="item-list">
+<view wx:for="{{items}}" wx:key="variantId" class="item-card {{item.status === 'discontinued' ? 'is-off' : ''}}">
+<view class="item-top">
+<view class="item-main">
+<view class="item-name">{{item.title}}</view>
+<view wx:if="{{item.metaText}}" class="item-meta">{{item.metaText}}</view>
+<view wx:if="{{item.aliasText}}" class="item-alias">叫法：{{item.aliasText}}</view>
+</view>
+<view class="item-price-col">
+<view class="item-price num">{{item.priceText}}</view>
+<view class="item-unit {{item.unit ? '' : 'is-warn'}}">{{item.unit ? '/' + item.unit : '缺计价单位'}}</view>
+</view>
+</view>
+<view class="item-foot">
+<view class="item-tags">
+<text class="{{item.status === 'discontinued' ? 'badge-off' : 'badge-on'}}">{{item.status === 'discontinued' ? '已下架' : '在售'}}</text>
+<text wx:if="{{!item.unit}}" class="badge-warn">待补单位</text>
+</view>
+<view class="item-actions">
+<button class="btn-ghost row-btn" data-id="{{item.variantId}}" bindtap="openEdit" disabled="{{busy}}">编辑</button>
+<button class="{{item.status === 'active' ? 'btn-danger-ghost' : 'btn-secondary'}} row-btn" data-id="{{item.variantId}}" bindtap="toggleStatusPreview" disabled="{{busy}}">{{item.status === 'active' ? '下架' : '重新上架'}}</button>
+</view>
+</view>
+</view>
+<button wx:if="{{hasMore}}" class="btn-ghost more-btn" bindtap="loadMore" loading="{{loadingMore}}" disabled="{{busy || loadingMore}}">加载更多（{{items.length}}/{{total}}）</button>
+</view>
+<view wx:if="{{loaded && (items.length || listError || search || statusFilter !== 'all')}}" class="bottom-action-bar">
+<button class="btn-primary bottom-create" bindtap="openCreate" disabled="{{busy}}">+ 新增货品</button>
+</view>
+<view wx:if="{{modalOpen}}" class="modal-mask" bindtap="closeModal">
+<view class="modal-panel" catchtap="noop">
+<view class="modal-head">
+<text class="modal-title">{{modalTitle}}</text>
+<button class="modal-close" bindtap="closeModal" disabled="{{busy}}">关闭</button>
+</view>
+<scroll-view scroll-y class="modal-body">
+<block wx:if="{{modalStep === 'form'}}">
+<block wx:for="{{formFields}}" wx:key="field">
+<text class="field-label">{{item.label}}</text>
+<view class="input-clear-wrap">
+<input class="field-input" value="{{form[item.field]}}" placeholder="{{item.placeholder}}" maxlength="{{item.max}}" cursor-spacing="28" data-field="{{item.field}}" bindinput="onFormInput" disabled="{{busy}}" />
+<view wx:if="{{form[item.field] && !busy}}" class="input-clear-btn" aria-label="{{item.clearLabel}}" data-field="{{item.field}}" catchtap="clearFormField"><text class="input-clear-icon">×</text></view>
+</view>
+<view wx:if="{{item.field === 'unit'}}" class="chip-row">
+<view wx:for="{{commonUnits}}" wx:for-item="u" wx:key="*this" class="pick-chip {{form.unit === u ? 'is-active' : ''}}" data-field="unit" data-value="{{u}}" bindtap="pickFormValue">{{u}}</view>
+</view>
+<view wx:elif="{{item.field === 'category' && categories.length}}" class="chip-row">
+<view wx:for="{{categories}}" wx:for-item="c" wx:key="*this" class="pick-chip {{form.category === c ? 'is-active' : ''}}" data-field="category" data-value="{{c}}" bindtap="pickFormValue">{{c}}</view>
+</view>
+</block>
+<text class="field-label">标准挂牌价（元，新客默认价，必填）</text>
+<view wx:if="{{inboxNotice}}" class="inbox-price-note">
+<view class="inbox-price-text">{{inboxNotice}}</view>
+<view wx:if="{{inboxRefs.length}}" class="chip-row">
+<view wx:for="{{inboxRefs}}" wx:key="label" class="pick-chip num" data-price="{{item.priceText}}" bindtap="applyInboxRefPrice">{{item.label}}</view>
+</view>
+</view>
+<view class="price-input-box form-price-box">
+<input class="field-input form-price-input num" type="digit" value="{{form.price}}" placeholder="手填标准挂牌价（元）" cursor-spacing="28" confirm-type="done" data-field="price" bindinput="onFormInput" disabled="{{busy}}" />
+<view wx:if="{{form.price && !busy}}" class="input-clear-pill" aria-label="清空单价" data-field="price" catchtap="clearFormField"><text class="input-clear-pill-x">×</text><text>清空</text></view>
+</view>
+<text class="field-label">销售状态</text>
+<view class="status-switch">
+<button class="status-opt {{form.status === 'active' ? 'is-on' : ''}}" data-field="status" data-value="active" bindtap="pickFormValue" disabled="{{busy}}">在售</button>
+<button class="status-opt {{form.status === 'discontinued' ? 'is-off' : ''}}" data-field="status" data-value="discontinued" bindtap="pickFormValue" disabled="{{busy}}">已下架</button>
+</view>
+<text class="field-label">常用叫法 / 别名（选填）</text>
+<textarea class="field-textarea" value="{{form.aliasesText}}" placeholder="多个叫法用逗号或换行分隔，方便自动识别" maxlength="400" auto-height data-field="aliasesText" bindinput="onFormInput" disabled="{{busy}}" />
+</block>
+<block wx:elif="{{preview}}">
 <view wx:if="{{preview.warnings.length}}" class="warn-box"><view class="warn-box-title">请重点核对提醒</view><view wx:for="{{preview.warnings}}" wx:key="code" class="warn-item">{{item.message}}</view><view class="warn-ack" bindtap="toggleWarningAck"><view class="ack-check {{warningAcked ? 'is-checked' : ''}}">{{warningAcked ? '✓' : ''}}</view><text class="ack-text">我已核对提醒，确认写入</text></view></view>
+<view wx:if="{{reviewingInboxKey}}" class="warn-box"><view class="warn-box-title">确认标准挂牌价</view><view class="warn-ack is-solo" bindtap="toggleStandardPriceAck"><view class="ack-check {{standardPriceAcked ? 'is-checked' : ''}}">{{standardPriceAcked ? '✓' : ''}}</view><text class="ack-text num">我已确认 ¥{{previewPriceText}} 为面向所有客户的标准挂牌价（非熟客专属价）</text></view></view>
 <view class="diff-box"><view class="diff-title">{{preview.mode === 'create' ? '即将新增的货品' : '本次变更对比'}}</view><view wx:if="{{!preview.changes.length}}" class="diff-empty">未修改任何字段。</view><view wx:for="{{preview.changes}}" wx:key="field" class="diff-row"><text class="diff-label">{{item.label}}</text><view class="diff-values"><text wx:if="{{preview.mode === 'update'}}" class="diff-before num">{{item.before}}</text><text wx:if="{{preview.mode === 'update'}}" class="diff-arrow">→</text><text class="diff-after num">{{item.after}}</text></view></view></view>
 <view class="preview-note">确认后立即用于后续录单，不影响历史送货单。</view>
-        </block>
-        <text wx:if="{{modalError}}" class="field-error">{{modalError}}</text>
-      </scroll-view>
-      <view class="modal-actions">
-        <block wx:if="{{modalStep === 'form'}}">
-          <button class="btn-ghost modal-btn" bindtap="closeModal" disabled="{{busy}}">取消</button>
-          <button class="btn-primary modal-btn" bindtap="submitPreview" loading="{{busy}}" disabled="{{busy}}">预览并确认</button>
-        </block>
-        <block wx:else>
-          <button class="btn-ghost modal-btn" bindtap="backToForm" disabled="{{busy}}">{{quickToggle ? '取消' : '返回修改'}}</button>
-          <button class="btn-primary modal-btn" bindtap="submitConfirm" loading="{{busy}}" disabled="{{busy || !preview || !preview.changes.length || (preview.warnings.length > 0 && !warningAcked)}}">确认写入</button>
-        </block>
-      </view>
-    </view>
-  </view>
+</block>
+<text wx:if="{{modalError}}" class="field-error">{{modalError}}</text>
+</scroll-view>
+<view class="modal-actions">
+<block wx:if="{{modalStep === 'form'}}">
+<button class="btn-ghost modal-btn" bindtap="closeModal" disabled="{{busy}}">取消</button>
+<button class="btn-primary modal-btn" bindtap="submitPreview" loading="{{busy}}" disabled="{{busy}}">预览并确认</button>
+</block>
+<block wx:else>
+<button class="btn-ghost modal-btn" bindtap="backToForm" disabled="{{busy}}">{{quickToggle ? '取消' : '返回修改'}}</button>
+<button class="btn-primary modal-btn" bindtap="submitConfirm" loading="{{busy}}" disabled="{{busy || !preview || !preview.changes.length || (preview.warnings.length > 0 && !warningAcked) || (reviewingInboxKey && !standardPriceAcked)}}">确认写入</button>
+</block>
+</view>
+</view>
+</view>
 </block>
 </view>

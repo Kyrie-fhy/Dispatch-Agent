@@ -1,6 +1,10 @@
 import type { CatalogItemPreviewResponse, CatalogManageItem, CatalogSummaryResponse } from '../../core/api-types';
 import { money, validTextPrice, yuanToCents } from '../../core/orders';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
+import {
+  classifyInboxPricePolicy, listCatalogInbox, removeCatalogInboxItem,
+  type CatalogInboxEntry, type ObservedPriceKind,
+} from '../../services/catalog-inbox';
 import { newId } from '../../services/ids';
 import { WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage } from '../order-view';
@@ -11,6 +15,8 @@ type FormState = {
   price: string; status: 'active' | 'discontinued'; category: string; aliasesText: string;
 };
 type ItemView = CatalogManageItem & { title: string; metaText: string; aliasText: string; priceText: string };
+type InboxRef = { label: string; priceText: string; kind: ObservedPriceKind };
+type InboxView = { key: string; title: string; specUnit: string; summaryText: string; hasCustomerPrice: boolean };
 
 const commonUnits = ['箱', '件', '袋', '包', '盒', '个', '斤', '板'];
 const formFields = [
@@ -32,6 +38,17 @@ function itemView(item: CatalogManageItem): ItemView {
   const metaText = [item.specification, item.category].filter(Boolean).join(' · ');
   const aliasText = item.aliases.slice(0, 4).join('、') + (item.aliases.length > 4 ? ` 等 ${item.aliases.length} 条` : '');
   return { ...item, title, metaText, aliasText, priceText: `¥${money(item.priceCents)}` };
+}
+
+function inboxView(entry: CatalogInboxEntry): InboxView {
+  const policy = classifyInboxPricePolicy(entry);
+  return {
+    key: entry.key,
+    title: [entry.brand, entry.product].filter(Boolean).join(' ') || entry.product,
+    specUnit: [entry.specification, entry.unit ? `单位：${entry.unit}` : '待补单位'].filter(Boolean).join(' · '),
+    summaryText: policy.summaryText,
+    hasCustomerPrice: policy.hasCustomerPrice,
+  };
 }
 
 function formatSummary(summary: CatalogSummaryResponse | null): string {
@@ -60,7 +77,7 @@ const isAuthError = (error: unknown) =>
 
 const decodeParam = (value: unknown) => {
   if (typeof value !== 'string') return '';
-  try { return decodeURIComponent(value).trim(); } catch { return value.trim(); }
+  try { return decodeURIComponent(value).trim(); } catch (error) { void error; return value.trim(); }
 };
 
 const baseState = (error = '') => ({
@@ -68,15 +85,18 @@ const baseState = (error = '') => ({
   authGate: '' as '' | 'disabled', disabledMessage: '',
   loaded: false, listError: '', catalogRevision: 0, summaryText: '正在同步…',
   categories: [] as string[], statusTabs: statusTabsFor(null), statusFilter: 'all' as StatusFilter,
-  search: '', total: 0, hasMore: false, items: [] as ItemView[],
+  search: '', total: 0, hasMore: false, items: [] as ItemView[], inbox: [] as InboxView[],
   modalOpen: false, modalStep: 'form' as 'form' | 'preview', modalTitle: '新增货品',
   modalError: '', quickToggle: false, form: emptyForm(),
-  preview: null as CatalogItemPreviewResponse | null, warningAcked: false,
+  reviewingInboxKey: '', inboxNotice: '', inboxRefs: [] as InboxRef[],
+  preview: null as CatalogItemPreviewResponse | null, previewPriceText: '',
+  warningAcked: false, standardPriceAcked: false,
 });
 
 Page({
   data: { ...baseState(), commonUnits, formFields },
   generation: 0,
+  inboxEntries: [] as CatalogInboxEntry[],
   pendingPrefill: null as Partial<FormState> | null,
   pendingPayload: null as Record<string, unknown> | null,
   confirmRequestId: '',
@@ -85,9 +105,14 @@ Page({
     if (options?.mode === 'create') {
       this.pendingPrefill = {
         product: decodeParam(options.product), brand: decodeParam(options.brand),
-        specification: decodeParam(options.spec), unit: decodeParam(options.unit), price: decodeParam(options.price),
+        specification: decodeParam(options.spec), unit: decodeParam(options.unit), price: '',
       };
     }
+  },
+
+  refreshInbox() {
+    this.inboxEntries = listCatalogInbox();
+    this.setData({ inbox: this.inboxEntries.map(inboxView) });
   },
 
   onShow(): Promise<void> | undefined {
@@ -98,11 +123,13 @@ Page({
       return;
     }
     this.setData({ signedIn: true, authGate: '', disabledMessage: '' });
+    this.refreshInbox();
     if (!this.data.busy) return this.run(() => this.loadList(false));
   },
 
   clear(error = '') {
     this.generation += 1;
+    this.inboxEntries = [];
     this.pendingPayload = null;
     this.confirmRequestId = '';
     this.setData(baseState(error));
@@ -187,16 +214,52 @@ Page({
     return this.run(() => this.loadList(false));
   },
 
-  openModalForm(form: FormState, title: string) {
+  openModalForm(form: FormState, title: string, inbox?: { key: string; notice: string; refs: InboxRef[] }) {
     this.pendingPayload = null;
     this.confirmRequestId = '';
     this.setData({
       modalOpen: true, modalStep: 'form', modalTitle: title, modalError: '',
-      quickToggle: false, form, preview: null, warningAcked: false,
+      quickToggle: false, form, preview: null, previewPriceText: '',
+      warningAcked: false, standardPriceAcked: false,
+      reviewingInboxKey: inbox?.key ?? '',
+      inboxNotice: inbox?.notice ?? '',
+      inboxRefs: inbox?.refs ?? [],
     });
   },
 
   openCreate() { if (!this.data.busy) this.openModalForm(emptyForm(), '新增货品'); },
+
+  reviewInboxItem(event: WechatMiniprogram.TouchEvent) {
+    if (this.data.busy) return;
+    const key = String(event.currentTarget.dataset.key ?? '');
+    const entry = this.inboxEntries.find(item => item.key === key);
+    if (!entry) return;
+    const policy = classifyInboxPricePolicy(entry);
+    this.openModalForm({
+      ...emptyForm(),
+      product: entry.product,
+      brand: entry.brand,
+      specification: entry.specification,
+      unit: entry.unit,
+      price: policy.allowPrefill ? policy.prefillPrice : '',
+    }, '审核入库', { key: entry.key, notice: policy.noticeText, refs: policy.refHints });
+  },
+
+  ignoreInboxItem(event: WechatMiniprogram.TouchEvent) {
+    if (this.data.busy) return;
+    const key = String(event.currentTarget.dataset.key ?? '');
+    if (!key) return;
+    removeCatalogInboxItem(key);
+    this.refreshInbox();
+    wx.showToast?.({ title: '已忽略', icon: 'none' });
+  },
+
+  applyInboxRefPrice(event: WechatMiniprogram.TouchEvent) {
+    const value = String(event.currentTarget.dataset.price ?? '').trim();
+    if (!this.data.busy && value) {
+      this.setData({ form: { ...this.data.form, price: value }, modalError: '' });
+    }
+  },
 
   openEdit(event: WechatMiniprogram.TouchEvent) {
     if (this.data.busy) return;
@@ -214,6 +277,7 @@ Page({
     const target = this.data.items.find(item => item.variantId === String(event.currentTarget.dataset.id ?? ''));
     if (!target) return;
     const nextStatus = target.status === 'active' ? 'discontinued' : 'active';
+    this.setData({ reviewingInboxKey: '', inboxNotice: '', inboxRefs: [], standardPriceAcked: false });
     return this.requestPreview(
       { variantId: target.variantId, expectedRevision: this.data.catalogRevision, status: nextStatus },
       nextStatus === 'discontinued' ? '确认下架货品' : '确认重新上架', true,
@@ -224,7 +288,11 @@ Page({
     if (this.data.busy) return;
     this.pendingPayload = null;
     this.confirmRequestId = '';
-    this.setData({ modalOpen: false, modalError: '', preview: null, warningAcked: false });
+    this.setData({
+      modalOpen: false, modalError: '', preview: null, previewPriceText: '',
+      warningAcked: false, standardPriceAcked: false,
+      reviewingInboxKey: '', inboxNotice: '', inboxRefs: [],
+    });
   },
 
   backToForm() {
@@ -232,8 +300,11 @@ Page({
     if (this.data.quickToggle) { this.closeModal(); return; }
     this.pendingPayload = null;
     this.confirmRequestId = '';
-    this.setData({ modalStep: 'form', modalError: '', preview: null, warningAcked: false,
-      modalTitle: this.data.form.variantId ? '编辑货品' : '新增货品' });
+    this.setData({
+      modalStep: 'form', modalError: '', preview: null, previewPriceText: '',
+      warningAcked: false, standardPriceAcked: false,
+      modalTitle: this.data.form.variantId ? '编辑货品' : (this.data.reviewingInboxKey ? '审核入库' : '新增货品'),
+    });
   },
 
   onFormInput(event: WechatMiniprogram.Input) {
@@ -253,6 +324,9 @@ Page({
   },
 
   toggleWarningAck() { if (!this.data.busy) this.setData({ warningAcked: !this.data.warningAcked, modalError: '' }); },
+  toggleStandardPriceAck() {
+    if (!this.data.busy) this.setData({ standardPriceAcked: !this.data.standardPriceAcked, modalError: '' });
+  },
 
   submitPreview() {
     if (this.data.busy || !agentSession.token) return;
@@ -264,7 +338,7 @@ Page({
     if (!unit) { this.setData({ modalError: '请填写计价单位（如 箱、袋、件）' }); return; }
     const priceCents = validTextPrice(priceText) ? yuanToCents(priceText) : NaN;
     if (!Number.isSafeInteger(priceCents) || priceCents <= 0) {
-      this.setData({ modalError: '挂牌价需大于 0，最多两位小数' });
+      this.setData({ modalError: '标准挂牌价需大于 0，最多两位小数' });
       return;
     }
     const payload: Record<string, unknown> = {
@@ -285,7 +359,8 @@ Page({
       this.confirmRequestId = newId();
       this.setData({
         modalOpen: true, modalStep: 'preview', modalTitle: title, modalError: '',
-        quickToggle, preview, warningAcked: false,
+        quickToggle, preview, previewPriceText: money(preview.after.priceCents),
+        warningAcked: false, standardPriceAcked: false,
       });
     }, (error: unknown) => {
       if (isAuthError(error)) throw error;
@@ -296,11 +371,12 @@ Page({
 
   submitConfirm() {
     const token = agentSession.token;
-    const { preview, warningAcked } = this.data;
+    const { preview, warningAcked, reviewingInboxKey, standardPriceAcked } = this.data;
     const payload = this.pendingPayload;
     if (this.data.busy || !token || !preview || !payload) return;
     if (!preview.changes.length) { this.setData({ modalError: '未修改任何字段，无需保存' }); return; }
     if (preview.warnings.length > 0 && !warningAcked) { this.setData({ modalError: '请先勾选确认以上风险提醒' }); return; }
+    if (reviewingInboxKey && !standardPriceAcked) { this.setData({ modalError: '请先勾选确认标准挂牌价' }); return; }
     const requestId = this.confirmRequestId || newId();
     this.confirmRequestId = requestId;
     return this.run(() => workspaceRequest('POST', '/catalog/items/confirm', token, {
@@ -308,7 +384,13 @@ Page({
     }).then(() => {
       this.pendingPayload = null;
       this.confirmRequestId = '';
-      this.setData({ modalOpen: false, modalError: '', preview: null, warningAcked: false });
+      if (reviewingInboxKey) removeCatalogInboxItem(reviewingInboxKey);
+      this.setData({
+        modalOpen: false, modalError: '', preview: null, previewPriceText: '',
+        warningAcked: false, standardPriceAcked: false,
+        reviewingInboxKey: '', inboxNotice: '', inboxRefs: [],
+      });
+      this.refreshInbox();
       return this.loadList(false).then(() => { wx.showToast?.({ title: '已保存到货品库', icon: 'success' }); });
     }, (error: unknown) => {
       if (isAuthError(error)) throw error;

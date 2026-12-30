@@ -116,6 +116,10 @@ async function resolveOrCreatePartyId(
   }
 }
 
+function dataText(event: WechatMiniprogram.BaseEvent, key: string) {
+  return String(event.currentTarget.dataset[key] ?? '');
+}
+
 function applyNavTitle(title: string) {
   if (typeof wx.setNavigationBarTitle === 'function') wx.setNavigationBarTitle({ title });
 }
@@ -589,19 +593,19 @@ Page({
       priceHints[hint.lineId] = hint;
       if (hint.adoptable) adoptableCount += 1;
     }
-    const turns = this.turns.map((turn, index) => view(turn, revision, this.data.confirmed,
-      index === this.turns.length - 1, preview?.id === turn.id, this.confirmedPreviewId, this.delivery, this.draft,
-      this.data.materialThumbs));
     const deliverySummary = this.delivery ? deliverySummaryView(this.delivery) : null;
     const candidateCustomerIds = new Set(choices.filter(choice => choice.candidates.length > 0)
       .map(choice => choice.draftCustomerId));
     const draftInfo = !this.data.confirmed && this.draft
       ? draftSummary(this.draft, this.turns, memory, candidateCustomerIds) : null;
+    const turns = this.turns.map((turn, index) => view(turn, revision, this.data.confirmed,
+      index === this.turns.length - 1, preview?.id === turn.id, this.confirmedPreviewId, this.delivery, this.draft,
+      this.data.materialThumbs, draftInfo?.queue.questions));
     const lastTurn = turns[turns.length - 1];
-    const pendingQuestions = !this.data.confirmed && lastTurn
+    const pendingQuestions = !this.data.confirmed && lastTurn && lastTurn.canAnswer
       ? lastTurn.questions.map(question => ({ ...question, turnId: lastTurn.id, canAnswer: lastTurn.canAnswer })) : [];
     const showPriceGuide = !this.data.priceGuideDismissed && Boolean(draftInfo &&
-      draftInfo.customers.some(customer => customer.lines.some(line => !line.pending)));
+      draftInfo.customers.some(customer => customer.lines.some(line => !line.pending && !line.productMissing)));
     const navTitle = !this.data.signedIn || !this.data.confirmed ? '录单助手' : '送货助手';
     this.setData({ turns, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
       deliverySummary, draftSummary: draftInfo, navTitle, choices, memoryNames, priceHints, adoptableCount,
@@ -771,7 +775,7 @@ Page({
   },
 
   copyTurnText(event: WechatMiniprogram.TouchEvent): void {
-    const id = String(event.currentTarget.dataset.turn ?? '');
+    const id = dataText(event, 'turn');
     const text = (this.data.turns.find(turn => turn.id === id)?.text ?? '').trim();
     if (!text || this.data.busy) return;
     const apply = () => {
@@ -834,15 +838,15 @@ Page({
   },
 
   chooseCustomer(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    const draftCustomerId = String(event.currentTarget.dataset.customer ?? '');
-    const customerId = String(event.currentTarget.dataset.party ?? '');
+    const draftCustomerId = dataText(event, 'customer');
+    const customerId = dataText(event, 'party');
     const choice = this.data.choices.find(item => item.draftCustomerId === draftCustomerId);
     if (!choice || !customerId) return;
     return this.choose({ draftCustomerId, choice: 'existing', customerId, remember: choice.remember });
   },
 
   pickCustomer(event: WechatMiniprogram.PickerChange): Promise<void> | undefined {
-    const draftCustomerId = String(event.currentTarget.dataset.customer ?? '');
+    const draftCustomerId = dataText(event, 'customer');
     const choice = this.data.choices.find(item => item.draftCustomerId === draftCustomerId);
     const customer = this.memory?.customers[Number(event.detail.value)];
     if (!choice || !customer) return;
@@ -850,7 +854,7 @@ Page({
   },
 
   newCustomer(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    const draftCustomerId = String(event.currentTarget.dataset.customer ?? '');
+    const draftCustomerId = dataText(event, 'customer');
     if (!this.data.choices.some(item => item.draftCustomerId === draftCustomerId)) return;
     return this.choose({ draftCustomerId, choice: 'new' });
   },
@@ -867,7 +871,7 @@ Page({
   },
 
   toggleRemember(event: WechatMiniprogram.TouchEvent) {
-    const draftCustomerId = String(event.currentTarget.dataset.customer ?? '');
+    const draftCustomerId = dataText(event, 'customer');
     if (!draftCustomerId) return;
     this.setData({ rememberOff: { ...this.data.rememberOff, [draftCustomerId]: !this.data.rememberOff[draftCustomerId] } });
     this.render();
@@ -943,7 +947,7 @@ Page({
   openLinkPartySheet(event: WechatMiniprogram.TouchEvent): void {
     if (this.data.confirmed || this.data.busy || this.data.polling) return;
     this.collapseSwipe();
-    const id = String(event.currentTarget.dataset.customer ?? '');
+    const id = dataText(event, 'customer');
     const customer = this.draft?.customers.find(entry => entry.id === id);
     if (!customer || typeof customer.partyId === 'string' || !customer.customer.trim()) return;
     const allCustomers = this.data.memoryCustomers;
@@ -976,7 +980,7 @@ Page({
 
   selectLinkParty(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
     const sheet = this.data.linkPartySheet;
-    const customerId = String(event.currentTarget.dataset.party ?? '');
+    const customerId = dataText(event, 'party');
     if (!sheet || !customerId) return;
     return this.applyLinkParty(sheet.draftCustomerId, customerId, sheet.remember);
   },
@@ -1007,7 +1011,7 @@ Page({
 
   openCustomerSheet(event: WechatMiniprogram.TouchEvent): void {
     if (this.data.confirmed || this.data.busy || this.data.polling) return;
-    const id = String(event.currentTarget.dataset.customer ?? '');
+    const id = dataText(event, 'customer');
     const customer = this.draft?.customers.find(entry => entry.id === id);
     if (!customer) return;
     this.showCustomerSheet({ id, label: customer.customer.trim() || '未命名客户',
@@ -1066,7 +1070,7 @@ Page({
   },
 
   openPriceEditSheet(event: WechatMiniprogram.TouchEvent): void {
-    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const lineId = dataText(event, 'line');
     if (!lineId || !this.draft || this.data.confirmed || this.data.busy || this.data.polling) return;
     const found = this.findDraftLine(lineId);
     if (!found) return;
@@ -1169,7 +1173,7 @@ Page({
   },
 
   saveDrawerRowToCatalog(event: WechatMiniprogram.TouchEvent) {
-    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const lineId = dataText(event, 'line');
     const index = this.data.priceDrawerRows.findIndex(entry => entry.lineId === lineId);
     const row = index >= 0 ? this.data.priceDrawerRows[index] : null;
     if (!row || !row.canSaveToCatalog || this.data.busy) return;
@@ -1268,8 +1272,8 @@ Page({
   },
 
   async pickQuickCustomer(event: WechatMiniprogram.TouchEvent): Promise<void> {
-    const draftCustomerId = String(event.currentTarget.dataset.customer ?? '');
-    const customerId = String(event.currentTarget.dataset.party ?? '');
+    const draftCustomerId = dataText(event, 'customer');
+    const customerId = dataText(event, 'party');
     if (!draftCustomerId || !customerId) return;
     const name = this.memory?.customers.find(customer => customer.id === customerId)?.name
       ?? this.data.quickCustomers.find(customer => customer.id === customerId)?.name ?? '';
@@ -1278,7 +1282,7 @@ Page({
   },
 
   async pickCustomerForUnnamed(event: WechatMiniprogram.PickerChange): Promise<void> {
-    const draftCustomerId = String(event.currentTarget.dataset.customer ?? '');
+    const draftCustomerId = dataText(event, 'customer');
     const customer = this.memory?.customers[Number(event.detail.value)];
     if (!draftCustomerId || !customer) return;
     if (!(await this.confirmSimilarCustomer(draftCustomerId, customer.name))) return;
@@ -1471,7 +1475,7 @@ Page({
       this.collapseSwipe();
       return;
     }
-    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const lineId = dataText(event, 'line');
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
     if (index < 0) return;
     const rows = this.data.priceDrawerRows;
@@ -1543,32 +1547,26 @@ Page({
       priceDrawerFocusId: `pf-${next.lineId}` });
   },
 
+  toggleExpanded(field: 'expandedQuestions' | 'expandedChangeTurns' | 'expandedPictureTurns' | 'expandedReceiptTurns',
+    key: string): void {
+    const entries = this.data[field];
+    if (key) this.setData({ [field]: { ...entries, [key]: !entries[key] } });
+  },
+
   toggleQuestionExpand(event: WechatMiniprogram.TouchEvent): void {
-    const key = String(event.currentTarget.dataset.key ?? '');
-    if (!key) return;
-    const expandedQuestions = { ...this.data.expandedQuestions, [key]: !this.data.expandedQuestions[key] };
-    this.setData({ expandedQuestions });
+    this.toggleExpanded('expandedQuestions', dataText(event, 'key'));
   },
 
   toggleTurnChanges(event: WechatMiniprogram.TouchEvent): void {
-    const turnId = String(event.currentTarget.dataset.turn ?? '');
-    if (!turnId) return;
-    this.setData({ expandedChangeTurns: { ...this.data.expandedChangeTurns,
-      [turnId]: !this.data.expandedChangeTurns[turnId] } });
+    this.toggleExpanded('expandedChangeTurns', dataText(event, 'turn'));
   },
 
   toggleTurnPictures(event: WechatMiniprogram.TouchEvent): void {
-    const turnId = String(event.currentTarget.dataset.turn ?? '');
-    if (!turnId) return;
-    this.setData({ expandedPictureTurns: { ...this.data.expandedPictureTurns,
-      [turnId]: !this.data.expandedPictureTurns[turnId] } });
+    this.toggleExpanded('expandedPictureTurns', dataText(event, 'turn'));
   },
 
   toggleTurnReceipt(event: WechatMiniprogram.TouchEvent): void {
-    const turnId = String(event.currentTarget.dataset.turn ?? '');
-    if (!turnId) return;
-    this.setData({ expandedReceiptTurns: { ...this.data.expandedReceiptTurns,
-      [turnId]: !this.data.expandedReceiptTurns[turnId] } });
+    this.toggleExpanded('expandedReceiptTurns', dataText(event, 'turn'));
   },
 
   findDraftLine(lineId: string) {
@@ -1580,7 +1578,7 @@ Page({
   },
 
   batchSetMissingUnit(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    const unit = String(event.currentTarget.dataset.unit ?? '').trim();
+    const unit = dataText(event, 'unit').trim();
     const draft = this.draft;
     if (!unit || !draft || this.data.confirmed || this.data.busy || this.data.polling) return;
     const missing = draft.customers.flatMap(customer => customer.items)
@@ -1645,7 +1643,7 @@ Page({
   },
 
   openOrderSheetToLine(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const lineId = dataText(event, 'line');
     const tab = event.currentTarget.dataset.tab === 'pending' ? 'pending' : 'all';
     if (!lineId || !this.draft || this.data.confirmed || this.data.busy || this.data.polling) return;
     if (tab === 'pending') {
@@ -1663,7 +1661,7 @@ Page({
       this.collapseSwipe();
       return;
     }
-    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const lineId = dataText(event, 'line');
     const found = lineId ? this.findDraftLine(lineId) : null;
     if (!found || this.data.confirmed || this.data.busy || this.data.polling) return;
     this.showLineEditSheet(found.customer, found.line, this.data.orderSheetTab === 'all');
@@ -1690,14 +1688,14 @@ Page({
   },
 
   editLineField(event: WechatMiniprogram.Input) {
-    const field = String(event.currentTarget.dataset.field ?? '');
+    const field = dataText(event, 'field');
     if (field !== 'quantity' && field !== 'unit' && field !== 'specification') return;
     this.updateLineEditValues({ [field]: String(event.detail.value ?? '') });
   },
 
   clearLineField(event: WechatMiniprogram.TouchEvent): void {
     if (this.data.busy || !this.data.lineEditSheet) return;
-    const field = String(event.currentTarget.dataset.field ?? '');
+    const field = dataText(event, 'field');
     if (field !== 'quantity' && field !== 'unit' && field !== 'specification') return;
     this.updateLineEditValues({ [field]: '' });
   },
@@ -1719,7 +1717,7 @@ Page({
   },
 
   pickCommonUnit(event: WechatMiniprogram.TouchEvent) {
-    const unit = String(event.currentTarget.dataset.unit ?? '').trim();
+    const unit = dataText(event, 'unit').trim();
     if (!unit || !this.data.lineEditSheet || this.data.busy) return;
     this.updateLineEditValues({ unit });
   },
@@ -1863,14 +1861,14 @@ Page({
   },
 
   locatePendingLine(event: WechatMiniprogram.TouchEvent): void {
-    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const lineId = dataText(event, 'line');
     const found = lineId ? this.findDraftLine(lineId) : null;
     if (!found || this.data.confirmed || this.data.busy || this.data.polling) return;
     this.openBookAt('all', found.customer.id, `dl-${lineId}`);
   },
 
   locatePendingCustomer(event: WechatMiniprogram.TouchEvent): void {
-    const customerId = String(event.currentTarget.dataset.customer ?? '');
+    const customerId = dataText(event, 'customer');
     const customer = this.draft?.customers.find(entry => entry.id === customerId);
     if (!customer || this.data.confirmed || this.data.busy || this.data.polling) return;
     this.openBookAt('all', customerId, `sc-${customerId}`);
@@ -1908,7 +1906,7 @@ Page({
   },
 
   jumpToSheetCustomer(event: WechatMiniprogram.TouchEvent): void {
-    const customerId = String(event.currentTarget.dataset.customer ?? '');
+    const customerId = dataText(event, 'customer');
     if (!customerId) return;
     const focus = `sc-${customerId}`;
     const repeat = this.data.orderSheetFocusId === focus;
@@ -2042,7 +2040,7 @@ Page({
 
   onLineTouchStart(event: WechatMiniprogram.TouchEvent) {
     const touch = event.touches?.[0];
-    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const lineId = dataText(event, 'line');
     if (!touch || !lineId) return;
     if (this.data.swipedLineId && this.data.swipedLineId !== lineId) this.setData({ swipedLineId: '' });
     this.lineTouch = { lineId, x: touch.clientX, y: touch.clientY };
@@ -2064,8 +2062,8 @@ Page({
   },
 
   deleteDraftLine(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    const lineId = String(event.currentTarget.dataset.line ?? '');
-    const customerId = String(event.currentTarget.dataset.customer ?? '');
+    const lineId = dataText(event, 'line');
+    const customerId = dataText(event, 'customer');
     const draft = this.draft;
     if (!lineId || !draft || this.data.busy || this.data.polling) return;
     const customer = draft.customers.find(entry => entry.id === customerId && entry.items.some(item => item.id === lineId))
@@ -2209,8 +2207,8 @@ Page({
       this.collapseSwipe();
       return;
     }
-    const lineId = String(event.currentTarget.dataset.line ?? '');
-    const value = String(event.currentTarget.dataset.value ?? '');
+    const lineId = dataText(event, 'line');
+    const value = dataText(event, 'value');
     if (!value) return;
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
     if (index < 0) return;
@@ -2237,7 +2235,7 @@ Page({
       this.collapseSwipe();
       return;
     }
-    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const lineId = dataText(event, 'line');
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
     if (index < 0) return;
     const open = !this.data.priceDrawerRows[index].showSpec;
@@ -2253,16 +2251,16 @@ Page({
   },
 
   editPriceDrawerField(event: WechatMiniprogram.Input) {
-    const lineId = String(event.currentTarget.dataset.line ?? '');
-    const field = String(event.currentTarget.dataset.field ?? '');
+    const lineId = dataText(event, 'line');
+    const field = dataText(event, 'field');
     if (field !== 'quantity' && field !== 'unit' && field !== 'specification') return;
     this.setPriceDrawerFieldValue(lineId, field, String(event.detail.value ?? ''));
   },
 
   clearPriceDrawerField(event: WechatMiniprogram.TouchEvent): void {
     if (this.data.busy) return;
-    const lineId = String(event.currentTarget.dataset.line ?? '');
-    const field = String(event.currentTarget.dataset.field ?? '');
+    const lineId = dataText(event, 'line');
+    const field = dataText(event, 'field');
     if (field !== 'quantity' && field !== 'unit' && field !== 'specification') return;
     this.setPriceDrawerFieldValue(lineId, field, '');
   },
@@ -2305,7 +2303,7 @@ Page({
   },
 
   toggleRowVoicePrice(event: WechatMiniprogram.TouchEvent) {
-    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const lineId = dataText(event, 'line');
     if (!lineId || !this.draft || this.data.busy || this.data.polling) return;
     if (this.data.drawerVoicePhase) {
       this.collapseSwipe();
@@ -2722,14 +2720,14 @@ Page({
   },
 
   chooseCatalogVariant(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    const lineId = String(event.currentTarget.dataset.line ?? '');
-    const variantId = String(event.currentTarget.dataset.variant ?? '');
+    const lineId = dataText(event, 'line');
+    const variantId = dataText(event, 'variant');
     if (!variantId) return;
     return this.catalogChoice(lineId, { choice: 'variant', variantId });
   },
 
   keepExternalCatalog(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    return this.catalogChoice(String(event.currentTarget.dataset.line ?? ''), { choice: 'external' });
+    return this.catalogChoice(dataText(event, 'line'), { choice: 'external' });
   },
 
   catalogChoice(lineId: string, selection: { choice: 'variant'; variantId: string } | { choice: 'external' }):
@@ -2831,7 +2829,7 @@ Page({
   },
 
   undo(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    const id = String(event.currentTarget.dataset.id ?? '');
+    const id = dataText(event, 'id');
     const draft = this.draft;
     const turn = this.data.turns.find(item => item.id === id);
     if (!id || !turn?.canUndo || !draft || !agentSession.token ||
@@ -2900,7 +2898,7 @@ Page({
   },
 
   confirm(event: WechatMiniprogram.TouchEvent) {
-    const previewId = String(event.currentTarget.dataset.id ?? '');
+    const previewId = dataText(event, 'id');
     const turn = this.data.turns.find(turn => turn.preview?.id === previewId && turn.preview.active);
     if (this.data.polling || !turn) return;
     this.card('confirm');
@@ -3101,7 +3099,7 @@ Page({
   },
 
   retryUploadItem(event: WechatMiniprogram.TouchEvent) {
-    const localId = String(event.currentTarget.dataset.local ?? '');
+    const localId = dataText(event, 'local');
     const item = this.data.uploadQueue.find(entry => entry.localId === localId);
     if (!item || item.status !== 'failed' || this.data.busy) return;
     this.updateQueueItem(localId, { status: 'uploading', progress: 0, error: '' });
@@ -3110,7 +3108,7 @@ Page({
 
   removeUploadItem(event: WechatMiniprogram.TouchEvent) {
     if (this.data.busy) return;
-    const localId = String(event.currentTarget.dataset.local ?? '');
+    const localId = dataText(event, 'local');
     const item = this.data.uploadQueue.find(entry => entry.localId === localId);
     if (!item) return;
     this.removeQueueItem(localId);
@@ -3145,7 +3143,7 @@ Page({
   },
 
   onThumbError(event: WechatMiniprogram.CustomEvent): void {
-    const id = String(event.currentTarget.dataset.id ?? '');
+    const id = dataText(event, 'id');
     if (!id) return;
     if (this.thumbErrorRetried.has(id)) return;
     this.thumbErrorRetried.add(id);
@@ -3224,7 +3222,7 @@ Page({
 
   previewCustomerOrigin(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
     this.collapseSwipe();
-    const customerId = String(event.currentTarget.dataset.customer ?? '');
+    const customerId = dataText(event, 'customer');
     if (!customerId) return;
     const customer = this.data.draftSummary?.customers.find(entry => entry.id === customerId)
       ?? this.draft?.customers.find(entry => entry.id === customerId);
@@ -3385,7 +3383,7 @@ Page({
 
   fillSamplePrompt(event: WechatMiniprogram.TouchEvent) {
     if (this.data.busy || this.data.confirmed) return;
-    const sample = String(event.currentTarget.dataset.sample ?? '').replace(/[“”"]/g, '').trim();
+    const sample = dataText(event, 'sample').replace(/[“”"]/g, '').trim();
     if (!sample) return;
     this.voiceMeta = null;
     this.setData({ text: sample, inputMode: 'text', focusInput: true, voiceCorrectionHint: '' });

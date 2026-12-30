@@ -9872,3 +9872,172 @@ test('P0-1/P0-2: manual edits drop the round line but keep the current trip repo
   assert.equal(requests.some(request => request.path === '/trips/preview'), false, '普通页签切换不触发预览');
   assert.equal(requests.some(request => request.path === '/trips/confirm'), false);
 });
+
+test('P0 #3: manual price save expires the receipt action but preserves count-only misses until a trip reset', async t => {
+  const draft = order();
+  const { page, event, requests, handle, setDraft, setTurns } = setup(t, draft);
+  const customer = draft.customers[0], item = customer.items[0];
+  const source = { id: 'old', text: '', materialIds: [], revision: 0, status: 'completed',
+    events: [event('end', { revision: draft.revision, status: 'completed', text: '整理好了', roundReceipt: {
+      customerCount: 1, sourceHeader: '图 2 张', failedImageCount: 1,
+      items: [{ customerId: customer.id, customer: customer.customer, added: 1 }],
+    } })] };
+  setTurns([source]);
+  handle(req => {
+    if (req.path === '/agent/customer-price') {
+      const edited = structuredClone(draft);
+      edited.revision++;
+      edited.customers[0].items[0].price = '90';
+      setDraft(edited);
+      req.ok({ revision: edited.revision });
+    } else if (req.path === `/drafts/${draft.id}/clear`) {
+      setDraft(emptyTrip(() => 'next'));
+      setTurns([]);
+      req.ok({});
+    } else return false;
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  const before = page.data.draftSummary.queue;
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openPriceEditSheet(tap({ line: item.id, customer: customer.id }));
+  page.togglePriceModalCreateAndRemember();
+  page.editPriceModalInput({ detail: { value: '90' } });
+  await page.savePriceEditSheet();
+  assert.equal(requests.find(req => req.path === '/agent/customer-price').data.unitPriceCents, 9000);
+  const { queue, pendingItems, reportTurnId, stageText } = page.data.draftSummary;
+  assert.equal(queue.revision, before.revision + 1);
+  assert.equal(queue.round, null);
+  assert.equal(reportTurnId, source.id);
+  assert.deepEqual([queue.failedImageCount, queue.primary.stage, queue.priceCount], [1, 1, 0]);
+  assert.match(stageText, /1 张未识别/);
+  assert.equal(pendingItems[0].materialId, '');
+  assert.match(pendingItems[0].detail, /重传|重发/);
+  await page.openOrderSheet(tap({ draftId: draft.id, revision: before.revision, action: before.primary.action }));
+  assert.equal(page.data.orderSheetTab, 'all', '旧入口不可重开待办');
+  await page.clearCurrentTrip();
+  assert.equal(page.data.draftSummary.queue.draftId, 'next');
+  assert.equal(page.data.draftSummary.queue.primary, null);
+  assert.deepEqual(page.data.draftSummary.pendingItems, []);
+  assert.deepEqual(page.data.pendingQuestions, []);
+  assert.equal(requests.some(req => req.path.startsWith('/trips/')), false);
+});
+
+test('P0 #4: attaching the failed material and polling its successful retry opens the two missing prices', async t => {
+  const draft = order();
+  draft.customers[0].items[0].price = null;
+  const { page, event, requests, handle, setDraft, setTurns } = setup(t, draft);
+  const reminder = { customer: '', options: [], text: '第 2 张图暂未识别成功，已保留在底部缩略图，可点选后重发。' };
+  const first = { id: 'photos', text: '', materialIds: ['ok', 'retry'], revision: 0, status: 'completed',
+    events: [event('step', { id: 'image-0', state: 'done' }), event('step', { id: 'image-1', state: 'failed' }),
+      event('questions', { questions: [reminder] }),
+      event('end', { status: 'completed', revision: 1, text: '一张未识别', roundReceipt: { customerCount: 1,
+        sourceHeader: '图 2 张', failedImageCount: 1, items: [{ customerId: draft.customers[0].id, added: 1 }] } })] };
+  const second = { id: 'resent', text: '', materialIds: ['retry'], revision: 1, status: 'completed',
+    events: [event('step', { id: 'image-0', state: 'done' }), event('questions', { questions: [reminder] }),
+      event('end', { status: 'completed', text: '订单本已更新。', revision: 2 })] };
+  setTurns([first]);
+  let success = false;
+  handle(req => {
+    if (req.path === '/materials') {
+      req.ok({ materials: [{ id: 'retry', draftId: draft.id, name: '第二张', status: 'ready', organized: success }] });
+    } else if (req.path === '/agent/turns') req.ok({ turnId: second.id }, 202);
+    else if (req.path === '/agent/turns/resent/events') {
+      success = true;
+      const next = structuredClone(draft);
+      next.revision = 2;
+      next.customers[0].items.push({ ...next.customers[0].items[0], id: 'another', product: '鱼饼' });
+      setDraft(next);
+      setTurns([first, second]);
+      req.ok({ status: second.status, events: second.events });
+    } else return false;
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  await until(() => page.data.readyImages.length === 1);
+  const failed = page.data.draftSummary.pendingItems[0];
+  assert.equal(failed.materialId, 'retry');
+  page.attachReady(tap({ id: failed.materialId }));
+  await page.send();
+  assert.deepEqual(requests.find(req => req.path === '/agent/turns').data.materialIds, ['retry']);
+  assert.equal(page.data.draftSummary.queue.failedImageCount, 1, '提交尚未完成，不能提前销账');
+  await page.poll();
+  const q = page.data.draftSummary.queue;
+  assert.deepEqual([q.failedImageCount, q.blockerCount, q.priceCount, q.primary.stage], [0, 0, 2, 2]);
+  assert.deepEqual(page.data.turns[1].questions, []);
+  assert.deepEqual(page.data.pendingQuestions, []);
+  assert.deepEqual(page.data.readyImages, []);
+  assert.equal(page.data.turns[0].roundReceipt.failedImageCount, 1);
+  page.openOrderSheet(tap({ action: q.primary.action, draftId: q.draftId, revision: q.revision }));
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.deepEqual(page.data.priceDrawerRows.map(row => row.lineId), [draft.customers[0].items[0].id, 'another']);
+  assert.equal(requests.some(req => req.path.startsWith('/trips/')), false);
+});
+
+test('P0 #5: a real image conflict has one action path while a separate customer-name choice still submits', async t => {
+  const draft = order();
+  const { page, event, requests, handle, setDraft, setTurns } = setup(t, order());
+  const shop = draft.customers[0], item = shop.items[0];
+  Object.assign(item, { product: '鱼饼', quantity: '1', unit: '袋' });
+  shop.pendingConflicts = [{ id: 'cf', lineId: item.id, product: item.product, brand: '', specification: '',
+    existingQuantity: '1', existingUnit: '袋', quantity: '3', unit: '袋' }];
+  const conflict = { customer: shop.customer, text: '「老王 · 鱼饼」订单本里已有 1 袋，新图是 3 袋，要怎么处理？',
+    options: ['改成 3 袋', '加上 3 袋', '保留原明细'] };
+  const choice = { customer: '', text: '请确认客户名称，是南街店还是北街店？', options: ['南街店', '北街店'] };
+  setDraft(draft);
+  setTurns([{ id: 'ask', status: 'completed', materialIds: ['photo'], text: '', revision: 0, events: [
+    event('questions', { questions: [conflict, choice] }), event('end', { status: 'completed', revision: 1, text: '' })] }]);
+  handle(req => {
+    if (req.path !== '/agent/turns') return false;
+    req.ok({ turnId: 'answer' }, 202);
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  const { pendingConflicts, queue } = page.data.draftSummary;
+  assert.deepEqual(pendingConflicts.map(c => [c.id, c.draftCustomerId, c.lineId]), [['cf', shop.id, item.id]]);
+  assert.deepEqual(queue.questions, [choice]);
+  assert.deepEqual(page.data.pendingQuestions.map(q => q.options), [choice.options]);
+  assert.ok(!page.data.pendingQuestions[0].missingCustomer);
+  assert.equal(page.answer(tap({ turn: 'ask', option: '改成 3 袋' })), undefined);
+  assert.equal(requests.some(req => req.path === '/agent/turns'), false, '不允许旧按钮走模型回合');
+  await page.answer(tap({ turn: 'ask', option: '南街店' }));
+  assert.deepEqual(requests.find(req => req.path === '/agent/turns').data.direct,
+    { intent: 'draft', turnId: 'ask', answer: '南街店' });
+});
+
+test('P0 #8: a saved empty row is visible and deleting just that ID allows preview without confirmation', async t => {
+  const draft = order();
+  const { page, card, requests, handle, setDraft } = setup(t, draft);
+  const extra = { ...emptyTrip(() => 'blank').customers[0].items[0], price: null };
+  const mixed = structuredClone(draft);
+  mixed.customers[0].items.push(extra);
+  setDraft(mixed);
+  handle(req => {
+    if (req.path === `/drafts/${draft.id}` && req.method === 'PUT') {
+      const next = { ...draft, revision: 2, customers: req.data.customers };
+      setDraft(next);
+      req.ok({ draft: next });
+    } else if (req.path === '/trips/preview') req.ok({ preview: { ...card, revision: 2 } });
+    else return false;
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  const { queue, pendingItems, customers } = page.data.draftSummary;
+  assert.equal(queue.primary.stage, 1);
+  assert.equal(customers[0].lines[1].productMissing, true);
+  assert.equal(pendingItems[0].lineId, extra.id);
+  page.openOrderSheet(tap({ draftId: queue.draftId, revision: queue.revision, action: queue.primary.action }));
+  page.locatePendingLine(tap({ line: extra.id }));
+  assert.equal(page.data.orderSheetFocusId, 'dl-blank');
+  await page.deleteDraftLine(tap({ customer: pendingItems[0].draftCustomerId, line: extra.id }));
+  assert.deepEqual(requests.find(req => req.method === 'PUT').data.customers, draft.customers);
+  assert.equal(page.data.draftSummary.queue.primary.stage, 3);
+  assert.equal(requests.some(req => req.path.startsWith('/trips/')), false);
+  await page.previewInSheet();
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.deepEqual(requests.filter(req => req.path.startsWith('/trips/')).map(req => req.path), ['/trips/preview']);
+});

@@ -214,3 +214,111 @@ test('P0: missing targets never create actionable links, live catalog warnings u
   assert.deepEqual(kinds(buildPendingQueue(input, false, [], hints)), ['stock']);
   assert.deepEqual(kinds(buildPendingQueue(input, false, [], { ...hints, revision: 6 })), []);
 });
+
+const retryReminder = numbers => ({ customer: '', options: [],
+  text: `第 ${numbers} 张图暂未识别成功，已保留在底部缩略图，可点选后重发。` });
+const asks = (...questions) => event('questions', { questions });
+
+test('P0 #3: count-only and partially identified misses survive a manual edit without borrowing an image ID', () => {
+  const input = draft(shop('A', [line('a')]));
+  for (const known of [false, true]) {
+    const count = known ? 2 : 1;
+    const source = turn(known ? [step(1, 'failed')] : [], {
+      customerCount: 1, sourceHeader: '图 3 张', items: [{ customerId: 'A', added: 1 }], failedImageCount: count,
+    }, { materialIds: ['one', 'two', 'three'] });
+    const edited = { ...input, revision: 8 };
+    const summary = draftSummary(edited, [source], null, new Set());
+    assert.equal(summary.queue.round, null, 'expired actions stay expired');
+    assert.equal(summary.reportTurnId, source.id);
+    assert.equal(summary.queue.failedImageCount, count);
+    assert.equal(summary.queue.primary.stage, 1);
+    assert.deepEqual(summary.pendingItems.map(p => p.materialId), known ? ['two', ''] : ['']);
+    assert.match(summary.pendingItems.at(-1).detail, /重传|重发/);
+    assert.ok(summary.queue.blockers.every(b => b.turnId === source.id));
+    const rejected = turn([step(0, 'needs_input')], null, { id: 'invalid', materialIds: ['rejected'] });
+    assert.equal(buildPendingQueue(edited, false, [source, rejected]).failedImageCount, count);
+    if (known) {
+      const retry = turn([step(0, 'done')], { failedImageCount: 0 }, { id: 'retry', materialIds: ['two'] });
+      const after = buildPendingQueue(edited, false, [source, retry]);
+      assert.deepEqual(after.blockers.map(b => [b.materialId, b.turnId]), [['', source.id]],
+        '重发已知材料不能替另一张没有材料 ID 的图销账');
+    }
+    assert.equal(buildPendingQueue(edited, false, [source, turn([], null, { id: 'text' })]).failedImageCount, count);
+    assert.equal(buildPendingQueue(edited, false, [{ ...source, events: [...source.events, event('undo', {})] }]).failedImageCount, 0);
+    assert.equal(buildPendingQueue({ ...input, id: 'next' }, false, []).failedImageCount, 0);
+  }
+});
+
+test('P0 #4: carried reminder follows the original failed material IDs through partial and complete retries', () => {
+  const input = draft(shop('A', [line('x', { price: null }), line('y', { price: null })]));
+  const reminder = retryReminder('2、3');
+  const source = turn([step(2, 'failed'), step(1, 'done'), step(1, 'failed'), asks(reminder)],
+    { failedImageCount: 2 }, { materialIds: ['a', 'b', 'c'] });
+  const retry = (id, ...other) => turn([step(0, 'done'), asks(reminder, ...other)], null, { id, materialIds: [id] });
+  const partial = [source, retry('b')];
+  const q = buildPendingQueue(input, false, partial);
+  assert.deepEqual(q.blockers.map(b => b.materialId), ['c']);
+  assert.equal(q.primary.stage, 1);
+  assert.deepEqual(q.questions, [], 'only the unresolved image card remains, no instruction to resend both');
+  const unrelated = buildPendingQueue(input, false, [...partial, retry('other')]);
+  assert.deepEqual(unrelated.blockers.map(b => b.materialId), ['c']);
+  const ok = buildPendingQueue(input, false, [...partial, retry('c')]);
+  assert.deepEqual([ok.failedImageCount, ok.blockerCount, ok.priceCount, ok.primary.stage], [0, 0, 2, 2]);
+  assert.deepEqual(ok.questions, []);
+  const independent = { text: '第 2 张图客户名称有误，请确认是哪家？', customer: '', options: ['南街', '北街'] };
+  const sameWords = { ...reminder, options: ['保留'] };
+  const wrongId = { ...reminder, materialId: 'other' };
+  const more = buildPendingQueue(input, false, [...partial, retry('c', independent, sameWords, wrongId)]);
+  assert.deepEqual(more.questions, [independent, sameWords, wrongId]);
+  assert.deepEqual(kinds(more), ['question']);
+  assert.deepEqual(buildPendingQueue(input, false, [retry('b')]).questions, [reminder],
+    'a matching string without a recorded source failure is not proof of resolution');
+});
+
+test('P0 #5: only explicitly linked conflicts or exact legacy image actions fold into their cards', () => {
+  const conflict = { id: 'conflict', lineId: 'x', product: '水饺', brand: '', specification: '',
+    existingQuantity: '2', existingUnit: '箱', quantity: '3', unit: '箱' };
+  const input = draft(shop('A', [line('x')], { pendingConflicts: [conflict] }));
+  const legacy = { customer: 'A', text: '「A · 水饺」订单本里已有 2 箱，新图是 3 箱，要怎么处理？',
+    options: ['改成 3 箱', '加上 3 箱', '保留原明细'] };
+  const linked = { ...legacy, conflictId: conflict.id, text: '新的文案' };
+  const others = [{ ...linked, conflictId: 'wrong' }, { ...linked, draftCustomerId: 'B' },
+    { ...legacy, options: ['换货'] }, { ...legacy, text: '另一笔 3 箱怎么处理？' },
+    { customer: '', text: '请确认客户名称，是南街店还是北街店？', options: ['南街店', '北街店'] },
+    { customer: '', text: '客户名称印错了，应该怎么写？', options: [] }];
+  const pair = { ...legacy, text: '水饺数量有变化', draftCustomerId: 'A', lineId: 'x' };
+  const prefixed = { ...legacy, options: ['水饺 改成 3 箱', '水饺 加上 3 箱', '保留「水饺」原明细'] };
+  others.push({ ...pair, lineId: 'y' }, { ...pair, options: ['确定', '取消'] });
+  const q = buildPendingQueue(input, false, [turn([asks(legacy, linked, pair, prefixed, ...others)])]);
+  assert.deepEqual(kinds(q), ['conflict']);
+  assert.deepEqual(q.questions, others);
+  const askName = { customer: '第 1 位客户', text: '请填写客户名称', options: [] };
+  const named = draft(shop('A', [line('x')]));
+  assert.deepEqual(buildPendingQueue(named, false, [turn([asks(legacy, askName)])]).questions, [legacy, askName]);
+});
+
+test('P0 #8: only an entirely empty trip omits placeholders, saved blank lines stay addressable until fixed', () => {
+  const empty = emptyTrip(() => 'empty');
+  const initial = draftSummary(empty, [], null, new Set());
+  assert.deepEqual([initial.queue.primary, initial.queue.lineCount, initial.customers.length], [null, 0, 0]);
+  const blank = { ...empty.customers[0].items[0], id: 'extra', price: null };
+  const input = draft(shop('A', [line('a'), blank]));
+  assert.throws(() => previewTrip(input, true), /第 2 条：请填写货品/);
+  const summary = draftSummary(input, [], null, new Set());
+  assert.deepEqual(kinds(summary.queue), ['product']);
+  assert.deepEqual([summary.queue.primary.stage, summary.queue.lineCount, summary.queue.priceCount], [1, 2, 0]);
+  assert.equal(summary.queue.knownTotalCents, 220);
+  assert.equal(summary.pendingItems[0].lineId, blank.id);
+  assert.equal(summary.pendingItems[0].draftCustomerId, 'A');
+  assert.equal(summary.customers[0].lines[1].id, blank.id);
+  assert.equal(summary.customers[0].pendingCount, 0);
+  assert.doesNotMatch(summary.customers[0].lines[1].price, /¥0/);
+  assert.deepEqual(kinds(buildPendingQueue(draft(shop('A', [blank])), false)), ['product']);
+  assert.deepEqual(kinds(buildPendingQueue(draft(shop('A', [line('a')]), empty.customers[0]), false)), ['name', 'product']);
+  for (const items of [[line('a')], [line('a'), line(blank.id)]]) {
+    const next = draft(shop('A', items));
+    const q = buildPendingQueue(next, false);
+    assert.equal(q.primary.stage, 3);
+    assert.equal(q.knownTotalCents, previewTrip(next, true).totalCents);
+  }
+});

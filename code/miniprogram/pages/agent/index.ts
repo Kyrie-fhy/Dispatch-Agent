@@ -22,6 +22,7 @@ import { errorMessage, catalogHintText, catalogReferencePrices, lineMetaLabel, l
 import { buildTodoChecklist, catalogCandidateView, customerItemsSummary, deliverySummaryView, draftSummary,
   findSimilarDraftCustomer, lineEditFlags, priceHintView, sameName, samePriceValue, view,
   type CatalogCandidateView, type CatalogPrice, type PriceHint, type TodoGroup } from './view-model';
+import { buildPendingQueue } from './pending-queue';
 import { createOverlayController, createTimerRegistry, DRAWER_HIGHLIGHT_MS, NON_POLL_TIMER_KEYS,
   POLL_INTERVAL_MS, TEMP_NOTICE_MS, UNDO_DELETE_MS,
   type AgentOverlayController, type TimerRegistry } from './overlay-state';
@@ -548,7 +549,8 @@ Page({
     const choices: ChoiceView[] = [];
     const memory = this.draft && this.memory && this.memory.draftId === this.draft.id &&
       this.memory.revision === this.draft.revision && !this.data.confirmed ? this.memory : null;
-    if (memory && this.draft) for (const item of memory.mentions) {
+    if (memory && this.draft) for (const item of memory.mentions || []) {
+      if (choices.some(c => c.draftCustomerId === item.draftCustomerId)) continue;
       const customer = this.draft.customers.find(entry => entry.id === item.draftCustomerId);
       if (!customer || customer.partyId !== undefined || !customer.customer.trim()) continue;
       const resolution = item.resolution;
@@ -562,11 +564,12 @@ Page({
           : resolution.status === 'ambiguous' ? '有几家同名，请选一家'
             : resolution.status === 'candidate_only' ? '像下面这几家' : '熟客里没有这个叫法' });
     }
-    const memoryNames = memory ? memory.customers.map(customer => customer.name) : [];
-    const memoryCustomers = memory ? memory.customers.map(customer => ({ id: customer.id, name: customer.name })) : [];
+    const memoryCustomers = (memory && memory.customers || []).map(({ id, name }) => ({ id, name }));
+    const memoryNames = memoryCustomers.map(customer => customer.name);
     const quickCustomers = memoryCustomers.slice(0, 8);
     const catalogChoices: CatalogChoiceView[] = [];
-    if (memory && this.draft) for (const choice of memory.catalogChoices ?? []) {
+    if (memory && this.draft) for (const choice of memory.catalogChoices || []) {
+      if (catalogChoices.some(c => c.draftCustomerId === choice.draftCustomerId && c.lineId === choice.lineId)) continue;
       const customer = this.draft.customers.find(entry => entry.id === choice.draftCustomerId);
       const line = customer?.items.find(entry => entry.id === choice.lineId);
       if (!customer || !line) continue;
@@ -578,7 +581,7 @@ Page({
     }
     const priceHints: Record<string, PriceHint> = {};
     let adoptableCount = 0;
-    if (memory) for (const suggestion of memory.prices) {
+    if (memory) for (const suggestion of memory.prices || []) {
       const hint = priceHintView(suggestion);
       if (!hint) continue;
       priceHints[hint.lineId] = hint;
@@ -592,12 +595,10 @@ Page({
     const candidateCustomerIds = new Set(choices.filter(choice => choice.candidates.length > 0)
       .map(choice => choice.draftCustomerId));
     const draftInfo = !this.data.confirmed && this.draft
-      ? draftSummary(this.draft, recent?.canAnswer ? recent.questions.length : 0, choices.length, catalogChoices.length,
-        memory?.catalogPrices ?? [], memoryCustomers.length, candidateCustomerIds) : null;
+      ? draftSummary(this.draft, this.turns, memory, candidateCustomerIds) : null;
     const expandedTodo = new Set(this.data.todoChecklist.filter(group => group.expanded)
       .map(group => group.key));
-    const todoChecklist = !this.data.confirmed && this.draft
-      ? buildTodoChecklist(this.draft, expandedTodo) : [];
+    const todoChecklist = draftInfo ? buildTodoChecklist(draftInfo, expandedTodo) : [];
     const todoTotalCount = todoChecklist.reduce((sum, group) => sum + group.count, 0);
     const todoTurnId = recent && recent.status !== 'running' && todoChecklist.length ? recent.id : '';
     const showPriceGuide = !this.data.priceGuideDismissed && Boolean(draftInfo &&
@@ -1362,7 +1363,7 @@ Page({
     return { lineId: line.id, draftCustomerId: customer.id,
       customerName, showCustomer: false,
       productName: lineNameOnly(line), quantity: line.quantity, unit: line.unit,
-      price: nullablePrice(line.price) ?? '',
+      price: typeof line.price === 'string' && validTextPrice(line.price.trim()) ? line.price.trim() : '',
       metaLabel: [lineMetaLabel(line), catalogHintText(line.priceHint, discontinued)].filter(Boolean).join(' · '),
       discontinued, refButtons: catalogReferencePrices(line.priceHint, line.referencePrices),
       showSpec: false, inputQuantity: line.quantity, inputUnit: line.unit, inputSpecification: line.specification,
@@ -1378,9 +1379,14 @@ Page({
 
   buildPriceRows(): PriceDrawerRow[] {
     const draft = this.draft;
-    if (!draft) return [];
+    if (!draft || this.data.confirmed) return [];
+    const cached = this.data.draftSummary?.queue;
+    const queue = cached && cached.draftId === draft.id && cached.revision === draft.revision
+      ? cached : buildPendingQueue(draft, false, this.turns, this.memory);
+    if (!queue) return [];
+    const pending = new Set(queue.prices.map(p => JSON.stringify([p.draftCustomerId, p.lineId])));
     const rows: PriceDrawerRow[] = draft.customers.flatMap(customer => customer.items
-      .filter(line => Boolean(line.product.trim()) && nullablePrice(line.price) === null)
+      .filter(line => pending.delete(JSON.stringify([customer.id, line.id])))
       .map(line => this.priceRow(customer, line)));
     const customerCount = new Set(rows.map(row => row.draftCustomerId)).size;
     return rows.map(row => ({ ...row, showCustomer: customerCount > 1 }));
@@ -1587,11 +1593,11 @@ Page({
 
   toggleTodoGroup(event: WechatMiniprogram.TouchEvent) {
     const key = String(event.currentTarget.dataset.key ?? '');
-    if (!this.draft || !key) return;
+    if (!this.data.draftSummary || !key) return;
     const expanded = new Set<string>(this.data.todoChecklist.filter(group => group.expanded).map(group => group.key));
     if (expanded.has(key)) expanded.delete(key);
     else expanded.add(key);
-    const todoChecklist = buildTodoChecklist(this.draft, expanded);
+    const todoChecklist = buildTodoChecklist(this.data.draftSummary, expanded);
     this.setData({ todoChecklist, todoTotalCount: todoChecklist.reduce((sum, group) => sum + group.count, 0) });
   },
 
@@ -1811,12 +1817,22 @@ Page({
     });
   },
 
-  openOrderSheet(event?: WechatMiniprogram.TouchEvent): void {
+  openOrderSheet(event?: WechatMiniprogram.TouchEvent, pricesOnly = false): Promise<void> | undefined {
     if (!this.draft || this.data.confirmed || this.data.busy || this.data.polling) return;
-    const tab = event?.currentTarget?.dataset?.tab === 'pending' ? 'pending' : 'all';
-    const lineId = String(event?.currentTarget?.dataset?.line ?? '');
+    const data = event?.currentTarget?.dataset || {};
+    const queue = this.data.draftSummary?.queue;
+    const primary = data.action && queue ? queue.primary : null;
+    if (data.action && (!queue || !primary || data.action !== primary.action || data.draftId !== this.draft.id ||
+      data.revision !== this.draft.revision || queue.revision !== data.revision || queue.draftId !== data.draftId)) return;
+    const tab = primary ? primary.tab : pricesOnly || data.tab === 'pending' ? 'pending' : 'all';
+    const lineId = String(data.line || '');
     const keepDirty = Boolean(this.data.orderSheetOpen && this.data.priceDrawerDirty);
     const rows = keepDirty ? this.data.priceDrawerRows : this.buildPriceRows();
+    if (pricesOnly && !rows.length) {
+      this.closeOrderSheet();
+      this.notify('当前没有待填价货品');
+      return;
+    }
     this.resetDrawerVoice();
     this.resetUndoDelete();
     this.lineTouch = null;
@@ -1829,29 +1845,11 @@ Page({
       priceDrawerFocusId: tab === 'pending' && lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '',
       ...this.quickPriceResetPatch(),
     });
+    if (primary && primary.stage === 3) return this.previewInSheet();
   },
 
   openPriceDrawer(event?: WechatMiniprogram.TouchEvent): void {
-    if (!this.draft || this.data.confirmed || this.data.busy || this.data.polling) return;
-    const rows = this.buildPriceRows();
-    if (!rows.length) {
-      this.closeOrderSheet();
-      this.notify('当前没有待填价货品');
-      return;
-    }
-    const lineId = String(event?.currentTarget.dataset.line ?? '');
-    this.resetDrawerVoice();
-    this.resetUndoDelete();
-    this.lineTouch = null;
-    this.overlays().openOrderSheet({
-      error: '', orderSheetTab: 'pending', orderSheetStep: 'list', sheetPreview: null,
-      priceDrawerOpen: true, priceDrawerRows: rows, priceDrawerDirty: false, priceDrawerError: '',
-      priceDrawerFilledCount: this.countFilledDrawerRows(rows), quickPriceActionLabel: '下一项',
-      editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '',
-      orderSheetFocusId: '', swipedLineId: '',
-      priceDrawerFocusId: lineId && rows.some(row => row.lineId === lineId) ? `pf-${lineId}` : '',
-      ...this.quickPriceResetPatch(),
-    });
+    this.openOrderSheet(event, true);
   },
 
   switchOrderSheetTab(event: WechatMiniprogram.TouchEvent): void {

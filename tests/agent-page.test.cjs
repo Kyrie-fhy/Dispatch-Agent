@@ -8860,3 +8860,67 @@ test('Agent undo ignores non-undoable states without opening modal or sending re
   assert.equal(modals.length, 0, '非可撤回态不得弹窗');
   assert.equal(requests.length, reqCountBefore, '非可撤回态不得发任何请求或埋点');
 });
+
+test('P0: current queue routes through the order book, rejects stale taps and previews without confirming', async t => {
+  const initial = order();
+  const { page, setDraft, setConfirmed, handle, requests } = setup(t, initial);
+  const edited = structuredClone(initial);
+  const item = edited.customers[0].items[0];
+  Object.assign(item, { quantity: '', unit: '', price: null });
+  setDraft(edited);
+  const action = () => {
+    const { draftId, revision, primary } = page.data.draftSummary.queue;
+    return tap({ draftId, revision, action: primary.action });
+  };
+  handle(req => {
+    if (req.path !== '/trips/preview') return false;
+    req.ok({ preview: { ...previewTrip(edited, true), previewId: 'only-preview', draftId: edited.id,
+      revision: edited.revision, choices: [null] } });
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.turns.length, 0);
+  const first = action();
+  await page.openOrderSheet(first);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.orderSheetStep, 'list');
+  assert.deepEqual(page.data.priceDrawerRows.map(r => r.lineId), [item.id]);
+  page.closeOrderSheet();
+
+  Object.assign(item, { quantity: '1', unit: '袋' });
+  edited.revision++;
+  await page.onShow();
+  await page.openOrderSheet(first);
+  assert.equal(page.data.orderSheetOpen, false);
+  await page.openOrderSheet(action());
+  assert.equal(page.data.draftSummary.queue.primary.stage, 2);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.priceDrawerRows[0].price, '');
+  page.editPriceDrawerPrice({ ...tap({ line: item.id }), detail: { value: '9.50' } });
+  await page.openOrderSheet(action());
+  assert.equal(page.data.priceDrawerRows[0].price, '9.50');
+  assert.equal(page.data.priceDrawerDirty, true);
+  page.closeOrderSheet();
+
+  item.price = '8.25';
+  edited.revision++;
+  await page.onShow();
+  const preview = action();
+  const data = preview.currentTarget.dataset;
+  for (const stale of [{ draftId: 'previous' }, { revision: edited.revision - 1 }, { action: 'openPending' }]) {
+    await page.openOrderSheet(tap({ ...data, ...stale }));
+  }
+  assert.equal(requests.some(r => r.path === '/trips/preview'), false);
+  await page.openOrderSheet(preview);
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(page.data.sheetPreview.id, 'only-preview');
+  assert.equal(page.data.sheetPreview.displayTotal, '¥8.25');
+  setConfirmed(true, 'only-preview');
+  await page.onShow();
+  assert.equal(page.data.draftSummary, null);
+  await page.openOrderSheet(preview);
+  assert.equal(page.data.orderSheetOpen, false);
+  assert.equal(requests.filter(r => r.path === '/trips/preview').length, 1);
+  assert.equal(requests.some(r => r.path === '/trips/confirm'), false);
+});

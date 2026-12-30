@@ -155,6 +155,25 @@ export function roundReceiptView(raw: unknown): RoundReceiptView | null {
   };
 }
 
+export function previewTotals<T extends { totalCents: number; items: readonly { amountCents: number | null }[] }>(
+  customers: readonly T[], totalCents: number,
+) {
+  const sum = (list: readonly T[], total: number) => {
+    const pendingPrices = list.reduce((n, customer) =>
+      n + customer.items.filter(line => line.amountCents === null).length, 0);
+    const allPending = pendingPrices > 0 && pendingPrices === list.reduce((n, customer) => n + customer.items.length, 0);
+    const amount = `¥${money(total)}`;
+    return {
+      pendingPrices, allPending, displayTotal: allPending ? '待填价' : amount,
+      totalTitle: allPending ? '本趟待填价' : pendingPrices ? '已算金额' : '本趟预览总金额',
+      totalLabel: allPending ? '待填价'
+        : pendingPrices ? `已算金额 ${amount} · 含 ${pendingPrices} 项待补价` : `整趟订单金额 ${amount}`,
+    };
+  };
+  return { ...sum(customers, totalCents),
+    customers: customers.map(customer => ({ ...customer, ...sum([customer], customer.totalCents) })) };
+}
+
 export function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boolean, latestPreview: boolean, confirmedPreviewId: string,
   delivery: DeliveryProgress | null, draft: TripDraft | null, thumbs: Record<string, string>, pending?: PendingQuestion[]) {
   let plan: PlanStep[] = [];
@@ -272,6 +291,7 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
     canRetry: last && (turn.status === 'failed' || turn.status === 'interrupted'),
     canUndo,
     preview: preview ? { ...tripView(preview), id: preview.previewId,
+      totalLabel: previewTotals(preview.customers, preview.totalCents).totalLabel,
       active: !skipped && latestPreview && !confirmed && turn.status === 'completed' } : null,
     delivery: proposal ? { ...proposal, totalLabel: `¥${money(proposal.totalCents)}`, pendingLabel: proposal.pendingPriceNames.join('、'),
       active: deliveryActive, stale, notice: deliveryState === 'saved' ? '已保存修改' :

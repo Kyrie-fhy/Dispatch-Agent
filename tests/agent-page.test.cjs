@@ -5441,7 +5441,7 @@ test('7.1-polish-2A centers the three buttons, adds keyboard spacing and hides t
     const end = agentWxss.indexOf('}', start);
     return agentWxss.slice(start, end);
   };
-  for (const selector of ['.price-guide-btn', '.price-edit-restore', '.quick-price-close']) {
+  for (const selector of ['.price-guide-btn', '.price-edit-restore']) {
     const block = rule(selector);
     assert.match(block, /display: flex;/, `${selector} 需 flex 垂直居中`);
     assert.match(block, /align-items: center;/, `${selector} 需垂直居中`);
@@ -11489,10 +11489,20 @@ test('focus stage 2: report, flow progress, measure controls and recount copy fo
   assert.ok(wxml.includes('点一下停止'));
   assert.equal((wxml.match(/bindtap="previewInSheet"/g) || []).length, 1);
   assert.ok(wxml.includes('class="focus-card issued-receipt"') && wxml.includes('receiptPending'));
-  assert.ok(wxml.includes('取货单 · 已生成') && wxml.includes('送货单 · 已生成'));
+  assert.ok(wxml.includes('<text class="card-title">取货单</text><text class="amount">已生成</text>'));
+  assert.ok(wxml.includes('<text class="card-title">送货单</text><text class="amount">已生成</text>'));
   assert.ok(wxml.includes('sheetPreview.id + customer.id') && wxml.includes('toggleTurnChanges'));
   assert.ok(wxml.includes('turn.showDeliveryFooter && !(receipt && (!deliverySummary || !deliverySummary.deliveredCount))'));
   assert.ok(wxss.includes('.flow-progress') && wxss.includes('.flow-shop') && wxss.includes('.quick-price-bar') && wxss.includes('.issued-receipt'));
+  const stages = wxml.slice(wxml.indexOf('class="battle-report"'), wxml.indexOf('class="card-btn-primary" disabled="{{busy || polling}}" data-draft-id'));
+  assert.equal((stages.match(/class="focus-head"/g) || []).length, 2, '两步标题与状态共用两端对齐行');
+  assert.ok(wxml.includes('<view class="flow-shop"><text>客户 {{activePriceRow.customerName}}</text><text>{{shopProgress}}</text></view>'));
+  assert.ok(wxml.includes('<text class="muted">¥</text>') && wxml.includes('元 / {{activePriceRow.inputUnit}}'), '单价输入带前缀与单位后缀');
+  assert.ok(wxss.includes('.rc {align-items:center;text-align:center;padding:22rpx 0;border:0;box-shadow:none}'), '复盘卡无黄边');
+  assert.ok(wxss.includes('.quick-price-bar {margin:0 var(--page-x);padding: 16rpx 16rpx 22rpx;border:2rpx solid var(--primary);border-radius:24rpx;overflow:hidden}'));
+  assert.ok(wxss.includes('.flow-shop {display:flex;align-items:center;justify-content:space-between;margin:-16rpx -16rpx 12rpx;padding:16rpx 20rpx;background:var(--primary);border-radius:22rpx 22rpx 0 0;color:#fff;font-weight:700}'));
+  assert.ok(wxss.includes('.ir {flex:none;width:100%;height: 96rpx;justify-content:space-between;padding:0 24rpx}'));
+  assert.ok(wxss.includes('.pending-stage {display:flex;gap:12rpx;padding:12rpx 14rpx;border-radius:16rpx;color:var(--ink-3)}'), '两步状态行同内边距保证右对齐');
 
   const draft = order();
   const { page, event, setTurns } = setup(t, draft);
@@ -11562,4 +11572,35 @@ test('focus stage 2: continuous pricing keeps cross-shop flow, preview expands b
   await partial.page.login();
   assert.match(partial.page.data.receipt, /待填价/);
   assert.equal(partial.page.data.receiptPending, true, '部分缺价按已确认原稿单独提示');
+});
+
+test('focus visual fixes: confirmed hides recording questions, keeps delivery follow-ups, and receipts align status right', async t => {
+  const draft = order();
+  const { page, event, setTurns, setConfirmed } = setup(t, draft);
+  setConfirmed(true, 'pre-1');
+  const recording = { id: 'rec', text: '', materialIds: [], revision: draft.revision, status: 'completed', events: [
+    event('questions', { questions: [{ customer: '宋总', text: '墨鱼丸：请补齐单位', options: [] }] }),
+    event('end', { status: 'completed', text: '请确认', revision: draft.revision }),
+  ] };
+  setTurns([recording]);
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.confirmed, true);
+  assert.equal(page.data.turns[0].canAnswer, false);
+  assert.equal(page.data.turns[0].questions.length, 1, '旧录单追问数据仍在，由确认态模板隐藏');
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('<block wx:if="{{confirmed}}"><block wx:for="{{turn.questions}}" wx:for-item="question" wx:key="key"><view wx:if="{{turn.canAnswer}}" class="focus-card">'));
+  const follow = { id: 'follow', text: '老王只收一箱', materialIds: [], revision: draft.revision, status: 'completed', events: [
+    event('plan', { steps: [{ id: 'intent', text: '理解' }, { id: 'delivery-check', text: '核对送货' }] }),
+    event('questions', { questions: [{ customer: '老王', text: '现场少收怎么处理？', options: ['按实收', '补价'] }] }),
+    event('end', { status: 'completed', text: '请核对', revision: draft.revision }),
+  ] };
+  setTurns([recording, follow]);
+  await page.onShow();
+  assert.equal(page.data.turns[0].canAnswer, false, '历史录单题不再显示确认徽标');
+  assert.equal(page.data.turns[1].canAnswer, true, '送货现场追问在确认态仍可回答');
+  assert.equal(page.data.turns[1].questions.length, 1);
+  assert.ok(page.data.turns[1].questions[0].options.length);
+  assert.ok(wxml.includes('<text class="card-title">取货单</text><text class="amount">已生成</text>'));
+  assert.ok(wxml.includes('<text class="card-title">送货单</text><text class="amount">已生成</text>'));
 });

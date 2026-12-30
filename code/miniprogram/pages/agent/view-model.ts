@@ -328,8 +328,8 @@ function reportTurnId(turns: readonly AgentTurn[]): string {
 }
 
 export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memory: AgentMemoryResponse | null,
-  candidateCustomerIds: ReadonlySet<string>, reviews?: readonly string[]) {
-  const queue = buildPendingQueue(draft, false, turns, memory, reviews);
+  candidateCustomerIds: ReadonlySet<string>, reviews?: readonly string[], editing?: readonly string[]) {
+  const queue = buildPendingQueue(draft, false, turns, memory, reviews, editing);
   if (!queue || !Array.isArray(draft.customers) ||
     draft.customers.some(c => !c || !Array.isArray(c.items) || c.items.some(line => !line))) return null;
   const { customerCount, lineCount, priceCount: pendingCount, knownTotalLabel, blockerText } = queue;

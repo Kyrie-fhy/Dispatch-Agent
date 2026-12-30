@@ -391,3 +391,25 @@ test('P0 B: an acknowledged old miss retires only its system retry prompt, not b
   assert.deepEqual(partial.questions, [other]);
   assert.equal(partial.primary.stage, 1);
 });
+
+test('mixed turns retain committed photo failures independently of terminal status and questions', () => {
+  const input = draft(shop('A', [line('a')]));
+  for (const status of ['failed', 'interrupted', 'cancelled']) {
+    const mixed = turn([step(0, 'done'), step(1, 'failed'), event('change', { lines: ['水饺'] }),
+      event('step', { id: 'merge', state: 'needs_input' }), question(['改', '不改'])], null,
+    { status, materialIds: ['one', 'two'] });
+    mixed.events.at(-1).payload.status = status;
+    const queue = (...turns) => buildPendingQueue(input, false, turns);
+    const q = queue(mixed);
+    assert.deepEqual([q.failedImageCount, q.primary.stage, q.blockers[0].materialId], [1, 1, 'two']);
+    assert.deepEqual(q.questions, []);
+    assert.equal(q.round, null);
+    const retry = turn([step(0, 'done')], null, { id: 'retry', materialIds: ['two'] });
+    const aborted = { ...retry, status, events: [step(0, 'done'), event('end', { status, revision: 7 })] };
+    assert.equal(queue(mixed, aborted).failedImageCount, 1, '识别后合并前中断不能抵消');
+    assert.equal(queue(mixed, { ...retry, materialIds: ['one'] }).failedImageCount, 1);
+    assert.equal(queue(mixed, retry).primary.stage, 3);
+    assert.equal(queue(mixed, { ...retry, events: [...retry.events, event('undo', {})] }).failedImageCount, 1);
+    assert.equal(queue({ ...mixed, events: [...mixed.events, event('undo', {})] }).primary.stage, 3);
+  }
+});

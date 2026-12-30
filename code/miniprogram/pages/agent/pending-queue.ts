@@ -14,7 +14,7 @@ type LineRef = { draftCustomerId: string; lineId: string };
 export type ConflictCard = ReturnType<typeof conflictCard>;
 export type PendingQuestion = Question & Partial<LineRef & { conflictId: string; materialId: string }>;
 type LineKind = 'product' | 'variant' | 'measure' | 'stock' | 'amount';
-export type Blocker = { key: string } & (
+export type Blocker = { key: string; review?: string } & (
   | { kind: 'image'; materialId: string; turnId: string }
   | { kind: 'conflict'; conflictId: string } & LineRef
   | { kind: 'name' | 'customer' | 'duplicate'; draftCustomerId: string }
@@ -30,7 +30,7 @@ export interface PendingQueue {
   draftId: string; revision: number;
   round: { turnId: string; imageCount: number; customerCount: number; lineCount: number } | null;
   customerCount: number; lineCount: number; knownTotalCents: number | null; knownTotalLabel: string;
-  questions: PendingQuestion[]; conflicts: ConflictCard[];
+  questions: PendingQuestion[]; conflicts: ConflictCard[]; reviewed: string[];
   failedImageCount: number; blockers: Blocker[]; blockerCount: number; blockerText: string;
   prices: (LineRef & { key: string })[]; priceCount: number; primary: PendingAction | null;
 }
@@ -63,7 +63,7 @@ function conflictCard(shop: CustomerDraft, c: PendingImageConflict) {
   const line = list(shop.items).find(l => l.id === c.lineId);
   const customerName = text(shop.customer) || '未填写客户';
   const label = [c.brand, c.product, c.specification].filter(Boolean).join(' ');
-  const qty = line && line.quantity || c.existingQuantity;
+  const qty = line ? line.quantity : c.existingQuantity;
   const unit = line && line.unit || c.existingUnit || c.unit;
   const incoming = c.unit || unit;
   const desc = (n: string, u: string) => n ? [n, u].filter(Boolean).join(' ') : '未填数量';
@@ -84,7 +84,9 @@ function sameConflict(q: PendingQuestion, c: ConflictCard) {
   const keep = /^保留(?:「(.+)」)?原明细$/.exec(q.options[q.options.length - 1]);
   if (!keep) return false;
   const prefix = keep[1] ? keep[1] + ' ' : '';
-  const actions = [c.replaceLabel, c.addLabel].filter(Boolean);
+  // 原数量为空时旧服务端仍列出“加上”，结构卡只允许改成或保留。
+  const add = !c.canAdd && c.canReplace && q.options.length === 3 ? c.replaceLabel.replace('改成', '加上') : c.addLabel;
+  const actions = [c.replaceLabel, add].filter(Boolean);
   return q.options.length === actions.length + 1 && actions.every((a, i) => q.options[i] === prefix + a);
 }
 
@@ -111,7 +113,7 @@ function pendingHistory(turns: readonly AgentTurn[], revision: number) {
   const retries = new Map<string, Set<string>>();
   const last = turns && turns[turns.length - 1];
   let round: PendingQueue['round'] = null;
-  let unnamedImages = 0, source = '';
+  const unnamed = new Map<string, number>();
   let raw: PendingQuestion[] = [];
   for (const turn of list(turns)) {
     const events = list(turn.events);
@@ -120,8 +122,6 @@ function pendingHistory(turns: readonly AgentTurn[], revision: number) {
     if (!end || !end.payload || !safe(end.payload.revision) || end.payload.revision > revision) continue;
     const ids = Array.isArray(turn.materialIds) ? turn.materialIds : [];
     const failures = new Map<number, string>();
-    const retryOnly = ids.length && ids.every(id => failed.has(id));
-    let recognized = false;
     let asks: PendingQuestion[] = [];
     for (const e of events) {
       if (e.kind === 'questions' && e.payload) asks = list(e.payload.questions);
@@ -131,7 +131,6 @@ function pendingHistory(turns: readonly AgentTurn[], revision: number) {
       const index = Number(match[1]), id = text(ids[index]);
       if (!id) continue;
       if (e.payload.state === 'done') {
-        recognized = true;
         failed.delete(id);
         failures.delete(index);
       } else if (e.payload.state === 'failed') {
@@ -140,12 +139,16 @@ function pendingHistory(turns: readonly AgentTurn[], revision: number) {
       }
     }
     const { roundReceipt: receipt } = end.payload, count = receipt && receipt.failedImageCount;
-    // 仅有数量的漏图属于原图批次。手改、文字回合和已知材料的单独重试均不能替它销账。
-    if (!retryOnly && (receipt || recognized)) {
-      source = turn.id;
-      unnamedImages = count && safe(count) && count <= 9 ? Math.max(0, count - failures.size) : 0;
+    // 未知图只认来源回合。另一批成功或已知材料重发都不能抵消它。
+    if (count && safe(count) && count <= 9 && count > failures.size) {
+      unnamed.set(turn.id, count - failures.size);
+      // 缺少步骤的旧回执只关联同轮同数量的系统提醒，不由序号推测材料。
+      for (const q of asks) {
+        const m = /^第 ([1-9](?:、[1-9])*) 张图暂未识别成功，已保留在底部缩略图，可点选后重发。$/.exec(q.text);
+        if (m && m[1].split('、').length === count) retries.set(q.text, new Set(failures.values()));
+      }
     }
-    // runtime 会逐轮原样携带重发提醒。只从真实失败步骤建立关联，后续用材料 ID 消除对应的图片卡。
+    // runtime 会逐轮原样携带重发提醒。只从真实失败步骤取得材料 ID。
     if (failures.size) {
       const indexes = [...failures.keys()].sort().map(i => i + 1);
       retries.set(`第 ${indexes.join('、')} 张图暂未识别成功，已保留在底部缩略图，可点选后重发。`, new Set(failures.values()));
@@ -161,11 +164,11 @@ function pendingHistory(turns: readonly AgentTurn[], revision: number) {
         q.materialId && !ids.has(q.materialId);
     });
   }
-  return { raw, round, failed, unnamedImages, source, last };
+  return { raw, round, failed, unnamed, last };
 }
 
 export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, turns: readonly AgentTurn[] = [],
-  memory?: AgentMemoryResponse | null): PendingQueue | null {
+  memory?: AgentMemoryResponse | null, reviews: readonly string[] = []): PendingQueue | null {
   if (!draft || confirmed || !text(draft.id) || !safe(draft.revision) || draft.revision < 0) return null;
   const { id: draftId, revision } = draft;
   const key = (...ids: string[]) => JSON.stringify([draftId, revision, ...ids]);
@@ -175,10 +178,16 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
   const variants = new Set(list(current && current.catalogChoices).map(target));
   const off = new Set(list(current && current.catalogPrices).filter(c => c.status === 'discontinued').map(target));
   const blockers: Blocker[] = [], prices: PendingQueue['prices'] = [];
-  const { raw, round, failed, unnamedImages, source, last } = pendingHistory(turns, revision);
+  const { raw, round, failed, unnamed, last } = pendingHistory(turns, revision);
   for (const [materialId, turnId] of failed) blockers.push({ kind: 'image', materialId, turnId, key: key('image', materialId) });
-  for (let i = 0; i < unnamedImages; i++) {
-    blockers.push({ kind: 'image', materialId: '', turnId: source, key: key('image', source, String(i)) });
+  const reviewed: string[] = [];
+  function reviewable(blocker: Blocker, ...identity: unknown[]) {
+    const review = JSON.stringify([draftId, blocker.kind, ...identity]);
+    if (reviews.includes(review)) reviewed.push(review);
+    else blockers.push({ ...blocker, review });
+  }
+  for (const [turnId, count] of unnamed) for (let i = 0; i < count; i++) {
+    reviewable({ kind: 'image', materialId: '', turnId, key: key('image', turnId, String(i)) }, turnId, i);
   }
   const failedImageCount = blockers.length;
   const names = new Set<string>(), shops = new Set<string>(), lines = new Set<string>();
@@ -221,8 +230,12 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
       const { priceCents, quantityMissing, amountCents } = pendingLine(line);
       const status = line.catalogStatus;
       if (status === 'ambiguous' || variants.has(id)) add('variant');
-      if (quantityMissing || !text(line.unit) || status === 'unit_mismatch' && priceCents === null) add('measure');
-      if (status === 'discontinued' || off.has(id)) add('stock');
+      const reviewLine = (kind: 'measure' | 'stock') => reviewable({ kind, ...ref, key: key(kind, draftCustomerId, lineId) },
+        draftCustomerId, shop.partyId, shop.partyId ? null : shop.customer, lineId, line.catalogProductId, line.catalogVariantId,
+        line.product, line.brand, line.specification, line.quantity, line.unit);
+      if (quantityMissing || !text(line.unit)) add('measure');
+      else if (status === 'unit_mismatch' && priceCents === null) reviewLine('measure');
+      if (status === 'discontinued' || off.has(id)) reviewLine('stock');
       if (priceCents === null) prices.push({ ...ref, key: key('price', draftCustomerId, lineId) });
       else if (!quantityMissing) {
         if (amountCents === null || !safe(total + amountCents)) add('amount');
@@ -246,5 +259,5 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
     : lines.size ? { stage: 3, action: 'previewInSheet', tab: 'pending', label: '预览出单' } : null;
   return { draftId, revision, round, customerCount: shops.size, lineCount: lines.size,
     knownTotalCents: total || null, knownTotalLabel: total ? '¥' + money(total) : priceCount ? '待填价' : '待核对',
-    failedImageCount, blockers, blockerCount, blockerText, prices, priceCount, primary, conflicts, questions };
+    failedImageCount, blockers, blockerCount, blockerText, prices, priceCount, primary, conflicts, questions, reviewed };
 }

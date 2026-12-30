@@ -161,7 +161,7 @@ test('P0: unresolved image IDs survive draft edits, resending the successful ima
   assert.equal(q.round, null);
   assert.equal(q.failedImageCount, 2);
   assert.deepEqual(q.blockers.map(b => b.materialId), ['', '']);
-  assert.equal(buildPendingQueue(input, false, [fallback, ok]).failedImageCount, 0);
+  assert.equal(buildPendingQueue(input, false, [fallback, ok]).failedImageCount, 2, '无关材料成功不能抵消未知漏图');
 });
 
 test('P0: incomplete drafts, old receipts and malformed price fields are safe to inspect', () => {
@@ -321,4 +321,73 @@ test('P0 #8: only an entirely empty trip omits placeholders, saved blank lines s
     assert.equal(q.primary.stage, 3);
     assert.equal(q.knownTotalCents, previewTrip(next, true).totalCents);
   }
+});
+
+test('P0 B: count-only misses are scoped to each source turn and require one explicit review each', () => {
+  const input = draft(shop('A', [line('a')]));
+  const old = turn([], { failedImageCount: 2 }, { id: 'old' });
+  const mixed = turn([step(0, 'failed')], { failedImageCount: 2 }, { id: 'mixed', materialIds: ['X'] });
+  const ok = id => turn([step(0, 'done')], { failedImageCount: 0 }, { id, materialIds: [id] });
+  const turns = [old, old, mixed, ok('other')];
+  const queue = (events, reviews = []) => buildPendingQueue(input, false, events, null, reviews);
+  const before = queue(turns);
+  assert.deepEqual(before.blockers.map(b => [b.turnId, b.materialId]),
+    [['mixed', 'X'], ['old', ''], ['old', ''], ['mixed', '']]);
+  const [, a, b, c] = before.blockers;
+  assert.equal(new Set([a.review, b.review, c.review]).size, 3);
+  const partial = queue([...turns, ok('X')], [a.review]);
+  assert.deepEqual(partial.blockers.map(item => item.turnId), ['old', 'mixed']);
+  assert.equal(partial.primary.stage, 1);
+  const undone = { ...mixed, events: [...mixed.events, event('undo', {})] };
+  assert.equal(queue([old, undone], [a.review]).failedImageCount, 1);
+  assert.equal(queue([old, undone], [a.review, b.review]).primary.stage, 3);
+  assert.equal(buildPendingQueue({ ...input, id: 'next' }, false, [old], null, [a.review, b.review]).failedImageCount, 2);
+  assert.deepEqual(queue([], [a.review]).reviewed, []);
+});
+
+test('P0 C: missing original quantity permits only replacement and keep, including legacy prefixed actions', () => {
+  const conflict = { id: 'c', lineId: 'x', product: '鱼饼', quantity: '3', existingQuantity: '', unit: '袋' };
+  const input = draft(shop('A', [line('x', { product: '鱼饼', unit: '袋', quantity: '' })], { pendingConflicts: [conflict] }));
+  const legacy = { customer: 'A', text: '「A · 鱼饼」订单本里已有 未填数量，新图是 3 袋，要怎么处理？',
+    options: ['鱼饼 改成 3 袋', '鱼饼 加上 3 袋', '保留「鱼饼」原明细'] };
+  const other = { ...legacy, options: ['鱼饼 改成 3 袋', '鱼饼 加上 4 袋', '保留「鱼饼」原明细'] };
+  const q = buildPendingQueue(input, false, [turn([asks(legacy, { ...legacy, conflictId: 'c', text: '新问法' }, other)])]);
+  assert.deepEqual(q.questions, [other]);
+  assert.equal(q.conflicts[0].canReplace, true);
+  assert.equal(q.conflicts[0].canAdd, false);
+});
+
+test('P0 F: manual review never replaces mandatory fields or transfers across line identities', () => {
+  for (const catalogStatus of ['unit_mismatch', 'discontinued']) {
+    const item = line('x', { price: null, catalogStatus });
+    const input = draft(shop('A', [item]));
+    const q = buildPendingQueue(input, false);
+    const review = q.blockers[0].review;
+    assert.ok(review);
+    const reviewed = changed => buildPendingQueue(changed, false, [], null, [review]);
+    assert.equal(reviewed({ ...input, revision: input.revision + 1 }).primary.stage, 2);
+    for (const change of [{ unit: '袋' }, { quantity: '' }, { unit: '' }, { product: '鱼饼' },
+      { brand: '乙' }, { specification: '500g' }, { catalogVariantId: 'new' }]) {
+      const after = reviewed(draft(shop('A', [{ ...item, ...change }])));
+      assert.equal(after.primary.stage, 1, JSON.stringify(change));
+      assert.deepEqual(after.reviewed, []);
+      assert.equal(after.knownTotalCents, null);
+    }
+    assert.equal(reviewed(draft(shop('A', [item], { partyId: 'other' }))).primary.stage, 1);
+  }
+});
+
+test('P0 B: an acknowledged old miss retires only its system retry prompt, not business questions', () => {
+  const input = draft(shop('A', [line('x')]));
+  const reminder = retryReminder('2');
+  const other = { ...reminder, options: ['需补录'] };
+  const old = turn([asks(reminder)], { failedImageCount: 1 });
+  const receipt = buildPendingQueue(input, false, [old]);
+  const reviews = [receipt.blockers[0].review];
+  assert.equal(buildPendingQueue(input, false, [old], null, reviews).primary.stage, 3);
+  const next = turn([step(0, 'done'), asks(reminder, other)], { failedImageCount: 0 }, { id: 'new', materialIds: ['X'] });
+  const partial = buildPendingQueue(input, false, [old, next], null, reviews);
+  assert.equal(partial.failedImageCount, 0);
+  assert.deepEqual(partial.questions, [other]);
+  assert.equal(partial.primary.stage, 1);
 });

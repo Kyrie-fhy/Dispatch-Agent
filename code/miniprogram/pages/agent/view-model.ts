@@ -4,7 +4,7 @@ import type { AgentMemoryResponse, CatalogCandidateItem, CatalogPriceItem } from
 import { normalizeMemoryText, type DraftPriceSuggestion } from '../../core/memory';
 import { money, validTextPrice, yuanToCents } from '../../core/orders';
 import type { ItemInput } from '../../core/orders';
-import { buildPendingQueue, pendingLine, remainingQuestions, type PendingQuestion } from './pending-queue';
+import { buildPendingQueue, pendingLine, remainingQuestions, type PendingQuestion, type PendingQueue } from './pending-queue';
 import type { TripDraft } from '../../core/trips';
 import { catalogHintText, lineMetaLabel, lineNameOnly, priceSourceLabel, productLabel, tripView } from '../order-view';
 
@@ -175,7 +175,7 @@ export function previewTotals<T extends { totalCents: number; items: readonly { 
 }
 
 export function view(turn: AgentTurn, revision: number, confirmed: boolean, last: boolean, latestPreview: boolean, confirmedPreviewId: string,
-  delivery: DeliveryProgress | null, draft: TripDraft | null, thumbs: Record<string, string>, pending?: PendingQuestion[]) {
+  delivery: DeliveryProgress | null, draft: TripDraft | null, thumbs: Record<string, string>, queue?: PendingQueue) {
   let plan: PlanStep[] = [];
   const progress = new Map<string, StepView>();
   const changes: string[] = [];
@@ -244,7 +244,7 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
   const deliveryActive = Boolean(proposal && !stale && !deliveryState && turn.status === 'completed');
   const canAnswer = Boolean(last && (!confirmed || plan.some(step => step.id === 'delivery-check')) && !undone &&
     turn.status === 'completed' && end?.revision === revision);
-  if (last && !confirmed) questions = canAnswer && pending ? pending : remainingQuestions(questions, []);
+  if (last && !confirmed) questions = canAnswer && queue ? queue.questions : remainingQuestions(questions, []);
   const questionViews: QuestionView[] = questions.map((question, index) => ({
     ...question,
     key: `${turn.id}-${index}`,
@@ -275,6 +275,8 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
     else if (proposal) summaryText = '已整理门店送货核对卡';
     else if (turn.status === 'failed' || turn.status === 'interrupted') summaryText = '这一步没跑完，可以把原消息放回输入框重试';
   }
+  const blocked = !!preview && !skipped && latestPreview && !confirmed && (!queue || !!queue.blockerCount);
+  if (blocked) summaryText = '还有待处理事项，请先核对再出单';
   const showChangeList = Boolean(changes.length) && turn.status !== 'running';
   const collapsibleChanges = Boolean(changes.length > 0);
   const roundReceipt = !undone && turn.status !== 'running' ? roundReceiptView(end?.roundReceipt) : null;
@@ -292,7 +294,7 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
     canUndo,
     preview: preview ? { ...tripView(preview), id: preview.previewId,
       totalLabel: previewTotals(preview.customers, preview.totalCents).totalLabel,
-      active: !skipped && latestPreview && !confirmed && turn.status === 'completed' } : null,
+      blocked, active: !blocked && !skipped && latestPreview && !confirmed && turn.status === 'completed' } : null,
     delivery: proposal ? { ...proposal, totalLabel: `¥${money(proposal.totalCents)}`, pendingLabel: proposal.pendingPriceNames.join('、'),
       active: deliveryActive, stale, notice: deliveryState === 'saved' ? '已保存修改' :
         deliveryState === 'completed' ? '已确认送达，应收已锁定' : deliveryState === 'cancelled' ? '已取消' : '' } : null,
@@ -326,8 +328,8 @@ function reportTurnId(turns: readonly AgentTurn[]): string {
 }
 
 export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memory: AgentMemoryResponse | null,
-  candidateCustomerIds: ReadonlySet<string>) {
-  const queue = buildPendingQueue(draft, false, turns, memory);
+  candidateCustomerIds: ReadonlySet<string>, reviews?: readonly string[]) {
+  const queue = buildPendingQueue(draft, false, turns, memory, reviews);
   if (!queue || !Array.isArray(draft.customers) ||
     draft.customers.some(c => !c || !Array.isArray(c.items) || c.items.some(line => !line))) return null;
   const { customerCount, lineCount, priceCount: pendingCount, knownTotalLabel, blockerText } = queue;
@@ -429,7 +431,7 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
   const mentionIds = new Set((memory && memory.mentions || []).map(item => item.draftCustomerId));
   const catalogCovered = new Set((memory && memory.catalogChoices || []).map(item => `${item.draftCustomerId}:${item.lineId}`));
   const names = new Map(draft.customers.map(c => [c.id, (c.customer || '').trim()]));
-  const products = new Map<string, string>(customers.flatMap(c => c.lines.map(l => [`${c.id}:${l.id}`, l.product] as const)));
+  const products = new Map<string, SummaryLine>(customers.flatMap(c => c.lines.map(l => [`${c.id}:${l.id}`, l] as const)));
   const badges = { image: '漏图', customer: '选店', variant: '选款', product: '缺品名',
     measure: '数量单位', stock: '已下架', amount: '金额', duplicate: '重名' };
   const hints = { variant: '候选未加载', measure: '核对数量与单位', stock: '已下架，核库存',
@@ -444,16 +446,20 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
     const ref = `${draftCustomerId}:${lineId}`;
     if (kind === 'variant' && catalogCovered.has(ref)) return [];
     const customer = names.get(draftCustomerId) || '未命名客户';
-    const product = products.get(ref) || '';
-    const detail = kind === 'image' ? (materialId ? '点原图核对，底部可重发' : '请核对后重传')
+    const line = products.get(ref);
+    const product = line ? line.product : '';
+    const reviewLabel = !blocker.review ? '' : kind === 'stock' ? '已核实库存'
+      : kind === 'image' ? '已核对并补录' : '确认按' + line?.unit + '计价';
+    const detail = kind === 'image' ? (materialId ? '点原图核对，底部可重发' : `第 ${turns.findIndex(t => t.id === blocker.turnId) + 1} 轮，请重传或核对补录`)
       : kind === 'customer' ? '选店信息未加载'
       : kind === 'duplicate' ? '改店名、关联熟客或回助手补充'
+      : kind === 'measure' && reviewLabel ? `${customer} · 库内单位不符，核对后手填价`
       : lineId ? `${customer} · ${hints[kind]}` : '回到助手补充或移除空店';
     const title = kind === 'image' ? '图片未识别'
       : kind === 'customer' ? `「${customer}」待确认`
       : kind === 'variant' ? `${product}待选款`
-      : kind === 'duplicate' ? `${customer} · 重名` : product || `${customer} 无货品`;
-    return [{ key: blocker.key, kind, badge: badges[kind], draftCustomerId, lineId, materialId, title, detail }];
+      : kind === 'duplicate' ? `${customer} · 重名` : line && reviewLabel ? `${product} · ${line.quantity} ${line.unit}` : product || `${customer} 无货品`;
+    return [{ key: blocker.key, reviewLabel, kind, badge: badges[kind], draftCustomerId, lineId, materialId, title, detail }];
   });
   const hasMeasure = queue.blockers.some(b => b.kind === 'measure');
   const hasMissingUnit = customers.some(c => c.lines.some(l => l.unitMissing));

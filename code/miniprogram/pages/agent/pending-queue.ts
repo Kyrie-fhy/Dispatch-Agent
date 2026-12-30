@@ -7,7 +7,7 @@ import type { CustomerDraft, PendingImageConflict, TripDraft } from '../../core/
 const labels = {
   question: '组追问', image: '张未识别', conflict: '处图片冲突待确认', name: '家待填店名', customer: '家待确认客户',
   duplicate: '家重名', product: '处缺货品', variant: '样待选款', measure: '样核对数量与单位',
-  stock: '样已下架', amount: '处金额超限',
+  stock: '样已下架', amount: '处金额异常',
 };
 type Kind = keyof typeof labels;
 type LineRef = { draftCustomerId: string; lineId: string };
@@ -42,7 +42,7 @@ const safe = Number.isSafeInteger;
 export function pendingLine(line: ItemInput) {
   const cents = yuanToCents(text(line.price));
   const priceCents = safe(cents) && cents > 0 ? cents : null;
-  const quantity = text(line.quantity);
+  const quantity = line.quantity;
   const quantityMissing = !!quantityIssue(quantity);
   const amount = quantityMissing || priceCents === null ? null : Number(quantity) * priceCents;
   return { priceCents, quantityMissing, amountCents: safe(amount) ? amount : null };
@@ -70,7 +70,7 @@ function conflictCard(shop: CustomerDraft, c: PendingImageConflict) {
   const valid = /^[1-9]\d*$/.test(c.quantity) && !!incoming;
   const canReplace = valid && c.quantity !== qty, canAdd = valid && /^[1-9]\d*$/.test(qty);
   const next = desc(c.quantity, incoming);
-  return { id: c.id, draftCustomerId: shop.id, lineId: c.lineId, customerName, label,
+  return { id: c.id, resolved: [] as string[], draftCustomerId: shop.id, lineId: c.lineId, customerName, label,
     text: `「${customerName} · ${label}」订单本里已有 ${desc(qty, unit)}，新图` +
       (valid ? `是 ${next}，要怎么处理？` : `信息不完整或有差异（${next}），请核对后直接修改或保留原明细。`),
     canReplace, canAdd, replaceLabel: canReplace ? '改成 ' + next : '', addLabel: canAdd ? '加上 ' + next : '' };
@@ -114,7 +114,7 @@ function pendingHistory(turns: readonly AgentTurn[], revision: number) {
   const last = turns && turns[turns.length - 1];
   let round: PendingQueue['round'] = null;
   const unnamed = new Map<string, number>();
-  let raw: PendingQuestion[] = [];
+  const raw = new Map<string, { q: PendingQuestion; turnId: string; active: boolean }>();
   for (const turn of list(turns)) {
     const events = list(turn.events);
     if (turn.status === 'running' || events.some(e => e.kind === 'undo')) continue;
@@ -160,15 +160,23 @@ function pendingHistory(turns: readonly AgentTurn[], revision: number) {
     for (const prompt of retries.keys()) {
       if (!asks.some(q => !q.customer && q.text === prompt && Array.isArray(q.options) && !q.options.length)) retries.delete(prompt);
     }
-    if (turn !== last || end.payload.revision !== revision) continue;
-    round = roundCounts(turn, receipt);
-    raw = asks.filter(q => {
+    const active = turn === last && end.payload.revision === revision;
+    if (active) round = roundCounts(turn, receipt);
+    // 只消解真正答题的唯一匹配选项。只读查询、预览和无关改动不算回答。
+    if (events.some(e => e.kind === 'plan' && e.payload && Array.isArray(e.payload.steps) && e.payload.steps.some(s => s.id === 'edit' && s.text === '按你的回答改订单'))) {
+      const matches = [...raw].filter(([, v]) => v.q.options.includes(turn.text));
+      if (matches.length === 1) raw.delete(matches[0][0]);
+    }
+    for (const q of asks) {
+      if (!text(q.text) || !Array.isArray(q.options)) continue;
       const ids = retries.get(q.text);
-      return !ids || q.customer || q.lineId || q.draftCustomerId || q.conflictId || !Array.isArray(q.options) || q.options.length ||
-        q.materialId && !ids.has(q.materialId);
-    });
+      if (ids && !q.customer && !q.lineId && !q.draftCustomerId && !q.conflictId && !q.options.length &&
+        (!q.materialId || ids.has(q.materialId))) continue;
+      const id = JSON.stringify([q.draftCustomerId, q.lineId, q.materialId, q.conflictId, q.customer, q.text, q.options]);
+      raw.set(id, { q, turnId: raw.get(id)?.turnId || turn.id, active });
+    }
   }
-  return { raw, round, failed, unnamed, last };
+  return { raw, round, failed, unnamed };
 }
 
 export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, turns: readonly AgentTurn[] = [],
@@ -182,7 +190,7 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
   const variants = new Set(list(current && current.catalogChoices).map(target));
   const off = new Set(list(current && current.catalogPrices).filter(c => c.status === 'discontinued').map(target));
   const blockers: Blocker[] = [], prices: PendingQueue['prices'] = [];
-  const { raw, round, failed, unnamed, last } = pendingHistory(turns, revision);
+  const { raw, round, failed, unnamed } = pendingHistory(turns, revision);
   for (const [materialId, turnId] of failed) blockers.push({ kind: 'image', materialId, turnId, key: key('image', materialId) });
   const reviewed: string[] = [];
   function reviewable(blocker: Blocker, ...identity: unknown[]) {
@@ -243,7 +251,8 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
       if (quantityMissing || !text(line.unit)) add('measure');
       else if (status === 'unit_mismatch' && priceCents === null) reviewLine('measure');
       if (status === 'discontinued' || off.has(id)) reviewLine('stock');
-      if (priceCents === null) prices.push({ ...ref, key: key('price', draftCustomerId, lineId), reviews: reviewed.slice(before) });
+      if (priceCents === null && line.price != null && (typeof line.price !== 'string' || text(line.price))) add('amount');
+      else if (priceCents === null) prices.push({ ...ref, key: key('price', draftCustomerId, lineId), reviews: reviewed.slice(before) });
       else if (!quantityMissing) {
         if (amountCents === null || !safe(total + amountCents)) add('amount');
         else total += amountCents;
@@ -251,9 +260,22 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
     }
   }
   const conflicts = [...cards.values()];
-  const questions = remainingQuestions(raw, conflicts, blockers);
-  // 独立追问只在本 revision 可答，先于会改变版本的结构题处理。
-  questions.forEach((_, i) => blockers.push({ kind: 'question', turnId: last.id, key: key('question', last.id, String(i)) }));
+  const questions: PendingQuestion[] = [];
+  for (const [id, { q, turnId, active }] of raw) {
+    // 留下精确关联，只有冲突处理成功后才记入核对结果。不能按店名消除独立追问。
+    const conflict = conflicts.find(c => sameConflict(q, c));
+    const review = JSON.stringify([draftId, 'question', turnId, id]);
+    if (conflict) {
+      conflict.resolved.push(review);
+      continue;
+    }
+    if (!remainingQuestions([q], [], active ? blockers : undefined).length) continue;
+    const task = { kind: 'question' as const, turnId, key: key('question', turnId, id) };
+    const count = blockers.length;
+    if (active && q.options.length && !reviews.includes(review)) blockers.push(task);
+    else reviewable(task, turnId, id);
+    if (blockers.length > count) questions.push(q);
+  }
   const order = Object.keys(labels) as Kind[];
   blockers.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
   const blockerText = order.flatMap(kind => {

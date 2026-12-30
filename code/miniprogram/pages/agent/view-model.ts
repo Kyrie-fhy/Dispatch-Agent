@@ -244,7 +244,7 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
   const deliveryActive = Boolean(proposal && !stale && !deliveryState && turn.status === 'completed');
   const canAnswer = Boolean(last && (!confirmed || plan.some(step => step.id === 'delivery-check')) && !undone &&
     turn.status === 'completed' && end?.revision === revision);
-  if (last && !confirmed) questions = canAnswer && queue ? queue.questions : remainingQuestions(questions, []);
+  if (last && !confirmed) questions = canAnswer && queue ? questions.filter(q => queue.questions.includes(q)) : remainingQuestions(questions, []);
   const questionViews: QuestionView[] = questions.map((question, index) => ({
     ...question,
     key: `${turn.id}-${index}`,
@@ -252,8 +252,6 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
   })).filter(question => !question.options.length || canAnswer);
   const canUndo = Boolean(!confirmed && !undone && !!changes.length && end?.revision === revision && turn.status !== 'running');
   const showNameCard = Boolean(canAnswer && !confirmed && hasUnnamedCustomer);
-  const allDelivered = Boolean(delivery && delivery.shops.length > 0 && delivery.shops.every(shop => shop.locked));
-  const showDeliveryFooter = Boolean(last && confirmed && turn.status === 'completed' && !deliveryActive);
   const runningStepText = turn.status === 'running'
     ? checklist.find(item => item.state === 'running')?.text
       || checklist.find(item => item.state !== 'done' && item.state !== 'skipped')?.text
@@ -289,7 +287,7 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
     status: turn.status, runningStepText, summaryText, roundReceipt, showChangeList, collapsibleChanges,
     reply: changes.length && isGenericUpdateReply(reply) ? '' : reply,
     elapsed: end?.elapsedMs === undefined ? '' : `用时 ${Math.max(1, Math.round(end.elapsedMs / 1000))} 秒`,
-    canAnswer, showNameCard, showDeliveryFooter, allDelivered,
+    canAnswer, showNameCard,
     canRetry: last && (turn.status === 'failed' || turn.status === 'interrupted'),
     canUndo,
     preview: preview ? { ...tripView(preview), id: preview.previewId,
@@ -320,11 +318,13 @@ export function deliverySummaryView(progress: DeliveryProgress) {
 // 单图和纯文字通常没有 roundReceipt。只借用有效录单回合的位置，金额和动作始终取当前草稿。
 function latestRecord(turns: readonly AgentTurn[], revision: number) {
   return [...turns].reverse().find(turn => {
-    if (!turn || turn.status !== 'completed' || !Array.isArray(turn.events)) return false;
+    if (!turn || !Array.isArray(turn.events)) return false;
     const events = turn.events;
     if (events.some(e => e.kind === 'undo' || e.kind === 'preview' ||
       e.kind === 'delivery_proposal' || e.kind === 'delivery_applied')) return false;
     const end = events.find(e => e.kind === 'end')?.payload;
+    if (turn.status !== 'completed' && !(turn.status === 'failed' && end && end.revision > turn.revision &&
+      events.some(e => e.kind === 'step' && e.payload.id === 'merge' && ['done', 'needs_input'].includes(e.payload.state)))) return false;
     return end && Number.isSafeInteger(end.revision) && end.revision <= revision && (roundReceiptView(end.roundReceipt) ||
       events.some(e => e.kind === 'change' && Array.isArray(e.payload.lines) && e.payload.lines.length));
   });
@@ -438,8 +438,6 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
   const catalogCovered = new Set((memory && memory.catalogChoices || []).map(item => `${item.draftCustomerId}:${item.lineId}`));
   const names = new Map(draft.customers.map(c => [c.id, (c.customer || '').trim()]));
   const products = new Map<string, SummaryLine>(customers.flatMap(c => c.lines.map(l => [`${c.id}:${l.id}`, l] as const)));
-  const badges = { image: '漏图', customer: '选店', variant: '选款', product: '缺品名',
-    measure: '数量单位', stock: '已下架', amount: '金额', duplicate: '重名' };
   const hints = { variant: '候选未加载', measure: '核对数量与单位', stock: '已下架，核库存',
     amount: '核对数量与单价', product: '缺品名' };
   const pendingItems = queue.blockers.flatMap(blocker => {
@@ -465,7 +463,7 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
       : kind === 'customer' ? `「${customer}」待确认`
       : kind === 'variant' ? `${product}待选款`
       : kind === 'duplicate' ? `${customer} · 重名` : line && reviewLabel ? `${product} · ${line.quantity} ${line.unit}` : product || `${customer} 无货品`;
-    return [{ key: blocker.key, reviewLabel, kind, badge: badges[kind], draftCustomerId, lineId, materialId, title, detail }];
+    return [{ key: blocker.key, reviewLabel, kind, draftCustomerId, lineId, materialId, title, detail }];
   });
   const hasMeasure = queue.blockers.some(b => b.kind === 'measure');
   const hasMissingUnit = customers.some(c => c.lines.some(l => l.unitMissing));

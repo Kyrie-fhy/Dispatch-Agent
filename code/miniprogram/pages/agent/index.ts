@@ -151,7 +151,7 @@ Page({
     materialThumbs: {} as Record<string, string>, pendingMaterial: '', uploadLabel: '',
     draftsAvailable: false, scrollTo: '', voicePhase: '', voiceRetry: false, inputMode: 'text' as 'text' | 'voice',
     readyImages: [] as Attachment[], uploadRows: [] as (MaterialSource & { id?: string; local: boolean })[],
-    flow: null as Focus | null, shopProgress: '', receipt: '', receiptPending: false,
+    flow: null as Focus | null, shopProgress: '', receipt: '', receiptPending: false, receiptAt: -1,
     draftSummary: null as ReturnType<typeof draftSummary> | null, issuedCard: false, revokeFailed: false,
     deliverySummary: null as ReturnType<typeof deliverySummaryView> | null, navTitle: '录单助手', focusInput: false, imageLimit,
     voiceCorrectionHint: '', canClearTrip: false,
@@ -189,7 +189,7 @@ Page({
   },
   draft: null as TripDraft | null,
   turns: [] as AgentTurn[],
-  awaitingAdoptReload: false,
+  pendingPriceSync: false,
   reviews: [] as string[],
   generation: 0,
   drawerVoiceRunId: 0,
@@ -200,6 +200,8 @@ Page({
   lastChoiceResult: null as ChoiceResult | null,
   drawerVoiceCapture: null as ReturnType<typeof startVoiceRecording> | null,
   lineTouch: null as { lineId: string; x: number; y: number } | null,
+  undoUntil: 0,
+  priceChoices: new Map<string, boolean>(),
   deletedLine: null as DeletedLine | null,
   confirmedPreviewId: '',
   delivery: null as DeliveryProgress | null,
@@ -222,6 +224,7 @@ Page({
 
   onShow(): Promise<void> | undefined {
     this.visible = true;
+    if (this.deletedLine) this.armUndoDelete(this.undoUntil - Date.now());
     if (!agentSession.token) {
 
       const disabledMessage = agentSession.disabledMessage;
@@ -298,9 +301,14 @@ Page({
     return this.data.busy || this.data.polling || this.data.refreshFailed;
   },
 
+  pendingQueue() {
+    const summary = this.data.draftSummary;
+    return summary && summary.queue;
+  },
+
   priceDrawerBlocked(): boolean {
     const draft = this.draft;
-    const queue = this.data.draftSummary?.queue;
+    const queue = this.pendingQueue();
     return Boolean(!draft || this.locked() || this.data.confirmed || !queue ||
       queue.draftId !== draft.id || queue.revision !== draft.revision || queue.blockerCount > 0);
   },
@@ -327,8 +335,8 @@ Page({
     this.timers().clearAll();
     this.clearTempNotice();
     this.resetDrawerVoice();
-    this.resetUndoDelete();
-    this.resetQuickPriceBar();
+    if (!this.deletedLine) this.resetUndoDelete();
+    this.setData({ quickPriceFocus: false });
     this.lineTouch = null;
     if (this.data.swipedLineId) this.setData({ swipedLineId: '' });
     this.overlays().settleClosingOnHide();
@@ -344,6 +352,7 @@ Page({
   },
 
   clear() {
+    this.priceChoices.clear();
     this.generation++;
     this.timers().clearAll();
     this.resetDrawerVoice();
@@ -537,7 +546,7 @@ Page({
       }
     }
     this.turns = turns;
-    this.awaitingAdoptReload = false;
+    this.pendingPriceSync = false;
     this.confirmedPreviewId = confirmedPreviewId ?? '';
     this.delivery = delivery ?? null;
     const active = this.turns.find(turn => turn.status === 'running');
@@ -546,6 +555,7 @@ Page({
     agentSession.deliveryCustomer = null;
     const prefill = draftConfirmed && target?.tripId === draft.id && !this.data.text.trim();
     if (changedMode || !sameTrip) {
+      this.priceChoices.clear();
       this.voiceFile = null;
       this.voiceMeta = null;
       this.timers().clearGroup(NON_POLL_TIMER_KEYS);
@@ -651,12 +661,15 @@ Page({
     const turns = this.turns.map((turn, index) => view(turn, revision, this.data.confirmed,
       index === this.turns.length - 1, preview?.id === turn.id, this.confirmedPreviewId, this.delivery, this.draft,
       this.data.materialThumbs, draftInfo?.queue));
-    if (this.awaitingAdoptReload) for (const turn of turns) {
+    if (this.pendingPriceSync || this.data.priceDrawerDirty || this.data.priceEditSheet) for (const turn of turns) {
       if (turn.preview && turn.preview.active) turn.preview = null;
     }
     const lastTurn = turns[turns.length - 1];
-    const pendingQuestions = !this.data.confirmed && lastTurn && lastTurn.canAnswer
-      ? lastTurn.questions.map(question => ({ ...question, turnId: lastTurn.id, canAnswer: lastTurn.canAnswer })) : [];
+    const pendingQuestions = (draftInfo ? draftInfo.queue.questions : []).map((q, i) => {
+      const task = draftInfo!.queue.blockers[i];
+      const canAnswer = !task.review && lastTurn.canAnswer;
+      return { ...q, key: task.key, longText: false, turnId: canAnswer ? lastTurn.id : '', canAnswer };
+    });
     const showPriceGuide = !this.data.priceGuideDismissed && Boolean(draftInfo &&
       draftInfo.customers.some(customer => customer.lines.some(line => !line.pending && !line.productMissing)));
     const navTitle = !this.data.signedIn || !this.data.confirmed ? '录单助手' : '送货助手';
@@ -665,7 +678,8 @@ Page({
       : null;
     const receipt = this.data.confirmed && this.confirmedPreviewId && this.draft ? issuedReceipt(this.draft) : '';
     const receiptPending = receipt.includes('待填价');
-    this.setData({ flow, receipt, receiptPending, turns, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
+    const receiptAt = turns.findIndex(t => t.delivery || t.checklist.some(s => s.id.startsWith('delivery-')));
+    this.setData({ flow, receipt, receiptPending, receiptAt, turns, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
       deliverySummary, draftSummary: draftInfo, navTitle, choices, memoryNames, priceHints, adoptableCount,
       catalogChoices, memoryCustomers, quickCustomers, pendingQuestions,
       showPriceGuide, canClearTrip: this.canClearTripNow(draftInfo) });
@@ -681,17 +695,19 @@ Page({
 
   reviewPending(event: WechatMiniprogram.TouchEvent) {
     const key = dataText(event, 'key');
-    const queue = this.data.draftSummary?.queue;
+    const queue = this.pendingQueue();
     const item = queue?.blockers.find(b => b.key === key);
     if (this.locked() || !item?.review || !queue || queue.revision !== this.draft?.revision ||
       queue.draftId !== this.draft.id) return;
     const apply = () => {
-      if (this.locked() || queue !== this.data.draftSummary?.queue || !item.review) return;
+      if (this.locked() || queue !== this.pendingQueue() || !item.review) return;
       this.storeReviews([...this.reviews, item.review]);
       this.render();
       this.scrollOrderSheetTop();
     };
-    if (item.kind === 'image') wx.showModal({ title: '已核对这张漏图？', content: '请确认已重传或补录全部明细。本次只解除一张漏图提醒。',
+    if (item.kind === 'question') wx.showModal({ title: '已核对并修正本趟订单？', content: queue.questions[0].text,
+      confirmText: '已核对', success: result => { if (result.confirm) apply(); } });
+    else if (item.kind === 'image') wx.showModal({ title: '已核对这张漏图？', content: '请确认已重传或补录全部明细。本次只解除一张漏图提醒。',
       confirmText: '已核对', success: result => { if (result.confirm) apply(); } });
     else apply();
   },
@@ -761,14 +777,14 @@ Page({
     this.syncCanClearTrip();
   },
 
-  request<T>(path: string, input: object) {
-    const key = JSON.stringify([path, input]);
+  request<T>(path: string, input: object, method: 'POST' | 'PUT' = 'POST') {
+    const key = JSON.stringify([method, path, input]);
     let requestId = this.pending.get(key);
     if (!requestId) {
       requestId = newId();
       this.pending.set(key, requestId);
     }
-    return workspaceRequest<T>('POST', path, agentSession.token, { ...input, requestId }).then(result => {
+    return workspaceRequest<T>(method, path, agentSession.token, { ...input, requestId }).then(result => {
       this.pending.delete(key);
       return result;
     }, error => {
@@ -778,19 +794,7 @@ Page({
   },
 
   putRequest<T>(path: string, input: object) {
-    const key = JSON.stringify(['PUT', path, input]);
-    let requestId = this.pending.get(key);
-    if (!requestId) {
-      requestId = newId();
-      this.pending.set(key, requestId);
-    }
-    return workspaceRequest<T>('PUT', path, agentSession.token, { ...input, requestId }).then(result => {
-      this.pending.delete(key);
-      return result;
-    }, error => {
-      if (error instanceof WorkspaceError && error.status < 500) this.pending.delete(key);
-      throw error;
-    });
+    return this.request<T>(path, input, 'PUT');
   },
 
   notify(text: string) {
@@ -1180,7 +1184,7 @@ Page({
       catalogPriceText: catalog ? `¥${money(catalog.priceCents)}` : '',
       partyId,
       originalPriceSource: source, remember: Boolean(partyId), forgetRegular: false, error: '',
-      createAndRemember: !partyId && customerName !== '未命名客户',
+      createAndRemember: false,
       rememberTouched: false,
       openedRevision: this.draft.revision, identity: priceIdentity(customer, line),
       canSaveToCatalog: !catalog && !line.catalogVariantId && Boolean(line.product.trim()),
@@ -1204,12 +1208,14 @@ Page({
   editPriceModalInput(event: WechatMiniprogram.Input) {
     const sheet = this.data.priceEditSheet;
     if (!sheet) return;
+    this.retirePreview();
     this.setData({ priceEditSheet: { ...sheet, price: event.detail.value, error: '' } });
   },
 
   clearPriceEditInput() {
     const sheet = this.data.priceEditSheet;
     if (this.data.busy || !sheet) return;
+    this.retirePreview();
     this.setData({ priceEditSheet: { ...sheet, price: '', error: '' }, priceEditFocus: true });
   },
 
@@ -1431,8 +1437,8 @@ Page({
     const discontinued = line.catalogStatus === 'discontinued';
     const customerName = customer.customer.trim() || '未命名客户';
     const partyId = typeof customer.partyId === 'string' ? customer.partyId : null;
-    const canRemember = Boolean(partyId) || customerName !== '未命名客户';
-    return { lineId: line.id, draftCustomerId: customer.id, identity: priceIdentity(customer, line),
+    const identity = priceIdentity(customer, line);
+    return { lineId: line.id, draftCustomerId: customer.id, identity,
       customerName, showCustomer: false,
       productName: lineNameOnly(line), quantity: line.quantity, unit: line.unit,
       price: typeof line.price === 'string' && validTextPrice(line.price.trim()) ? line.price.trim() : '',
@@ -1442,7 +1448,7 @@ Page({
       originalQuantity: line.quantity, originalUnit: line.unit, originalSpecification: line.specification,
       partyId,
       catalogVariantId: line.catalogVariantId ?? null, product: line.product, brand: line.brand,
-      rememberRegular: canRemember,
+      rememberRegular: this.priceChoices.get(identity) ?? !!partyId,
       canSaveToCatalog: !line.catalogVariantId && Boolean(line.product.trim()),
       catalogMarked: !line.catalogVariantId && Boolean(line.product.trim())
         ? hasCatalogInboxItem({ product: line.product, brand: line.brand, specification: line.specification, unit: line.unit }, customerName)
@@ -1452,7 +1458,7 @@ Page({
   buildPriceRows(): PriceDrawerRow[] {
     const draft = this.draft;
     if (!draft || this.data.confirmed) return [];
-    const cached = this.data.draftSummary?.queue;
+    const cached = this.pendingQueue();
     const queue = cached && cached.draftId === draft.id && cached.revision === draft.revision
       ? cached : buildPendingQueue(draft, false, this.turns, this.memory);
     if (!queue) return [];
@@ -1487,6 +1493,8 @@ Page({
   },
 
   clearDirtyPriceDrawerRow(fresh: PriceDrawerRow, previous: PriceDrawerRow): PriceDrawerRow {
+    this.priceChoices.delete(previous.identity);
+    this.priceChoices.set(fresh.identity, false);
     return { ...fresh, rememberRegular: false, showSpec: previous.showSpec };
   },
 
@@ -1513,6 +1521,7 @@ Page({
         mismatched.add(old.lineId);
         continue;
       }
+      if (samePriceValue(old.price, fresh.price) && old.inputQuantity === fresh.inputQuantity) continue;
       rows.push(this.mergePriceDrawerRow(fresh, old));
       present.add(old.lineId);
     }
@@ -1637,7 +1646,7 @@ Page({
     const { flow } = this.data;
     if (!flow || !flow.task || flow.key !== dataText(event, 'key') || this.locked() ||
       !this.data.orderSheetOpen || this.data.orderSheetTab !== 'pending' ||
-      this.data.draftSummary?.queue.blockers[0]?.key !== flow.key) return;
+      this.pendingQueue()?.blockers[0]?.key !== flow.key) return;
     const task = flow.task;
     if (task.kind === 'image' && task.materialId) return this.submit('', [task.materialId]);
     if (task.kind === 'name' || task.kind === 'duplicate') return this.saveCustomerName(task.draftCustomerId, flow.name, () => {});
@@ -1649,6 +1658,7 @@ Page({
     if (!draft || !flow || !draftSummary || this.locked() || this.data.confirmed ||
       !this.data.orderSheetOpen || this.data.orderSheetTab !== 'pending' || flow.key !== dataText(event, 'key')) return;
     if (flow.task?.kind !== 'measure' || flow.task.review) return;
+    const { draftCustomerId, lineId } = flow.task;
     const unit = dataText(event, 'unit') || flow.unit;
     if (unit !== flow.unit) this.setData({ 'flow.unit': unit });
     const customers = measureEdit(draft, draftSummary.queue, flow, flow.key, unit, !!dataText(event, 'batch'));
@@ -1658,7 +1668,13 @@ Page({
     }
     return this.run(async () => {
       try {
-        await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
+        const { draft: saved } = await this.putRequest<DraftResponse>(`/drafts/${draft.id}`, { revision: draft.revision, customers });
+        // 补单位后服务端会清价重算。仅单题明确确认的原报价可写回，不改熟客价。
+        if (validTextPrice(flow.quote) && !samePriceValue(flow.quote,
+          saved.customers.find(c => c.id === draftCustomerId)!.items.find(l => l.id === lineId)!.price)) {
+          await this.request('/agent/customer-price', { draftId: draft.id, revision: saved.revision,
+            draftCustomerId, lineId, unitPriceCents: yuanToCents(flow.quote) });
+        }
         await this.reload();
         this.scrollOrderSheetTop();
       } catch (error) {
@@ -1678,7 +1694,7 @@ Page({
 
   async saveNextPrice() {
     const { activePriceIndex, activePriceRow } = this.data;
-    if (this.priceDrawerBlocked() || !activePriceRow || !activePriceRow.price.trim() ||
+    if (this.data.drawerVoicePhase || this.priceDrawerBlocked() || !activePriceRow || !activePriceRow.price.trim() ||
       !this.data.orderSheetOpen || this.data.orderSheetTab !== 'pending' || this.data.orderSheetStep !== 'list') return;
     await this.savePriceDrawer();
     if (this.priceDrawerBlocked() || !this.data.orderSheetOpen || this.data.priceDrawerDirty || this.data.priceDrawerError) return;
@@ -1704,7 +1720,7 @@ Page({
       originalQuantity: line.quantity,
       originalUnit: line.unit,
       originalSpecification: line.specification,
-      review: this.data.draftSummary?.queue.blockers.find(b => b.kind === 'measure' && b.lineId === line.id)?.review,
+      review: this.pendingQueue()?.blockers.find(b => b.kind === 'measure' && b.lineId === line.id)?.review,
       hadPrice,
       originalPrice,
       ...flags,
@@ -1881,7 +1897,7 @@ Page({
   openOrderSheet(event?: WechatMiniprogram.TouchEvent, pricesOnly = false): Promise<void> | undefined {
     if (!this.draft || this.data.confirmed || this.locked()) return;
     const data = event?.currentTarget?.dataset || {};
-    const queue = this.data.draftSummary?.queue;
+    const queue = this.pendingQueue();
     const primary = data.action && queue ? queue.primary : null;
     if (data.action && (!queue || !primary || data.action !== primary.action || data.draftId !== this.draft.id ||
       data.revision !== this.draft.revision || queue.revision !== data.revision || queue.draftId !== data.draftId)) return;
@@ -1947,16 +1963,6 @@ Page({
       this.applySheetReentry('pending', rows, keepDirty);
     }
     this.scrollOrderSheetTop();
-  },
-
-  switchOrderSheetTab(event: WechatMiniprogram.TouchEvent): void {
-    const tab = event.currentTarget.dataset.tab === 'pending' ? 'pending' : 'all';
-    if (tab === this.data.orderSheetTab && this.data.orderSheetStep === 'list') return;
-    this.resetDrawerVoice();
-    this.resetQuickPriceBar();
-    this.lineTouch = null;
-    const priceDrawerRows = this.data.priceDrawerRows;
-    this.overlays().switchOrderSheetTab(this.sheetPatch(tab, priceDrawerRows, this.data.priceDrawerDirty));
   },
 
   onOrderSheetMaskTap(): void {
@@ -2189,11 +2195,10 @@ Page({
     });
   },
 
-  armUndoDelete() {
-    this.timers().set('undoDelete', () => {
-      this.deletedLine = null;
-      if (this.data.undoDeleteBar) this.setData({ undoDeleteBar: null });
-    }, UNDO_DELETE_MS);
+  armUndoDelete(ms = UNDO_DELETE_MS) {
+    if (ms <= 0) return this.resetUndoDelete();
+    this.undoUntil = Date.now() + ms;
+    this.timers().set('undoDelete', () => this.resetUndoDelete(), ms);
   },
 
   undoDeleteLine(): Promise<void> | undefined {
@@ -2247,6 +2252,12 @@ Page({
     this.patchDrawerRow(dataText(event, 'line') || this.data.activePriceLineId, 'price', String(event.detail.value ?? ''));
   },
 
+  retirePreview() {
+    if (this.data.sheetPreview) this.backToSheetList();
+    const i = this.data.turns.findIndex(t => t.preview?.active);
+    if (i >= 0) this.setData({ [`turns[${i}].preview`]: null });
+  },
+
   patchDrawerRow(lineId: string, key: 'price' | 'inputUnit' | 'inputQuantity' | 'inputSpecification', value: string, focus = false) {
     if (this.priceDrawerBlocked()) return;
     const rows = this.data.priceDrawerRows.slice();
@@ -2265,10 +2276,13 @@ Page({
       changes.recheck = changed ? row.recheck || (item && item.reviews) || [] : null;
       changes.price = '';
       changes.rememberRegular = false;
+      this.priceChoices.set(row.identity, false);
       changes.refButtons = [];
     }
     rows[index] = { ...row, ...changes };
     const dirty = Boolean(this.priceDrawerCustomers(rows));
+    if (dirty) this.retirePreview();
+    if (this.data.drawerVoicePhase) this.resetDrawerVoice();
     const active = rows.findIndex(entry => entry.lineId === this.data.activePriceLineId);
     const patch: Record<string, unknown> = { priceDrawerFocusId: '', priceDrawerError: '', priceDrawerDirty: dirty,
       priceDrawerFilledCount: this.countFilledDrawerRows(rows) };
@@ -2294,6 +2308,7 @@ Page({
     const index = this.data.priceDrawerRows.findIndex(entry => entry.lineId === row.lineId);
     if (index < 0) return;
     const rememberRegular = !row.rememberRegular;
+    this.priceChoices.set(row.identity, rememberRegular);
     this.setData({ [`priceDrawerRows[${index}].rememberRegular`]: rememberRegular,
       'activePriceRow.rememberRegular': rememberRegular });
   },
@@ -2361,7 +2376,6 @@ Page({
       this.collapseSwipe();
       return;
     }
-    if (this.priceDrawerBlocked()) return;
     void this.recordDrawerVoice('row', lineId);
   },
 
@@ -2371,7 +2385,6 @@ Page({
       this.stopDrawerVoice();
       return;
     }
-    if (this.priceDrawerBlocked()) return;
     void this.recordDrawerVoice('batch');
   },
 
@@ -2385,13 +2398,26 @@ Page({
     this.drawerVoiceCapture.stop();
   },
 
+  canRecordPrice(lineId = '') {
+    const d = this.data;
+    return d.orderSheetOpen && d.orderSheetTab === 'pending' && d.orderSheetStep === 'list' &&
+      d.flow && d.flow.phase === 'prices' && d.priceDrawerRows.some(r => !r.recheck && (!lineId || r.lineId === lineId));
+  },
+
   async recordDrawerVoice(target: 'row' | 'batch', lineId = '') {
     const draft = this.draft;
-    if (!draft || this.data.drawerVoicePhase) return;
+    if (!draft || this.data.drawerVoicePhase || !this.canRecordPrice(lineId) || this.priceDrawerBlocked()) return;
     this.resetDrawerVoice();
     const runId = ++this.drawerVoiceRunId;
     const generation = this.generation;
-    const current = () => runId === this.drawerVoiceRunId && generation === this.generation;
+    const token = agentSession.token;
+    const turn = () => this.turns.length && this.turns[this.turns.length - 1].id;
+    const origin = turn();
+    const rows = this.data.priceDrawerRows.map(r => r.identity);
+    const current = () => runId === this.drawerVoiceRunId && generation === this.generation &&
+      token === agentSession.token && this.draft && draft.id === this.draft.id && draft.revision === this.draft.revision &&
+      origin === turn() && this.canRecordPrice(lineId) && rows.length === this.data.priceDrawerRows.length &&
+      rows.every((id, i) => id === this.data.priceDrawerRows[i].identity);
     this.setData({ drawerVoiceTarget: target, drawerVoiceLineId: target === 'row' ? lineId : '',
       drawerVoicePhase: '准备录音', priceDrawerError: '' });
     try {
@@ -2406,7 +2432,7 @@ Page({
       if (!current()) return;
       const result = await transcribeVoice(draft, bytes, agentSession.token, true);
       if (!current()) return;
-      if (result.draftId !== this.draft?.id || result.revision !== this.draft.revision) {
+      if (result.draftId !== draft.id || result.revision !== draft.revision) {
         this.notify('本趟订单有变动，请重新说一次单价');
         return;
       }
@@ -2417,7 +2443,7 @@ Page({
         (error instanceof WorkspaceError && error.status < 500)) this.notify(error.message);
       else this.notify('语音没听清，请重新说一次单价');
     } finally {
-      if (current()) {
+      if (runId === this.drawerVoiceRunId) {
         this.drawerVoiceCapture = null;
         this.setData({ drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '' });
       }
@@ -2425,7 +2451,7 @@ Page({
   },
 
   applyDrawerSpokenPrices(target: 'row' | 'batch', lineId: string, text: string) {
-    if (this.priceDrawerBlocked()) {
+    if (!this.canRecordPrice(lineId) || this.priceDrawerBlocked()) {
       this.notify('本趟订单有变动，请核对后再填价');
       return;
     }
@@ -2451,7 +2477,7 @@ Page({
   },
 
   fillDrawerPrices(fills: { lineId: string; price: string }[]): boolean {
-    if (this.priceDrawerBlocked()) return false;
+    if (!this.canRecordPrice() || this.priceDrawerBlocked()) return false;
     const values = new Map(fills.map(fill => [fill.lineId, fill.price]));
     const priceFlash: Record<string, boolean> = { ...this.data.priceFlash };
     let filled = 0;
@@ -2463,6 +2489,7 @@ Page({
       return { ...row, price };
     });
     if (!filled) return false;
+    this.retirePreview();
     const activeIndex = priceDrawerRows.findIndex(row => row.lineId === this.data.activePriceLineId);
     const activePatch = activeIndex >= 0
       ? { activePriceRow: priceDrawerRows[activeIndex], activePriceIndex: activeIndex,
@@ -2521,7 +2548,7 @@ Page({
 
   savePriceDrawer(): Promise<void> | undefined {
     const draft = this.draft;
-    if (!draft || this.priceDrawerBlocked()) return;
+    if (!draft || this.priceDrawerBlocked() || this.data.drawerVoicePhase) return;
     const invalid = this.validatePriceDrawer(this.data.priceDrawerRows);
     if (invalid) {
       this.setData({ priceDrawerError: invalid });
@@ -2539,8 +2566,12 @@ Page({
       && (row.catalogVariantId || row.product.trim()));
     this.setData({ priceDrawerError: '' });
     return this.run(async () => {
+      this.retirePreview();
+      this.pendingPriceSync = true;
+      let written = false;
       try {
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
+        written = true;
         await this.reload();
         this.timers().clear('drawerHighlight');
         const nextRows = this.buildPriceRows();
@@ -2551,7 +2582,6 @@ Page({
         let failed = 0;
         const resolvedParties = new Map<string, string>();
         const failedCustomers = new Set<string>();
-        let linkedAny = false;
         const ensurePartyId = async (row: PriceDrawerRow): Promise<string | null> => {
           const currentDraft = this.draft;
           const currentCustomer = currentDraft?.customers.find(entry => entry.id === row.draftCustomerId);
@@ -2571,7 +2601,6 @@ Page({
             choice: 'existing', customerId, remember: false,
           });
           await this.reload();
-          linkedAny = true;
           if (!this.draft?.customers.some(c => c.id === row.draftCustomerId && c.partyId === customerId)) return null;
           resolvedParties.set(row.draftCustomerId, customerId);
           return customerId;
@@ -2613,11 +2642,6 @@ Page({
             failed += 1;
           }
         }
-        if (linkedAny) {
-          const syncedRows = this.buildPriceRows();
-          this.setData({ priceDrawerRows: syncedRows,
-            priceDrawerFilledCount: this.countFilledDrawerRows(syncedRows) });
-        }
         if (failed > 0) {
           this.setData({ priceDrawerError: ambiguousMessage
             ? `单价已保存到本单，但有 ${failed} 项熟客价未记住：${ambiguousMessage}`
@@ -2627,6 +2651,8 @@ Page({
           if (typeof wx.showToast === 'function') wx.showToast({ title: `已保存并记住 ${remembered} 项熟客价`, icon: 'success' });
         } else if (typeof wx.showToast === 'function') wx.showToast({ title: '已保存修改', icon: 'success' });
       } catch (error) {
+        if (written || !(error instanceof WorkspaceError) || error.status >= 500) this.setData({ refreshFailed: true });
+        else this.pendingPriceSync = false;
         if (error instanceof WorkspaceError && error.code === 'draft_confirmed') {
           this.closeOrderSheet();
           await this.reloadAfterConflict(error, draftConflicts);
@@ -2653,6 +2679,7 @@ Page({
         await this.request<DraftResponse>(`/drafts/${draft.id}/conflicts/${id}/resolve`, {
           revision: draft.revision, action,
         });
+        if (card.resolved.length) this.storeReviews([...this.reviews, ...card.resolved]);
         await this.reload();
         this.setData({ priceDrawerError: '', error: '' });
         this.notify(action === 'keep' ? '已保留原明细' : '已更新数量');
@@ -2665,6 +2692,8 @@ Page({
   },
 
   blockPreview(): boolean {
+    if (this.data.drawerVoicePhase || this.data.voicePhase || this.data.priceDrawerDirty ||
+      this.data.priceEditSheet || this.pendingPriceSync) return true;
     if (!this.priceDrawerBlocked() && !(this.data.orderSheetOpen && this.data.priceDrawerRows.some(row => row.recheck))) return false;
     if (!this.locked() && !this.data.confirmed) {
       if (this.data.orderSheetOpen) this.focusPendingTab();
@@ -2675,8 +2704,8 @@ Page({
 
   previewInSheet(): Promise<void> | undefined {
     const draft = this.draft;
-    if (!draft || this.data.confirmed || this.locked()) return;
-    const queue = this.data.draftSummary?.queue;
+    if (!draft || this.data.confirmed || this.locked() || this.data.drawerVoicePhase) return;
+    const queue = this.pendingQueue();
     if (!queue || queue.draftId !== draft.id || queue.revision !== draft.revision) {
       this.setData({ priceDrawerError: '本趟订单有变动，请核对后再预览' });
       return;
@@ -2687,13 +2716,13 @@ Page({
       this.setData({ priceDrawerError: invalid ? `${invalid}；请先点「保存价格」后再预览` : '请先点「保存价格」后再预览' });
       return;
     }
-    const pendingConflicts = this.data.draftSummary?.pendingConflicts ?? [];
+    const pendingConflicts = queue.conflicts;
     if (pendingConflicts.length > 0) {
       this.focusPendingTab();
       this.setData({ priceDrawerError: `还有 ${pendingConflicts.length} 处图片数量冲突未确认，请先在待处理中处理` });
       return;
     }
-    const unnamed = this.data.draftSummary?.unnamedCustomers ?? [];
+    const unnamed = this.data.draftSummary!.unnamedCustomers;
     if (unnamed.length > 0) {
       const first = unnamed[0];
       const customer = draft.customers.find(entry => entry.id === first.id);
@@ -2846,9 +2875,8 @@ Page({
     await this.run(async () => {
       try {
         await this.request('/agent/price-adopt', { draftId: draft.id, revision: draft.revision, lines });
-        if (this.data.sheetPreview) this.backToSheetList();
-        this.awaitingAdoptReload = true;
-        this.render();
+        this.retirePreview();
+        this.pendingPriceSync = true;
         try { await this.reload(); }
         catch (error) { this.setData({ refreshFailed: true }); throw error; }
         if (typeof wx.showToast === 'function') wx.showToast({ title: '已填入单价', icon: 'success' });

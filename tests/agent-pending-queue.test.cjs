@@ -119,7 +119,7 @@ test('P0: repeated references do not double-count stores, lines, conflicts, roun
 });
 
 test('P0: only the current draft price determines fill or preview, without adopting suggestions', () => {
-  for (const price of [null, undefined, '   ', '0', '-1', '0.013', 99, 'Infinity']) {
+  for (const price of [null, undefined, '   ']) {
     const input = draft(shop('A', [line('a', { price })]));
     const q = buildPendingQueue(input, false, [], memory({ prices: [{ lineId: 'a', unitPriceCents: 123 }] }));
     assert.equal(q.blockerCount, 0);
@@ -140,8 +140,12 @@ test('P0: stale, failed, undone and historical answers never become actionable a
   const latest = turn([question(['改', '不改'])]);
   assert.deepEqual(kinds(buildPendingQueue(input, false, [latest])), ['question']);
   const undone = { ...latest, events: [...latest.events, event('undo', { revision: 8 })] };
-  for (const turns of [[undone], [latest, turn([])], [{ ...latest, status: 'failed' }],
-    [{ ...latest, status: 'running' }], [{ ...latest, events: [question(['改']), event('end', { revision: 6 })] }]]) {
+  for (const turns of [[latest, turn([])], [{ ...latest, events: [question(['改']), event('end', { revision: 6 })] }]]) {
+    const [task] = buildPendingQueue(input, false, turns).blockers;
+    assert.equal(task.kind, 'question');
+    assert.ok(task.review, '历史问题保留核对入口');
+  }
+  for (const turns of [[undone], [{ ...latest, status: 'failed' }], [{ ...latest, status: 'running' }]]) {
     assert.deepEqual(buildPendingQueue(input, false, turns).blockers, []);
   }
   assert.equal(buildPendingQueue(input, true, [latest]), null);
@@ -412,4 +416,35 @@ test('mixed turns retain committed photo failures independently of terminal stat
     assert.equal(queue(mixed, { ...retry, events: [...retry.events, event('undo', {})] }).failedImageCount, 1);
     assert.equal(queue({ ...mixed, events: [...mixed.events, event('undo', {})] }).primary.stage, 3);
   }
+});
+
+test('queue rejects malformed prices and untrimmed quantities exactly where flexible preview rejects them', () => {
+  for (const fields of [{ quantity: ' 2 ' }, ...['0', '0.00', '-1', '0.013', 'Infinity', 99].map(price => ({ price }))]) {
+    const d = draft(shop('店', [line('a', fields)]));
+    const queue = buildPendingQueue(d, false);
+    assert.throws(() => previewTrip(d, true));
+    assert.deepEqual(kinds(queue), [fields.quantity ? 'measure' : 'amount']);
+    assert.equal(queue.priceCount, 0);
+    assert.equal(queue.primary.stage, 1);
+  }
+});
+
+test('questions survive all 60 turns, only unique explicit answers or source undo resolve them', () => {
+  const d = draft(shop('甲', [line('a')]));
+  const name = { text: '客户名称应为甲店还是甲店南店？', customer: '甲', options: ['甲店', '甲店南店'] };
+  const place = { text: '放在哪？', customer: '甲', options: ['前台', '仓库'] };
+  const first = turn([asks(name, place), step(0, 'failed')], null, { id: 'source', materialIds: ['m'] });
+  const queries = Array.from({ length: 59 }, (_, i) => turn([], null, { id: 'query' + i, text: '甲店' }));
+  const q = buildPendingQueue(d, false, [first, ...queries]);
+  assert.deepEqual(q.questions, [name, place]);
+  assert.deepEqual(kinds(q), ['question', 'question', 'image']);
+  assert.ok(q.blockers.slice(0, 2).every(b => b.turnId === 'source' && b.review));
+  const answer = turn([event('plan', { steps: [{ id: 'edit', text: '按你的回答改订单' }] })], null,
+    { id: 'answer', text: '甲店南店' });
+  const answered = buildPendingQueue(d, false, [first, answer, queries[0]]);
+  assert.deepEqual(answered.questions, [place]);
+  assert.deepEqual(buildPendingQueue(d, false, [first, { ...answer, status: 'failed' }]).questions, [name, place]);
+  assert.deepEqual(buildPendingQueue(d, false, [first, { ...answer, events: [...answer.events, event('undo', {})] }]).questions, [name, place]);
+  const undone = { ...first, events: [...first.events, event('undo', {})] };
+  assert.equal(buildPendingQueue(d, false, [undone, ...queries]).blockerCount, 0);
 });

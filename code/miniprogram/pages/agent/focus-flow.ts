@@ -18,7 +18,8 @@ type Baseline = {
 };
 
 const ref = (shop: string, line: string) => JSON.stringify([shop, line]);
-const missingUnit = (line: { product: string; unit: string }) => line.product?.trim() && !line.unit?.trim();
+const missingUnit = (line: { product: string; unit: string; price: string | null }) =>
+  (line.product || '').trim() && !(line.unit || '').trim() && !(line.price || '').trim();
 
 // 只按最新队列推进，不按点击次数推进。题号跨 revision 稳定，写入仍用带版本的完整 key。
 export function nextFocus(draft: TripDraft, queue: PendingQueue, previous: Baseline | null, enter = false) {
@@ -26,7 +27,7 @@ export function nextFocus(draft: TripDraft, queue: PendingQueue, previous: Basel
   const { draftId, blockers, blockerCount, priceCount, knownTotalCents } = queue;
   const old = previous && previous.draftId === draftId ? previous : null;
   const first = blockers.length ? blockers[0] : null;
-  const starting = first && old?.phase !== 'question';
+  const starting = first && (!old || old.phase !== 'question');
   const missing = old && !starting ? old.missing : queue.prices.map(p => ref(p.draftCustomerId, p.lineId));
   const beforeCents = old && !starting ? old.beforeCents : knownTotalCents;
   const seen = [...new Set([...(old && !starting ? old.seen : []),
@@ -37,9 +38,10 @@ export function nextFocus(draft: TripDraft, queue: PendingQueue, previous: Basel
   const lineId = first && 'lineId' in first ? first.lineId : '';
   const shop = draft.customers.find(c => c.id === id);
   const line = shop && shop.items.find(l => l.id === lineId);
+  const unit = line && line.unit || '';
   const key = first ? first.key : '';
   const keep = old && key && key === old.key;
-  const batch = shop && line && first?.kind === 'measure' && missingUnit(line)
+  const batch = shop && line && first && first.kind === 'measure' && missingUnit(line)
     ? shop.items.filter(missingUnit).length : 0;
   const prices = old && old.phase === 'prices' && !first ? old.prices.filter(p => {
     const c = draft.customers.find(c => c.id === p.draftCustomerId);
@@ -58,12 +60,12 @@ export function nextFocus(draft: TripDraft, queue: PendingQueue, previous: Basel
   const done = count - (first ? blockerCount : phase === 'recount' ? 0 : priceCount);
   const label = first && ({ name: '填店名', customer: '选门店', variant: '选规格', conflict: '图片冲突',
     question: '核对原话', image: '核对漏图', stock: '核库存', product: '缺货品', amount: '核金额',
-    duplicate: '核店名', measure: batch ? '补单位' : first.review ? '核单位' : '补数量' })[first.kind];
+    duplicate: '核店名', measure: !unit.trim() ? '补单位' : first.review ? '核单位' : '补数量' })[first.kind];
   return { draftId, task: first, label: label || '', key, phase, seen, missing, beforeCents, automatic, prices, count, done,
     segments: Array.from({ length: count }, (_, i) => i <= done),
     afterCents: knownTotalCents,
-    customer: shop ? shop.customer : '', product: line ? line.product : '', batch,
-    name: keep ? old.name : '', quantity: keep ? old.quantity : line?.quantity || '', unit: keep ? old.unit : line?.unit || '',
+    customer: shop ? shop.customer : '', product: line ? line.product : '', batch, quote: !unit.trim() ? line && line.price || '' : '',
+    name: keep ? old.name : '', quantity: keep ? old.quantity : line && line.quantity || '', unit: keep ? old.unit : unit,
     photo: first && first.kind === 'image' ? first.materialId :
       line && line.sourceMaterialId || shop && shop.sourceMaterialIds && shop.sourceMaterialIds[0] || '' };
 }
@@ -85,8 +87,8 @@ export function measureEdit(draft: TripDraft, queue: PendingQueue, flow: Focus, 
   if (!unit || quantityIssue(quantity) || batch && (flow.batch < 2 || !['袋', '箱'].includes(unit))) return;
   return draft.customers.map(c => c.id !== b.draftCustomerId ? c : { ...c, items: c.items.map(l => {
     const current = l.id === b.lineId;
-    if (!current && !(batch && missingUnit(l))) return l;
-    return { ...l, unit, quantity: current ? quantity : l.quantity, ...(unit === l.unit ? {} : { price: null, priceSource: null }) };
+    if (batch ? !missingUnit(l) : !current) return l;
+    return { ...l, unit, quantity: current ? quantity : l.quantity, ...(!(l.unit || '').trim() || unit === l.unit ? {} : { price: null, priceSource: null }) };
   }) });
 }
 

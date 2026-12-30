@@ -10,8 +10,8 @@ const draft = (...customers) => ({ id: 'trip', revision: 1, customers });
 const queue = d => buildPendingQueue(d, false);
 const advance = (d, prev = null, enter = false) => nextFocus(d, queue(d), prev, enter);
 
-test('focus: batch is limited to missing units in this shop and clears only their old prices', () => {
-  const d = draft(shop('宋总', line('海螺', { price: '38', priceSource: 'catalog' }), line('章鱼丸'),
+test('focus: batch changes only unquoted rows without units in this shop', () => {
+  const d = draft(shop('宋总', line('海螺'), line('章鱼丸'),
     line('已有单位', { unit: '盒', price: '5' })), shop('北街', line('另店')));
   const q = queue(d), f = advance(d);
   assert.deepEqual([f.phase, f.product, f.batch, f.done, f.count], ['question', '海螺', 2, 0, 3]);
@@ -21,9 +21,9 @@ test('focus: batch is limited to missing units in this shop and clears only thei
   assert.equal(edit(f, f.key, '桶'), undefined);
   const customers = edit({ ...f, quantity: '6' });
   assert.deepEqual(customers[0].items.map(l => [l.quantity, l.unit, l.price]), [['6', '袋', null], ['4', '袋', null], ['4', '盒', '5']]);
-  assert.equal(customers[0].items[0].priceSource, null);
+  assert.equal(customers[0].items[0].priceSource, undefined);
   assert.equal(customers[1].items[0].unit, '');
-  assert.equal(d.customers[0].items[0].price, '38');
+  assert.equal(d.customers[0].items[0].price, null);
   const next = { ...d, customers, revision: 2 };
   const second = advance(next, f);
   assert.deepEqual([second.customer, second.batch, second.done, second.count], ['北街', 1, 2, 3]);
@@ -74,4 +74,25 @@ test('focus: issued totals keep unknown prices separate and do not display a zer
   assert.equal(issuedReceipt(d), '1 家 · 2 样 · 待填价');
   a.price = '3.05';
   assert.equal(issuedReceipt(d), '1 家 · 2 样 · ¥12.20 · 1 样待填价');
+});
+
+test('focus: every quoted source is excluded from the batch count and writes, even as the active task', () => {
+  for (const priceSource of ['spoken', 'manual', 'catalog', 'customer_price', 'customer_history']) {
+    const quoted = line('报价', { price: '28.50', priceSource });
+    const others = [line('海螺'), line('虾丸')];
+    const fixed = line('已定', { unit: '盒', price: '2' });
+    const north = shop('北街', line('海螺'));
+    const d = draft(shop('南街', ...others, quoted, fixed), north);
+    const f = advance(d);
+    assert.equal(f.batch, 2);
+    const next = measureEdit(d, queue(d), f, f.key, '袋', true);
+    assert.deepEqual(next, [shop('南街', ...others.map(l => ({ ...l, unit: '袋' })), quoted, fixed), north]);
+    const current = draft(shop('南街', quoted, ...others), north);
+    const focus = advance(current);
+    assert.equal(focus.batch, 0);
+    assert.equal(focus.quote, '28.50');
+    assert.equal(measureEdit(current, queue(current), focus, focus.key, '袋', true), undefined);
+    assert.deepEqual(measureEdit(current, queue(current), focus, focus.key, '袋', false),
+      [shop('南街', { ...quoted, unit: '袋' }, ...others), north]);
+  }
 });

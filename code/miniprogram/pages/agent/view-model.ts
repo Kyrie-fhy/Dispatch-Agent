@@ -4,7 +4,7 @@ import type { AgentMemoryResponse, CatalogCandidateItem, CatalogPriceItem } from
 import { normalizeMemoryText, type DraftPriceSuggestion } from '../../core/memory';
 import { money, validTextPrice, yuanToCents } from '../../core/orders';
 import type { ItemInput } from '../../core/orders';
-import { buildPendingQueue, pendingLine, remainingQuestions, type PendingQuestion, type PendingQueue } from './pending-queue';
+import { buildPendingQueue, pendingLine, remainingQuestions, type PendingQuestion, type PendingQueue, type Quote } from './pending-queue';
 import type { TripDraft } from '../../core/trips';
 import { catalogHintText, lineMetaLabel, lineNameOnly, priceSourceLabel, productLabel, tripView } from '../order-view';
 
@@ -331,8 +331,8 @@ function latestRecord(turns: readonly AgentTurn[], revision: number) {
 }
 
 export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memory: AgentMemoryResponse | null,
-  candidateCustomerIds: ReadonlySet<string>, reviews?: readonly string[], editing?: readonly string[]) {
-  const queue = buildPendingQueue(draft, false, turns, memory, reviews, editing);
+  candidateCustomerIds: ReadonlySet<string>, reviews?: readonly string[], editing?: readonly string[], quote?: Quote | null) {
+  const queue = buildPendingQueue(draft, false, turns, memory, reviews, editing, quote);
   if (!queue || !Array.isArray(draft.customers) ||
     draft.customers.some(c => !c || !Array.isArray(c.items) || c.items.some(line => !line))) return null;
   const { customerCount, lineCount, priceCount: pendingCount, knownTotalLabel, blockerText } = queue;
@@ -442,7 +442,7 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
     amount: '核对数量与单价', product: '缺品名' };
   const pendingItems = queue.blockers.flatMap(blocker => {
     const kind = blocker.kind;
-    if (kind === 'conflict' || kind === 'name' || kind === 'question') return [];
+    if (kind === 'conflict' || kind === 'name' || kind === 'question' || kind === 'quote') return [];
     const draftCustomerId = 'draftCustomerId' in blocker ? blocker.draftCustomerId : '';
     const lineId = 'lineId' in blocker ? blocker.lineId : '';
     const materialId = kind === 'image' ? blocker.materialId : '';

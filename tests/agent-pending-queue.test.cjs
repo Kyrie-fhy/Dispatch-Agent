@@ -448,3 +448,51 @@ test('questions survive all 60 turns, only unique explicit answers or source und
   const undone = { ...first, events: [...first.events, event('undo', {})] };
   assert.equal(buildPendingQueue(d, false, [undone, ...queries]).blockerCount, 0);
 });
+
+test('question instances only span uninterrupted, unanswered carries and resolve one source and target at a time', () => {
+  const d = draft(shop('甲', [line('x'), line('y')]));
+  const q = { customer: '甲', text: '甲店还是甲店南店？', options: ['甲店', '甲店南店'] };
+  const place = { customer: '甲', text: '放哪里？', options: ['前台', '后门'] };
+  const ask = (id, ...questions) => turn(questions.length ? [asks(...questions)] : [], null, { id });
+  const first = ask('1', q), carried = ask('2', { ...q }), again = ask('3', { ...q }), gap = ask('gap');
+  const queue = (history, ...reviews) => buildPendingQueue(d, false, history, null, reviews);
+  const ids = (...args) => queue(...args).blockers.map(b => b.turnId);
+  const review = queue([first, gap]).blockers[0].review;
+  assert.deepEqual(ids([first, carried, again]), ['1']);
+  assert.deepEqual(ids([first, carried], review), ['2']);
+  const continued = queue([first, carried, gap]).blockers[0].review;
+  assert.deepEqual(ids([first, carried, gap], continued), []);
+  assert.deepEqual(ids([first, carried, again], continued), ['3']);
+  assert.deepEqual(ids([first, gap, again]), ['1', '3']);
+  assert.deepEqual(ids([first, gap, again], review), ['3']);
+  assert.deepEqual(ids([first, { ...gap, status: 'failed' }, again], review), ['3']);
+  assert.deepEqual(ids([first, gap, { ...again, events: [...again.events, event('undo', {})] }], review), []);
+  const other = ask('other', { ...q, lineId: 'x' }, { ...q, lineId: 'y' });
+  const two = queue([other, gap]);
+  assert.equal(two.blockerCount, 2);
+  assert.deepEqual(queue([other, gap], two.blockers[0].review).questions.map(v => v.lineId), ['y']);
+  const answered = turn([event('plan', { steps: [{ id: 'edit', text: '按你的回答改订单' }] })], null,
+    { id: 'answer', text: '甲店南店' });
+  assert.deepEqual(ids([first, answered, again]), ['3']);
+  assert.deepEqual(ids([first, gap, again, answered]), ['1']);
+  assert.deepEqual(queue([ask('multi', q, place), answered]).questions, [place]);
+});
+
+test('a resolved picture conflict and old reviewed question do not suppress an independent third-turn customer question', () => {
+  const c = { id: 'image', lineId: 'x', product: '水饺', existingQuantity: '2', quantity: '3', unit: '箱' };
+  const d = draft(shop('甲', [line('x')], { pendingConflicts: [c] }));
+  const linked = { conflictId: c.id, text: '3 箱怎么处理？', customer: '甲', options: ['保留原明细'] };
+  const name = { text: '客户名称应为甲店还是甲店南店？', customer: '甲', options: ['甲店', '甲店南店'] };
+  const old = turn([asks(linked, name)], null, { id: 'a' }), gap = turn([], null, { id: 'b' });
+  const fresh = turn([asks({ ...name })], null, { id: 'c' });
+  const before = buildPendingQueue(d, false, [old, gap]);
+  const reviewed = [before.blockers[0].review];
+  const history = [old, gap, fresh];
+  const current = buildPendingQueue(d, false, history, null, reviewed);
+  assert.deepEqual(kinds(current), ['question', 'conflict']);
+  reviewed.push(...current.conflicts[0].resolved);
+  delete d.customers[0].pendingConflicts;
+  const after = buildPendingQueue(d, false, history, null, reviewed);
+  assert.deepEqual(after.questions, [name]);
+  assert.equal(after.blockers[0].turnId, 'c');
+});

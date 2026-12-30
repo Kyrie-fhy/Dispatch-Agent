@@ -5,16 +5,21 @@ import { money, quantityIssue, yuanToCents, type ItemInput } from '../../core/or
 import type { CustomerDraft, PendingImageConflict, TripDraft } from '../../core/trips';
 
 const labels = {
-  question: '组追问', image: '张未识别', conflict: '处图片冲突待确认', name: '家待填店名', customer: '家待确认客户',
+  question: '组追问', quote: '项报价待核', image: '张未识别', conflict: '处图片冲突待确认', name: '家待填店名', customer: '家待确认客户',
   duplicate: '家重名', product: '处缺货品', variant: '样待选款', measure: '样核对数量与单位',
   stock: '样已下架', amount: '处金额异常',
 };
 type Kind = keyof typeof labels;
 type LineRef = { draftCustomerId: string; lineId: string };
+export type Quote = LineRef & {
+  draftId: string; revision: number; identity: string; targetUnit: string; quantity: string; originalQuantity: string;
+  price: string; priceSource: ItemInput['priceSource']; product: string; key: string; applied?: boolean; manual?: boolean;
+};
 export type ConflictCard = ReturnType<typeof conflictCard>;
 export type PendingQuestion = Question & Partial<LineRef & { conflictId: string; materialId: string }>;
 type LineKind = 'product' | 'variant' | 'measure' | 'stock' | 'amount';
 export type Blocker = { key: string; review?: string } & (
+  | { kind: 'quote'; message: string }
   | { kind: 'image'; materialId: string; turnId: string }
   | { kind: 'conflict'; conflictId: string } & LineRef
   | { kind: 'name' | 'customer' | 'duplicate'; draftCustomerId: string }
@@ -108,14 +113,18 @@ export function remainingQuestions(raw: readonly PendingQuestion[], conflicts: r
   });
 }
 
-function pendingHistory(turns: readonly AgentTurn[], revision: number) {
+function pendingHistory(turns: readonly AgentTurn[], revision: number, draftId: string, reviews: readonly string[]) {
   const failed = new Map<string, string>();
   const retries = new Map<string, Set<string>>();
   const last = turns && turns[turns.length - 1];
   let round: PendingQueue['round'] = null;
   const unnamed = new Map<string, number>();
-  const raw = new Map<string, { q: PendingQuestion; turnId: string; active: boolean }>();
+  const raw = new Map<string, { q: PendingQuestion; turnId: string; active: boolean; review: string }>();
+  let carry = new Map<string, string>();
   for (const turn of list(turns)) {
+    // 只有上一轮仍在携带的未决问题可延续，断开后同文也属新题。
+    const previous = carry;
+    carry = new Map();
     const events = list(turn.events);
     if (turn.status === 'running' || events.some(e => e.kind === 'undo')) continue;
     const end = events.find(e => e.kind === 'end');
@@ -164,8 +173,8 @@ function pendingHistory(turns: readonly AgentTurn[], revision: number) {
     if (active) round = roundCounts(turn, receipt);
     // 只消解真正答题的唯一匹配选项。只读查询、预览和无关改动不算回答。
     if (events.some(e => e.kind === 'plan' && e.payload && Array.isArray(e.payload.steps) && e.payload.steps.some(s => s.id === 'edit' && s.text === '按你的回答改订单'))) {
-      const matches = [...raw].filter(([, v]) => v.q.options.includes(turn.text));
-      if (matches.length === 1) raw.delete(matches[0][0]);
+      const matches = [...previous.values()].filter(k => raw.get(k)!.q.options.includes(turn.text));
+      if (matches.length === 1) raw.delete(matches[0]);
     }
     for (const q of asks) {
       if (!text(q.text) || !Array.isArray(q.options)) continue;
@@ -173,14 +182,20 @@ function pendingHistory(turns: readonly AgentTurn[], revision: number) {
       if (ids && !q.customer && !q.lineId && !q.draftCustomerId && !q.conflictId && !q.options.length &&
         (!q.materialId || ids.has(q.materialId))) continue;
       const id = JSON.stringify([q.draftCustomerId, q.lineId, q.materialId, q.conflictId, q.customer, q.text, q.options]);
-      raw.set(id, { q, turnId: raw.get(id)?.turnId || turn.id, active });
+      const prior = raw.get(previous.get(id) || '');
+      const turnId = prior && !reviews.includes(prior.review) ? prior.turnId : turn.id;
+      const instance = JSON.stringify([turnId, id]);
+      // 同一题连续携带的末轮也纳入核对凭据，防止回放历史时提前消解上一轮。
+      const review = JSON.stringify([draftId, 'question', turnId, id, ...(turnId === turn.id ? [] : [turn.id])]);
+      carry.set(id, instance);
+      raw.set(instance, { q, turnId, active, review });
     }
   }
   return { raw, round, failed, unnamed };
 }
 
 export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, turns: readonly AgentTurn[] = [],
-  memory?: AgentMemoryResponse | null, reviews: readonly string[] = [], editing: readonly string[] = []): PendingQueue | null {
+  memory?: AgentMemoryResponse | null, reviews: readonly string[] = [], editing: readonly string[] = [], quote?: Quote | null): PendingQueue | null {
   if (!draft || confirmed || !text(draft.id) || !safe(draft.revision) || draft.revision < 0) return null;
   const { id: draftId, revision } = draft;
   const key = (...ids: string[]) => JSON.stringify([draftId, revision, ...ids]);
@@ -190,7 +205,7 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
   const variants = new Set(list(current && current.catalogChoices).map(target));
   const off = new Set(list(current && current.catalogPrices).filter(c => c.status === 'discontinued').map(target));
   const blockers: Blocker[] = [], prices: PendingQueue['prices'] = [];
-  const { raw, round, failed, unnamed } = pendingHistory(turns, revision);
+  const { raw, round, failed, unnamed } = pendingHistory(turns, revision, draftId, reviews);
   for (const [materialId, turnId] of failed) blockers.push({ kind: 'image', materialId, turnId, key: key('image', materialId) });
   const reviewed: string[] = [];
   function reviewable(blocker: Blocker, ...identity: unknown[]) {
@@ -204,6 +219,8 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
     reviewable({ kind: 'image', materialId: '', turnId, key: key('image', turnId, String(i)) }, turnId, i);
   }
   const failedImageCount = blockers.length;
+  if (quote) blockers.push({ kind: 'quote', key: quote.key,
+    message: quote.manual ? '信息已变，重新核对报价' : `${quote.product} · 恢复 ¥${quote.price}/${quote.targetUnit}` });
   const names = new Set<string>(), shops = new Set<string>(), lines = new Set<string>();
   const cards = new Map<string, ConflictCard>();
   let total = 0;
@@ -248,7 +265,9 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
       const reviewLine = (kind: 'measure' | 'stock') => reviewable({ kind, ...ref, key: key(kind, draftCustomerId, lineId) },
         draftCustomerId, shop.partyId, shop.partyId ? null : shop.customer, lineId, line.catalogProductId, line.catalogVariantId,
         line.product, line.brand, line.specification, line.quantity, line.unit);
-      if (quantityMissing || !text(line.unit)) add('measure');
+      if (quantityMissing || !text(line.unit)) {
+        if (!quote || quote.lineId !== lineId || quote.draftCustomerId !== draftCustomerId) add('measure');
+      }
       else if (status === 'unit_mismatch' && priceCents === null) reviewLine('measure');
       if (status === 'discontinued' || off.has(id)) reviewLine('stock');
       if (priceCents === null && line.price != null && (typeof line.price !== 'string' || text(line.price))) add('amount');
@@ -261,20 +280,18 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
   }
   const conflicts = [...cards.values()];
   const questions: PendingQuestion[] = [];
-  for (const [id, { q, turnId, active }] of raw) {
+  for (const [id, { q, turnId, active, review }] of raw) {
     // 留下精确关联，只有冲突处理成功后才记入核对结果。不能按店名消除独立追问。
     const conflict = conflicts.find(c => sameConflict(q, c));
-    const review = JSON.stringify([draftId, 'question', turnId, id]);
     if (conflict) {
       conflict.resolved.push(review);
       continue;
     }
     if (!remainingQuestions([q], [], active ? blockers : undefined).length) continue;
-    const task = { kind: 'question' as const, turnId, key: key('question', turnId, id) };
-    const count = blockers.length;
-    if (active && q.options.length && !reviews.includes(review)) blockers.push(task);
-    else reviewable(task, turnId, id);
-    if (blockers.length > count) questions.push(q);
+    const task = { kind: 'question' as const, turnId, key: key('question', id) };
+    if (reviews.includes(review)) { reviewed.push(review); continue; }
+    blockers.push(active && q.options.length ? task : { ...task, review });
+    questions.push(q);
   }
   const order = Object.keys(labels) as Kind[];
   blockers.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));

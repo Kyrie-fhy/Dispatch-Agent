@@ -58,7 +58,10 @@ function setup(t, initialDraft) {
   agentSession.unsaved = null;
   agentSession.deliveryCustomer = null;
   agentSession.deliveryTarget = null;
+  const storage = new Map();
   global.wx = {
+    getStorageSync: key => storage.get(key),
+    setStorageSync: (key, value) => storage.set(key, structuredClone(value)),
     login: ({ success }) => success({ code: `example-login-${++loginCount}` }),
     request: request => {
       const url = new URL(request.url);
@@ -11945,4 +11948,230 @@ test('individual quote confirmation restores 2850 cents after catalog reassessme
   await page.batchSetMissingUnit(tap({ key: page.data.flow.key, unit: '袋' }));
   assert.equal(previewTrip(current, true).totalCents, 5700);
   assert.equal(page.data.draftSummary.knownTotalCents, 5700);
+});
+
+function interruptedQuote(t, source, fault) {
+  const draft = order(), ctx = setup(t, draft);
+  const shop = draft.customers[0], line = shop.items[0];
+  Object.assign(line, { product: '海螺', unit: '', price: '28.50', priceSource: source });
+  shop.items.push({ ...line, id: 'other', product: '虾丸', price: null, priceSource: null, unit: '袋' });
+  let puts = 0, prices = 0, issued = 0, preview;
+  const failOnce = cause => {
+    if (fault !== cause) return false;
+    fault = '';
+    return true;
+  };
+  ctx.handle(r => {
+    if (r.method === 'PUT') {
+      const saved = wx.getStorageSync('dispatch.agent.quote');
+      assert.equal(saved.draftId, draft.id);
+      assert.equal(saved.priceSource, source);
+      assert.equal(saved.price, '28.50');
+      assert.equal(saved.lineId, line.id);
+      assert.equal(saved.targetUnit, '袋');
+      assert.equal(r.data.revision, draft.revision);
+      assert.equal(r.data.customers[0].items[0].unit, '袋');
+      assert.deepEqual(r.data.customers[0].items[1], shop.items[1]);
+      if (failOnce('putOffline')) { r.fail(); return true; }
+      puts++;
+      Object.assign(line, { unit: '袋', price: '13.80', priceSource: 'catalog' });
+      draft.revision++;
+      if (failOnce('putLost')) r.fail();
+      else r.ok({ draft: structuredClone(draft) });
+    } else if (r.path === '/agent/customer-price') {
+      assert.equal(r.data.draftCustomerId, shop.id);
+      assert.equal(r.data.lineId, line.id);
+      assert.equal(r.data.revision, draft.revision);
+      assert.equal(r.data.unitPriceCents, 2850);
+      assert.ok(!r.data.rememberRegular);
+      if (failOnce('priceOffline') || failOnce('retry')) r.fail();
+      else if (failOnce('409')) {
+        shop.items[1].quantity = '5';
+        draft.revision++;
+        r.ok({ error: 'draft_changed', message: '草稿已变化' }, 409);
+      } else if (failOnce('500')) r.ok({ error: 'unavailable', message: '服务中断' }, 500);
+      else {
+        prices++;
+        Object.assign(line, { price: '28.50', priceSource: 'manual' });
+        draft.revision++;
+        if (failOnce('priceLost')) r.fail();
+        else r.ok({});
+      }
+    } else if (r.path === '/trips/preview') {
+      preview = { ...previewTrip(draft, true), draftId: draft.id, revision: draft.revision, previewId: 'final', choices: [null] };
+      r.ok({ preview });
+    } else if (r.path === '/trips/confirm') {
+      assert.equal(r.data.previewId, preview.previewId);
+      issued = preview.totalCents;
+      ctx.setConfirmed(true, preview.previewId);
+      r.ok({ picking: [] });
+    } else return false;
+    return true;
+  });
+  return { ...ctx, draft, shop, line, result: () => ({ puts, prices, issued }) };
+}
+
+async function startQuote(ctx) {
+  const { page } = ctx;
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  const original = tap({ key: page.data.flow.key, unit: '袋' });
+  await page.batchSetMissingUnit(original);
+  return original;
+}
+
+async function assertIssueBlocked(page, requests, id) {
+  assert.equal(page.data.draftSummary.queue.primary.stage, 1);
+  await page.previewShortcut();
+  await page.previewInSheet();
+  await page.confirm(tap({ id }));
+  page.setData({ sheetPreview: { id }, orderSheetStep: 'preview' });
+  await page.confirmSheetPreview();
+  assert.ok(!requests.some(r => ['/agent/turns', '/trips/preview', '/trips/confirm'].includes(r.path)));
+  page.backToSheetList();
+}
+
+for (const source of ['spoken', 'manual']) for (const fault of [
+  'putOffline', 'putLost', 'priceOffline', '409', '500', 'priceLost', 'retry',
+]) test('quoted unit reconciles ' + source + ' after ' + fault + ' before either confirmation', async t => {
+  const ctx = interruptedQuote(t, source, fault);
+  const { draft, requests, pageFor, event, setTurns, result } = ctx;
+  let { page } = ctx;
+  const original = await startQuote(ctx);
+  assert.equal(page.data.flow.task.kind, 'quote');
+  assert.match(page.data.flow.task.message, /恢复 ¥28.50\/袋/);
+  if (!fault.startsWith('put')) assert.equal(wx.getStorageSync('dispatch.agent.quote').revision, 2);
+  await assertIssueBlocked(page, requests, 'old');
+  if (fault === 'retry') {
+    const before = requests.length;
+    await page.batchSetMissingUnit(original);
+    assert.equal(requests[before].path, '/agent/conversation');
+  } else {
+    page.onHide();
+    page = pageFor('agent');
+    t.after(() => page.onHide());
+    if (ctx.line.unit) {
+      const preview = { ...previewTrip(draft, true), draftId: draft.id, revision: draft.revision, previewId: 'old', choices: [null] };
+      setTurns([{ id: 'chat', revision: draft.revision, text: '帮我预览一下', status: 'completed', materialIds: [],
+        events: [event('preview', { preview }), event('end', { revision: draft.revision, status: 'completed' })] }]);
+    }
+    await page.onShow();
+    if (fault !== 'priceLost') {
+      await page.reload();
+      if (ctx.line.unit) assert.equal(page.data.turns[0].preview.active, false);
+      page.openOrderSheet(tap({ tab: 'pending' }));
+      await assertIssueBlocked(page, requests, 'old');
+      assert.equal(page.data.flow.task.kind, 'quote');
+      const before = requests.length;
+      await page.batchSetMissingUnit(tap({ key: page.data.flow.key }));
+      assert.equal(requests[before].path, '/agent/conversation');
+    }
+  }
+  assert.ok(!wx.getStorageSync('dispatch.agent.quote'));
+  assert.equal(page.data.draftSummary.queue.blockerCount, 0);
+  assert.equal(page.data.draftSummary.knownTotalCents, 5700);
+  if (fault === '409') assert.equal(ctx.shop.items[1].quantity, '5');
+  if (!page.data.orderSheetOpen) page.openOrderSheet(tap({ tab: 'all' }));
+  await page.previewInSheet();
+  await page.confirmSheetPreview();
+  assert.deepEqual(result(), { puts: 1, prices: 1, issued: 5700 });
+  assert.equal(requests.filter(r => r.path === '/trips/confirm').length, 1);
+  assert.equal(requests.filter(r => r.path.startsWith('/customers')).length, 0);
+});
+
+test('quote retry requires explicit review after reassignment, product changes or a new human price', async t => {
+  const render = fs.existsSync(wcc) && compileAgentTemplate();
+  for (const source of ['manual', 'spoken']) for (const change of [
+    ({ shop }) => { shop.partyId = '北店'; }, ({ shop }) => { shop.customer = '北店'; },
+    ({ line }) => { line.brand = '新品牌'; }, ({ line }) => { line.specification = '500g'; },
+    ({ line }) => { line.product = '虾饼'; }, ({ line }) => { line.unit = '箱'; },
+    ({ line }) => Object.assign(line, { price: '45.50', priceSource: 'manual' }),
+    ({ line }) => Object.assign(line, { price: '45.50', priceSource: 'spoken' }),
+    ({ shop }) => { shop.items.shift(); },
+  ]) {
+    const ctx = interruptedQuote(t, source, 'priceOffline'), { page, requests, draft } = ctx;
+    await startQuote(ctx);
+    if (render) assert.match(render(page.data).text, /恢复 ¥28.50\/袋/);
+    change(ctx); draft.revision++;
+    let confirm = false;
+    wx.showModal = spec => spec.success({ confirm });
+    const retry = () => page.batchSetMissingUnit(tap({ key: page.data.flow.key }));
+    await retry();
+    await page.reload();
+    assert.equal(page.data.flow.task.kind, 'quote');
+    if (render) assert.match(render(page.data).text, /重新核对报价/);
+    await assertIssueBlocked(page, requests, 'old');
+    confirm = true;
+    await retry();
+    assert.equal(page.quote, null);
+    assert.equal(requests.filter(r => r.path === '/agent/customer-price').length, 1);
+    assert.equal(ctx.result().prices, 0);
+  }
+});
+
+test('quote fence cannot start without durable storage and never follows a confirmed or replaced trip', async t => {
+  for (const state of ['storage', 'confirmed', 'replaced']) {
+    const ctx = interruptedQuote(t, 'spoken', 'priceOffline');
+    if (state === 'storage') wx.setStorageSync = () => { throw Error('storage full'); };
+    await startQuote(ctx);
+    if (state === 'storage') {
+      assert.equal(ctx.requests.filter(r => r.method === 'PUT').length, 0);
+      assert.equal(ctx.page.data.flow.task.kind, 'measure');
+    } else {
+      if (state === 'confirmed') ctx.setConfirmed(true, 'issued');
+      else ctx.setDraft({ ...order(), id: 'next' });
+      await ctx.page.reload();
+      assert.equal(ctx.page.quote, null);
+      assert.ok(!wx.getStorageSync('dispatch.agent.quote'));
+    }
+  }
+});
+
+test('a third-turn new line reopens the same customer question at all four entry points after review and restart', async t => {
+  const draft = order(), { page, pageFor, requests, event, setTurns } = bookFixture(t, draft);
+  const shop = draft.customers[0];
+  shop.customer = '甲店';
+  shop.items[0].product = '豆皮';
+  const q = { text: '客户名称应为甲店还是甲店南店？', customer: '甲店', options: ['甲店', '甲店南店'] };
+  const ask = () => event('questions', { questions: [{ ...q }] });
+  const turn = (id, text, ...events) => ({ id, text, materialIds: [], status: 'completed', revision: draft.revision,
+    events: [...events, event('end', { revision: draft.revision, status: 'completed' })] });
+  const turns = [turn('first', '甲店豆皮2箱', ask()), turn('read', '查一下取货情况')];
+  setTurns(turns);
+  wx.showModal = spec => spec.success({ confirm: true });
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  const old = tap({ key: page.data.flow.key });
+  page.reviewPending(old);
+  assert.equal(page.data.draftSummary.queue.blockerCount, 0);
+  page.onHide();
+  draft.revision++;
+  shop.items.push({ ...shop.items[0], id: 'shrimp', product: '虾丸', unit: '袋' });
+  turns.push(turn('third', '甲店虾丸2袋，这次也可能是甲店南店。', event('change', { lines: ['新增虾丸'] }), ask()));
+  const next = pageFor('agent');
+  t.after(() => next.onHide());
+  await next.onShow();
+  await next.reload();
+  assert.equal(next.data.pendingQuestions.length, 1);
+  assert.equal(next.data.pendingQuestions[0].turnId, 'third');
+  assert.equal(next.data.pendingQuestions[0].canAnswer, true);
+  assert.equal(next.data.draftSummary.queue.blockers[0].turnId, 'third');
+  await next.answer(tap({ turn: 'first', option: '甲店' }));
+  next.reviewPending(old);
+  next.openOrderSheet(tap({ action: 'openPending', tab: 'pending' }));
+  await assertIssueBlocked(next, requests, 'old');
+  const preview = { ...previewTrip(draft, true), draftId: draft.id, revision: draft.revision, previewId: 'chat', choices: [null] };
+  turns.push(turn('preview', '帮我预览一下', event('preview', { preview })));
+  await next.reload();
+  next.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(next.data.turns.at(-1).preview.active, false);
+  await next.answer(tap({ turn: 'third', option: '甲店' }));
+  await assertIssueBlocked(next, requests, 'chat');
+  assert.equal(next.data.flow.task.turnId, 'third');
+  next.reviewPending(tap({ key: next.data.flow.key }));
+  await next.reload();
+  assert.equal(next.data.draftSummary.queue.primary.stage, 3);
+  await next.previewInSheet();
+  await next.confirmSheetPreview();
+  assert.equal(requests.filter(r => r.path === '/trips/confirm').length, 1);
 });

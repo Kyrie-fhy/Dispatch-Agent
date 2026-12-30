@@ -59,12 +59,12 @@ export function nextFocus(draft: TripDraft, queue: PendingQueue, previous: Basel
   const count = phase === 'question' || phase === 'recount' ? seen.length : prices.length;
   const done = count - (first ? blockerCount : phase === 'recount' ? 0 : priceCount);
   const label = first && ({ name: '填店名', customer: '选门店', variant: '选规格', conflict: '图片冲突',
-    question: '核对原话', image: '核对漏图', stock: '核库存', product: '缺货品', amount: '核金额',
+    quote: '核报价', question: '核对原话', image: '核对漏图', stock: '核库存', product: '缺货品', amount: '核金额',
     duplicate: '核店名', measure: !unit.trim() ? '补单位' : first.review ? '核单位' : '补数量' })[first.kind];
   return { draftId, task: first, label: label || '', key, phase, seen, missing, beforeCents, automatic, prices, count, done,
     segments: Array.from({ length: count }, (_, i) => i <= done),
     afterCents: knownTotalCents,
-    customer: shop ? shop.customer : '', product: line ? line.product : '', batch, quote: !unit.trim() ? line && line.price || '' : '',
+    customer: shop ? shop.customer : '', product: line ? line.product : '', batch, quote: !unit.trim() && line && typeof line.price === 'string' ? line.price.trim() : '',
     name: keep ? old.name : '', quantity: keep ? old.quantity : line && line.quantity || '', unit: keep ? old.unit : unit,
     photo: first && first.kind === 'image' ? first.materialId :
       line && line.sourceMaterialId || shop && shop.sourceMaterialIds && shop.sourceMaterialIds[0] || '' };
@@ -85,6 +85,10 @@ export function measureEdit(draft: TripDraft, queue: PendingQueue, flow: Focus, 
   const quantity = flow.quantity.trim();
   unit = unit.trim();
   if (!unit || quantityIssue(quantity) || batch && (flow.batch < 2 || !['袋', '箱'].includes(unit))) return;
+  return withUnit(draft, b, quantity, unit, batch);
+}
+
+export function withUnit(draft: TripDraft, b: Ref, quantity: string, unit: string, batch = false) {
   return draft.customers.map(c => c.id !== b.draftCustomerId ? c : { ...c, items: c.items.map(l => {
     const current = l.id === b.lineId;
     if (batch ? !missingUnit(l) : !current) return l;

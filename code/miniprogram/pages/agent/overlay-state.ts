@@ -382,7 +382,6 @@ export function createOverlayController(host: OverlayHost, timers: TimerRegistry
         priceDrawerError: '',
         priceDrawerFocusId: '',
         priceDrawerFilledCount: 0,
-        quickPriceActionLabel: '下一项',
       };
       for (const key of TOP_OVERLAY_KEYS) {
         topPhases[key] = 'closed';

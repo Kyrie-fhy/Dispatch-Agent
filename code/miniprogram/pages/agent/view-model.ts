@@ -317,14 +317,17 @@ export function deliverySummaryView(progress: DeliveryProgress) {
       (shop.pendingPrices ? ` · ${shop.pendingPrices} 项待补价` : '') })) };
 }
 
-function reportTurnId(turns: readonly AgentTurn[]): string {
-  const turn = turns[turns.length - 1];
-  if (!turn || turn.status !== 'completed') return '';
-  const events = Array.isArray(turn.events) ? turn.events : [];
-  if (events.some(event => event.kind === 'undo' || event.kind === 'preview' ||
-    event.kind === 'delivery_proposal' || event.kind === 'delivery_applied')) return '';
-  const end = events.find(event => event.kind === 'end');
-  return end && end.payload && roundReceiptView(end.payload.roundReceipt) ? turn.id : '';
+// 单图和纯文字通常没有 roundReceipt。只借用有效录单回合的位置，金额和动作始终取当前草稿。
+function latestRecord(turns: readonly AgentTurn[], revision: number) {
+  return [...turns].reverse().find(turn => {
+    if (!turn || turn.status !== 'completed' || !Array.isArray(turn.events)) return false;
+    const events = turn.events;
+    if (events.some(e => e.kind === 'undo' || e.kind === 'preview' ||
+      e.kind === 'delivery_proposal' || e.kind === 'delivery_applied')) return false;
+    const end = events.find(e => e.kind === 'end')?.payload;
+    return end && Number.isSafeInteger(end.revision) && end.revision <= revision && (roundReceiptView(end.roundReceipt) ||
+      events.some(e => e.kind === 'change' && Array.isArray(e.payload.lines) && e.payload.lines.length));
+  });
 }
 
 export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memory: AgentMemoryResponse | null,
@@ -422,11 +425,14 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
       itemsSummary: customerItemsSummary(customer.items),
       sourceTextExcerpt: customer.sourceTextExcerpt || '' }]);
   const hasTodo = !!(blockerText || pendingCount);
-  const reportId = reportTurnId(turns);
-  const round = queue.round && queue.round.turnId === reportId ? queue.round : null;
-  const reportTitle = reportId && (round ? `本轮 ${round.imageCount} 张图 · ` : '') + `本趟 ${customerCount} 家 ${lineCount} 样`;
+  const record = queue.primary && latestRecord(turns, draft.revision);
+  const reportId = record ? record.id : '';
+  const images = record && Array.isArray(record.materialIds) ? record.materialIds.length : 0;
+  const reportTitle = reportId && (images ? `已读 ${images} 张图 · ` : '') + `${customerCount} 家 ${lineCount} 样`;
   const reportAmount = hasKnownAmount ? `已算 ${knownTotalLabel}` : knownTotalLabel;
-  const stageText = blockerText || (pendingCount ? `${pendingCount} 样待填价` : lineCount ? '单价齐全，可直接出单' : '');
+  const onlyUnits = queue.blockerCount && queue.blockers.every(b => b.kind === 'measure') &&
+    customers.reduce((n, c) => n + c.lines.filter(l => l.unitMissing && !l.quantityMissing).length, 0) === queue.blockerCount;
+  const stageText = onlyUnits ? `${queue.blockerCount} 样缺单位` : blockerText || (pendingCount ? `${pendingCount} 样待填价` : lineCount ? '单价齐全，可直接出单' : '');
   const nextStageText = blockerText && pendingCount ? '填单价 · 处理后重算' : '';
   const mentionIds = new Set((memory && memory.mentions || []).map(item => item.draftCustomerId));
   const catalogCovered = new Set((memory && memory.catalogChoices || []).map(item => `${item.draftCustomerId}:${item.lineId}`));
@@ -469,6 +475,7 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
     hasTodo, todoText: stageText,
     alertText, unnamedCustomers, unnamedLineCounts, pendingConflicts: queue.conflicts,
     reportTurnId: reportId, reportTitle, reportAmount, stageText, nextStageText,
+    currentItem: pendingItems.find(i => i.key === queue.blockers[0]?.key) || null,
     pendingItems, pendingTabCount, hasMeasure, hasMissingUnit,
     label: `当前整单 · ${customerCount} 家 ${lineCount} 样` };
 }

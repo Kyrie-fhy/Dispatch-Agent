@@ -2243,9 +2243,9 @@ test('6.5-10 keeps the new sheets native, equal-width and reachable', () => {
   }
   for (const token of ['openOrderSheet', 'savePriceDrawer', 'applyRefPrice', 'openCustomerSheet',
     'pickQuickCustomer', 'saveCustomerSheet', '改单位/规格',
-    '看着下面货品名，点底部语音条可一次报多行单价', '待处理 (', 'scroll-into-view="{{priceDrawerFocusId}}"',
+    '语音连报', '待处理 (', 'scroll-into-view="{{priceDrawerFocusId}}"',
     'id="pf-{{row.lineId}}"', '保存价格', '本趟订单本', '预览并出单', '确认出单', '保存店名',
-    'drawer-price-input num', 'sheet-pending-actions', 'memoryFailed']) {
+    'drawer-price-input num', 'focus-task', 'memoryFailed']) {
     assert.ok(agentWxml.includes(token), `缺少速填抽屉结构 ${token}`);
   }
   for (const token of ['z-index: 100', 'env(safe-area-inset-bottom)', 'height: 88rpx', 'height: 80rpx',
@@ -2551,7 +2551,9 @@ test('6.6-2 shows honest all-pending totals inside the order book preview', asyn
   assert.equal(wxml.includes('¥{{customer.total}}'), false, '门店小计不得写死 ¥ 加原始金额');
   assert.ok(wxml.includes('sheetPreview.displayTotal'));
   assert.ok(wxml.includes('customer.displayTotal'));
-  assert.ok(wxml.includes('trip-pill-todo num {{draftSummary.hasTodo'));
+  const top = wxml.slice(wxml.indexOf('class="trip-pill"'), wxml.indexOf('class="trip-pill-main"'));
+  assert.ok(top.includes('draftSummary.customerCount') && top.includes('订单本 ›'));
+  assert.doesNotMatch(top, /hasTodo|primary|stageText|reportAmount|待填价/);
 });
 
 test('6.6-1 ships v2.0 global visual tokens and native bar palette', async () => {
@@ -2930,7 +2932,7 @@ test('6.6-4 keeps choice and catalog cards, drawer scroll and pill todos in sync
 
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   const emoji = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{26FF}\u{FE0F}]/u;
-  assert.ok(wxml.includes('sheet-pending-actions'));
+  assert.ok(wxml.includes('focus-task'));
   assert.ok(wxml.includes('scroll-top="{{orderSheetScrollTop}}"'));
   assert.ok(wxml.includes('id="pf-{{row.lineId}}"'), '待填价定位锚点保持');
   assert.equal(wxml.includes('size="mini"'), false);
@@ -3701,11 +3703,11 @@ test('7.1-4 builds the settled pending queue and clears structural questions bef
   await page.login();
 
   const q = page.data.draftSummary.queue;
-  assert.equal(q.blockerCount, 5);
+  assert.equal(q.blockerCount, 6);
   assert.equal(q.priceCount, 2);
-  assert.equal(q.blockerText, '5 样核对数量与单位');
-  assert.equal(page.data.draftSummary.pendingTabCount, 5);
-  assert.deepEqual(q.primary, { stage: 1, action: 'openPending', tab: 'pending', label: '开始处理（5 项）' });
+  assert.equal(q.blockerText, '1 组追问 · 5 样核对数量与单位');
+  assert.equal(page.data.draftSummary.pendingTabCount, 6);
+  assert.deepEqual(q.primary, { stage: 1, action: 'openPending', tab: 'pending', label: '开始处理（6 项）' });
   assert.equal(page.data.draftSummary.hasMeasure, true);
   assert.equal(page.data.draftSummary.hasMissingUnit, true);
   assert.equal(page.data.draftSummary.nextStageText, '填单价 · 处理后重算');
@@ -3717,7 +3719,13 @@ test('7.1-4 builds the settled pending queue and clears structural questions bef
   assert.equal(page.data.pendingQuestions[0].turnId, 'todo-turn');
   assert.equal(page.data.pendingQuestions[0].canAnswer, true);
 
-  await page.batchSetMissingUnit(tap({ unit: '袋' }));
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  assert.equal(page.data.flow.task.kind, 'question');
+  await page.batchSetMissingUnit(tap({ key: page.data.flow.key, unit: '袋', batch: 1 }));
+  assert.equal(puts.length, 0, '不能跳过当前追问执行批量修改');
+  setTurns([baseTurn(1, [event('end', { revision: 1, text: '原追问已答', status: 'completed' })])]);
+  await page.reload();
+  await page.batchSetMissingUnit(tap({ key: page.data.flow.key, unit: '袋', batch: 1 }));
   assert.equal(puts.length, 1);
   assert.ok(puts[0].requestId);
   assert.equal(puts[0].revision, draft.revision);
@@ -3727,9 +3735,11 @@ test('7.1-4 builds the settled pending queue and clears structural questions bef
   assert.equal(page.data.draftSummary.queue.blockerCount, 1);
   assert.equal(page.data.draftSummary.queue.primary.label, '开始处理（1 项）');
   assert.equal(page.data.draftSummary.hasMissingUnit, false);
-  assert.deepEqual(toasts.at(-1), { title: '已将 4 样按「袋」补齐', icon: 'none' });
+  assert.equal(page.data.flow.task.lineId, 'line-qty');
+  assert.ok(puts[0].customers[0].items.slice(0, 4).every(l => l.price === null && l.priceSource === null));
 
-  page.openOrderSheetToLine(tap({ line: 'line-qty', tab: 'all' }));
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openLineEditor(tap({ line: 'line-qty' }));
   assert.equal(page.data.orderSheetOpen, true);
   assert.equal(page.data.orderSheetTab, 'all');
   assert.equal(page.data.editingLineId, 'line-qty');
@@ -3740,10 +3750,10 @@ test('7.1-4 builds the settled pending queue and clears structural questions bef
   assert.equal(puts[1].customers[0].items.find(item => item.id === 'line-qty').quantity, '3');
   assert.equal(page.data.editingLineId, '');
   assert.equal(page.data.draftSummary.queue.blockerCount, 0);
-  assert.equal(page.data.draftSummary.queue.priceCount, 2);
-  assert.equal(page.data.draftSummary.pendingTabCount, 2);
+  assert.equal(page.data.draftSummary.queue.priceCount, 6);
+  assert.equal(page.data.draftSummary.pendingTabCount, 6);
   assert.deepEqual(page.data.draftSummary.queue.primary,
-    { stage: 2, action: 'openPrices', tab: 'pending', label: '填单价（2 样）' });
+    { stage: 2, action: 'openPrices', tab: 'pending', label: '填单价（6 样）' });
   assert.equal(toasts.at(-1).title, '已保存这一行');
 });
 
@@ -3907,7 +3917,7 @@ test('7.1-4 keeps the cold-chain v2.0 baseline and removes the old long todo tex
   assert.equal(emoji.test(agentWxml) || emoji.test(agentWxss), false);
   const wxssNoComments = agentWxss.replace(/\/\*[\s\S]*?\*\//g, '');
   assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 *');
-  for (const token of ['pendingItems', 'batchSetMissingUnit', 'openLineEditor', 'openPriceEditSheet',
+  for (const token of ['draftSummary.currentItem', 'batchSetMissingUnit', 'openLineEditor', 'openPriceEditSheet',
     'price-tag-manual', '点任意单价可改熟客价并记住，下次自动带出', '货品库挂牌原价',
     '记住为「{{priceEditSheetRender.customerName}}」的熟客价', '保存单价', '保存这一行',
     '点一下开始说', '点一下结束']) {
@@ -4008,7 +4018,7 @@ test('7.1-5 drawer voice fills local inputs only and still waits for save', asyn
 
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   assert.equal(wxml.includes('也可关掉窗口'), false, '旧关窗提示已移除');
-  assert.ok(wxml.includes('看着下面货品名，点底部语音条可一次报多行单价'));
+  assert.ok(wxml.includes('语音连报'));
 
   page.openPriceDrawer(tap({}));
   const lineIds = page.data.priceDrawerRows.map(row => row.lineId);
@@ -4250,7 +4260,7 @@ test('7.1-5 keeps the cold-chain v2.0 baseline for drawer voice and swipe delete
   assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 *');
   for (const token of ['confirmClearDraft', 'deleteDraftLine', 'undoDeleteLine', 'toggleRowVoicePrice',
     'toggleBatchVoicePrice', 'onLineTouchStart', 'onLineTouchMove', 'onLineTouchEnd', 'swipedLineId',
-    '看着下面货品名，点底部语音条可一次报多行单价', '看着清单直接说单价', '连报单价', '说完填框',
+    '语音连报', 'drawerVoicePhase', '正在填价', '保存并下一条',
     '撤销', '点一下开始说', '点一下结束']) {
     assert.ok(agentWxml.includes(token), `缺少 7.1-5 结构 ${token}`);
   }
@@ -5438,8 +5448,8 @@ test('7.1-polish-2A centers the three buttons, adds keyboard spacing and hides t
   assert.match(rule('.quick-price-bar'), /padding: 16rpx 16rpx 22rpx;/, '速填条预留键盘呼吸区');
   assert.match(rule('.dock-input'), /padding: 16rpx 8rpx;/);
 
-  assert.ok(agentWxml.includes("priceDrawerRows.length && !activePriceRow && !(draftSummary && draftSummary.queue.blockerCount)}}\" class=\"batch-voice-bar\""),
-    '速填条激活且无结构阻断时展示连报语音条');
+  assert.ok(agentWxml.includes("priceDrawerRows.length && !activePriceRow && flow.phase === 'prices'}}\" class=\"batch-voice-bar\""),
+    '速填条收起时仅在第二步展示连报语音条');
   assert.match(agentWxml, /<input[^>]*class="drawer-price-input num quick-price-input"[^>]*cursor-spacing="32"/,
     '速填条价格输入框设置 cursor-spacing=32');
   for (const pattern of [
@@ -5529,7 +5539,7 @@ test('7.1-polish-2A clears one quick-fill row by field path and saves when the l
   page.selectPriceDrawerRow(tap({ line: 'line-a' }));
   page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'line-a' } }, detail: { value: '8.5' } });
   assert.equal(page.data.priceDrawerFilledCount, 1);
-  assert.equal(page.data.quickPriceActionLabel, '下一项', '还有其它未填行时保持「下一项」');
+  assert.equal(page.nextUnpriced(page.data.priceDrawerRows, 1, 0), 1, '下一项应落到第二行');
 
   const patches = [];
   const originalSetData = page.setData.bind(page);
@@ -5549,7 +5559,7 @@ test('7.1-polish-2A clears one quick-fill row by field path and saves when the l
   page.confirmAndNextPriceRow();
   assert.equal(page.data.activePriceLineId, 'line-b');
   page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'line-b' } }, detail: { value: '9.9' } });
-  assert.equal(page.data.quickPriceActionLabel, '完成并保存', '最后一项填完立即提示保存');
+  assert.equal(page.nextUnpriced(page.data.priceDrawerRows, 0, 1), -1, '已填完所有行，下一次键盘确认应保存');
   await page.confirmAndNextPriceRow();
   assert.equal(puts.length, 1, '最后一项直接触发 PUT 保存单价');
   assert.equal(puts[0].customers[0].items[0].price, '8.5');
@@ -5558,7 +5568,7 @@ test('7.1-polish-2A clears one quick-fill row by field path and saves when the l
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   assert.ok(wxml.includes('catchtap="clearQuickPriceInput"'));
   assert.ok(wxml.includes('bindblur="onQuickPriceBlur"'));
-  assert.ok(wxml.includes('{{quickPriceActionLabel}}'));
+  assert.ok(wxml.includes('bindtap="saveNextPrice">保存并下一条'));
   assert.ok(wxml.includes("保存已填价格（' + priceDrawerFilledCount + ' 项）"));
 });
 
@@ -5739,16 +5749,13 @@ function wxssRule(wxss, selector) {
   return wxss.slice(start, wxss.indexOf('}', start));
 }
 
-test('7.1-r3-2 guards an explicit single-picture width and a zero-gap three-column grid', () => {
+test('7.1-r3-2 folds even a single photo and keeps a fixed three-column grid on expand', () => {
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const wxss = read('pages/agent/index.wxss');
   const wxml = read('pages/agent/index.wxml');
-  const single = wxssRule(wxss, '.pics-single');
-  assert.match(single, /width:\s*280rpx/, '单图气泡必须有固定宽度，不能塌成 0');
-  assert.equal(/width:\s*100%/.test(single), false, '单图不再依赖无文字父容器的 100% 宽');
-  const singlePic = wxssRule(wxss, '.pics-single .bubble-pic');
-  assert.match(singlePic, /width:\s*280rpx/);
-  assert.match(singlePic, /height:\s*280rpx/);
+  assert.ok(wxml.includes('wx:if="{{turn.pictureItems.length}}"'));
+  assert.ok(wxml.includes('wx:if="{{expandedPictureTurns[turn.id]}}" class="bubble-pics pics-grid"'));
+  assert.equal(wxml.includes('pics-single'), false, '单图也默认折起，避免挤走战报');
   assert.match(wxssRule(wxss, '.bubble-pic'), /box-sizing:\s*border-box/, '图片边框计入 3 列宽度');
   const grid = wxssRule(wxss, '.pics-grid');
   const gridPic = wxssRule(wxss, '.pics-grid .bubble-pic');
@@ -5947,9 +5954,9 @@ test('7.1-r3-3 marks due totals in red, keeps pending amber and splits source ta
   assert.match(wxssRule(wxss, '.sheet-shop-total'), /color:\s*var\(--danger\)/);
   assert.match(wxssRule(wxss, '.sheet-shop-total'), /font-size:\s*36rpx/);
   assert.match(wxssRule(wxss, '.sheet-shop-total.pending-price'), /color:\s*var\(--warning\)/);
-  assert.ok(wxml.includes('<view wx:if="{{!confirmed && canClearTrip}}" class="trip-clear-bar">'),
-    '清除本趟移出顶部白卡，改为白卡下方独立轻条且空白态隐藏');
-  assert.match(wxssRule(wxss, '.trip-clear-btn'), /background:\s*transparent/, '清除本趟轻条采用无红底框样式防误触');
+  assert.ok(wxml.includes("orderSheetTab === 'all' && canClearTrip"), '仅在订单本全览允许清除本趟');
+  assert.equal((wxml.match(/bindtap="confirmClearDraft"/g) || []).length, 1);
+  assert.ok(wxml.indexOf('bindtap="confirmClearDraft"') > wxml.indexOf('order-sheet-mask'));
 
   const history = wxssRule(wxss, '.price-tag-history');
   assert.match(history, /background:\s*#EFF6FF/, '熟客价标签用浅靛蓝底');
@@ -7350,7 +7357,7 @@ test('7.4-4 removes user-visible draft and receipt-book jargon across courier pa
 
   const distAgentWxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   const distProfileWxml = fs.readFileSync(require.resolve('../code/dist/pages/profile/index.wxml'), 'utf8');
-  for (const token of ['订单本 ›', '打开订单本', '已汇总进顶部「订单本」 ›', '去订单本定位 ›']) {
+  for (const token of ['订单本 ›', '打开订单本', '本趟订单本 ›', '本趟订单 · 已整理']) {
     assert.ok(distAgentWxml.includes(token), `助手页缺少统一术语：${token}`);
   }
   assert.ok(distProfileWxml.includes('打开表单手动改订单'), '「我的」页应急入口应使用「打开表单手动改订单」');
@@ -8165,8 +8172,9 @@ test('G8-A lock: orderSheet stacks with lineEditSheet and customerSheet without 
   await page.onShow();
   await page.login();
 
-  // openOrderSheetToLine 同时打开 orderSheet 与 lineEditSheet
-  page.openOrderSheetToLine(tap({ line: lineId, tab: 'all' }));
+  // 从全览点明细，订单本与行编辑弹层同时打开
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openLineEditor(tap({ line: lineId }));
   assert.equal(page.data.orderSheetOpen, true);
   assert.equal(page.data.orderSheetMounted, true);
   assert.equal(page.data.lineEditSheet?.lineId, lineId);
@@ -9031,7 +9039,7 @@ test('P0-1: six-photo report keeps one primary action, folds pictures/receipt/pr
   assert.equal(q.failedImageCount, 0);
   const summary = page.data.draftSummary;
   assert.equal(summary.reportTurnId, 'turn-six');
-  assert.equal(summary.reportTitle, '本轮 6 张图 · 本趟 4 家 13 样');
+  assert.equal(summary.reportTitle, '已读 6 张图 · 4 家 13 样');
   assert.equal(summary.reportAmount, '已算 ¥384.00');
   assert.equal(summary.stageText, '1 家待确认客户 · 2 样待选款');
   assert.equal(summary.nextStageText, '填单价 · 处理后重算');
@@ -9042,11 +9050,10 @@ test('P0-1: six-photo report keeps one primary action, folds pictures/receipt/pr
 
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   const entries = wxml.match(/data-draft-id="\{\{draftSummary\.queue\.draftId\}\}"/g) ?? [];
-  assert.equal(entries.length, 3, '顶部胶囊、战报、订单本待办入口共用同一份数据属性');
+  assert.equal(entries.length, 2, '战报与订单本全览共用主动作，顶栏只进全览');
   const firstEntry = wxml.indexOf('data-draft-id="{{draftSummary.queue.draftId}}"');
   const secondEntry = wxml.indexOf('data-draft-id="{{draftSummary.queue.draftId}}"', firstEntry + 1);
-  const thirdEntry = wxml.indexOf('data-draft-id="{{draftSummary.queue.draftId}}"', secondEntry + 1);
-  for (const at of [firstEntry, secondEntry, thirdEntry]) {
+  for (const at of [firstEntry, secondEntry]) {
     const block = wxml.slice(at, at + 260);
     assert.ok(block.includes('data-revision="{{draftSummary.queue.revision}}"'));
     assert.ok(block.includes('data-action="{{draftSummary.queue.primary.action}}"'));
@@ -9054,10 +9061,10 @@ test('P0-1: six-photo report keeps one primary action, folds pictures/receipt/pr
   }
   const battleAt = wxml.indexOf('turn.id === draftSummary.reportTurnId');
   assert.ok(battleAt > 0);
-  assert.ok(wxml.indexOf('data-draft-id="{{draftSummary.queue.draftId}}"', battleAt) === secondEntry,
+  assert.ok(wxml.indexOf('data-draft-id="{{draftSummary.queue.draftId}}"', battleAt) === firstEntry,
     '当前轮战报挂主动作，旧轮无独立动作');
   assert.ok(wxml.includes('{{turn.pictureItems.length}} 张订单截图'));
-  assert.ok(wxml.includes('turn.pictureItems.length === 1'));
+  assert.ok(wxml.includes('wx:if="{{turn.pictureItems.length}}"'));
   assert.ok(wxml.includes('expandedPictureTurns[turn.id]'));
   assert.ok(wxml.includes('expandedReceiptTurns[turn.id]'));
   assert.ok(wxml.includes('bindtap="toggleTurnPictures"'));
@@ -9168,22 +9175,22 @@ test('P0-1: failed photos stay visible, can preview/resend and survive same-trip
   assert.deepEqual(page.data.expandedPictureTurns, {});
 });
 
-test('P0-2/P0-3: one pending area, single mounts and three shared action entries', () => {
+test('P0-2/P0-3: one focused question area with two shared action entries', () => {
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const wxml = read('pages/agent/index.wxml');
   const wxss = read('pages/agent/index.wxss');
   const count = (source, token) => source.split(token).length - 1;
-  assert.equal(count(wxml, '<template is="sheet-pending-actions"'), 1, '唯一待办区只挂载一次');
-  assert.equal(count(wxml, '<template is="pending-conflicts"'), 1);
-  assert.equal(count(wxml, '<template is="customer-choices"'), 1);
-  assert.equal(count(wxml, '<template is="catalog-choices"'), 1);
+  assert.equal(count(wxml, '<template is="focus-task"'), 1, '唯一待办区只挂载一次');
+  assert.equal(count(wxml, 'is="pending-conflicts"'), 1);
+  assert.equal(count(wxml, 'is="customer-choices"'), 1);
+  assert.equal(count(wxml, 'is="catalog-choices"'), 1);
   assert.equal(wxml.includes('todoChecklist'), false);
   assert.equal(wxml.includes('class="focus-card todo-card"'), false);
   assert.equal(wxml.includes('inline-customer'), false);
   assert.equal(wxml.includes('只看待填价'), false);
   assert.ok(wxml.includes('待处理 ('));
   assert.ok(wxss.includes('.todo-tag'));
-  assert.ok(wxss.includes('.sheet-todo-btn'));
+  assert.ok(wxss.includes('.flow-progress'));
   assert.ok(wxss.includes('.unnamed-thumb'));
   assert.ok(wxss.includes('.focus-card'));
   assert.equal(wxss.includes('.todo-card'), false);
@@ -9191,17 +9198,17 @@ test('P0-2/P0-3: one pending area, single mounts and three shared action entries
   const conversationStart = wxml.indexOf('class="conversation"');
   const sheetStart = wxml.indexOf('order-sheet-mask');
   const chatRegion = wxml.slice(conversationStart, sheetStart);
-  assert.equal(count(chatRegion, '<template is="sheet-pending-actions"'), 0, '欢迎与聊天不再重复待办卡');
+  assert.equal(count(chatRegion, '<template is="focus-task"'), 0, '欢迎与聊天不再重复待办卡');
   assert.equal(count(chatRegion, 'data-draft-id="{{draftSummary.queue.draftId}}"'), 1, '聊天里只有当前轮战报挂主按钮');
   const pendingScroll = wxml.indexOf('orderSheetScrollTop}}" scroll-into-view="{{priceDrawerFocusId}}"');
   assert.ok(pendingScroll > sheetStart);
-  assert.ok(wxml.slice(pendingScroll, pendingScroll + 700).includes('<template is="sheet-pending-actions"'));
-  assert.ok(wxml.includes('memoryFailed: memoryFailed, pendingQuestions: pendingQuestions, expandedQuestions: expandedQuestions'));
+  assert.ok(wxml.slice(pendingScroll, pendingScroll + 700).includes('<template is="focus-task"'));
+  assert.ok(wxml.includes('question:pendingQuestions[0],item:draftSummary.currentItem,conflict:draftSummary.pendingConflicts[0]'));
   assert.equal(wxml.includes('primary.stage'), false, '模板不从文案或页签推断阶段');
   assert.ok(wxml.includes('draftSummary.queue.primary.label'));
   assert.ok(wxml.includes("draftSummary.queue.blockerCount"));
-  assert.ok(wxml.includes("draftSummary.queue.priceCount"));
-  assert.ok(wxml.includes('name="sheet-pending-actions"'));
+  assert.ok(wxml.includes("draftSummary.pendingCount"));
+  assert.ok(wxml.includes('name="focus-task"'));
 });
 
 test('P0-3: naming, choosing, variant, conflict and unit fixes all work from the single pending area', async t => {
@@ -9373,7 +9380,7 @@ test('P0-3: empty draft with failed memory still keeps the reload path from the 
   assert.equal(page.data.draftSummary.pendingTabCount, 0);
 
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
-  assert.ok(wxml.includes('!draftSummary.hasLines && memoryFailed'));
+  assert.ok(wxml.indexOf('memoryFailed && !choices.length') > wxml.indexOf('order-sheet-mask'), '空订单从全览重试');
   assert.ok(wxml.includes('memoryFailed && !choices.length'));
   assert.ok(wxml.includes('bindtap="reloadMemory"'));
   assert.ok(wxml.includes('本趟还没记货'));
@@ -9610,7 +9617,7 @@ test('P0-2: re-entry keeps dirty prices and undo bar while stale or wrong action
   }
 });
 
-test('P0-1: single-sentence, undone, failed, running, preview and delivery turns never fake a battle report', async t => {
+test('P0-1: text changes get a report while undone, failed, running, preview and delivery turns never fake one', async t => {
   const draft = order();
   const { page, event, setTurns, handle } = setup(t, draft);
   const receipt = { customerCount: 1, sourceHeader: '图 1 张', failedImageCount: 0,
@@ -9624,7 +9631,7 @@ test('P0-1: single-sentence, undone, failed, running, preview and delivery turns
   await page.onShow();
   await page.login();
   assert.equal(page.data.draftSummary.reportTurnId, 'turn-receipt');
-  assert.match(page.data.draftSummary.reportTitle, /^本轮 1 张图 · 本趟 1 家 1 样$/);
+  assert.match(page.data.draftSummary.reportTitle, /^已读 1 张图 · 1 家 1 样$/);
 
   const sentence = {
     id: 'turn-sentence', text: '改成三箱', materialIds: [], revision: draft.revision, status: 'completed',
@@ -9633,8 +9640,8 @@ test('P0-1: single-sentence, undone, failed, running, preview and delivery turns
   };
   setTurns([sentence]);
   await page.onShow();
-  assert.equal(page.data.draftSummary.reportTurnId, '');
-  assert.equal(page.data.draftSummary.reportTitle, '');
+  assert.equal(page.data.draftSummary.reportTurnId, sentence.id);
+  assert.equal(page.data.draftSummary.reportTitle, '1 家 1 样');
   assert.equal(page.data.turns[0].summaryText, '已更新老王的水饺数量。');
   assert.equal(page.data.turns[0].roundReceipt, null);
 
@@ -9687,8 +9694,10 @@ test('P0-1/P0-2: structural questions coexist with original follow-ups and stale
   setTurns([turn]);
   await page.onShow();
   await page.login();
-  assert.deepEqual(page.data.draftSummary.queue.blockers.map(item => item.kind), ['measure']);
-  assert.equal(page.data.draftSummary.queue.blockerCount, 1, '结构题与追问并存时不重复加题');
+  assert.deepEqual(page.data.draftSummary.queue.blockers.map(item => item.kind), ['question', 'measure']);
+  assert.equal(page.data.draftSummary.queue.blockerCount, 2, '独立追问先于会改变草稿版本的结构题');
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  assert.equal(page.data.flow.task.kind, 'question');
   assert.equal(page.data.pendingQuestions.length, 1, '与原追问并存时仍保留追问与选项');
   assert.deepEqual(page.data.pendingQuestions[0].options, ['改成 2 袋', '加上 2 袋']);
   assert.equal(page.data.pendingQuestions[0].turnId, 'turn-ask');
@@ -9869,7 +9878,7 @@ test('P0-3: notHim refreshes and opens the pending choice area directly', async 
   assert.equal(page.data.scrollTo, 'latest');
 });
 
-test('P0-1/P0-2: manual edits drop the round line but keep the current trip report, and tab switches never preview', async t => {
+test('P0-1/P0-2: manual edits keep source photos and refresh totals, and tab switches never preview', async t => {
   const draft = order();
   draft.revision = 1;
   const edited = structuredClone(draft);
@@ -9888,14 +9897,14 @@ test('P0-1/P0-2: manual edits drop the round line but keep the current trip repo
   }]);
   await page.onShow();
   await page.login();
-  assert.equal(page.data.draftSummary.reportTitle, '本轮 1 张图 · 本趟 1 家 1 样');
+  assert.equal(page.data.draftSummary.reportTitle, '已读 1 张图 · 1 家 1 样');
   assert.equal(page.data.draftSummary.reportAmount, '已算 ¥164.00');
 
   setDraft(edited);
   await page.onShow();
   assert.equal(page.data.draftSummary.queue.round, null, '手改后本轮快照失效');
   assert.equal(page.data.draftSummary.reportTurnId, 'turn-manual');
-  assert.equal(page.data.draftSummary.reportTitle, '本趟 1 家 1 样');
+  assert.equal(page.data.draftSummary.reportTitle, '已读 1 张图 · 1 家 1 样');
   assert.equal(page.data.draftSummary.reportAmount, '已算 ¥180.00');
   assert.deepEqual(page.data.draftSummary.queue.primary,
     { stage: 3, action: 'previewInSheet', tab: 'pending', label: '预览出单' });
@@ -10281,8 +10290,9 @@ test('P0 #5: question cards have no missingCustomer filter and keep conflict act
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   assert.equal(wxml.includes('missingCustomer'), false, '问题卡不再按缺失字段隐藏');
   assert.equal((wxml.match(/<view class="focus-card">/g) || []).length >= 2, true);
-  assert.ok(wxml.includes('wx:for="{{pendingQuestions}}"'));
-  assert.ok(wxml.includes('data-customer="{{item.draftCustomerId}}" data-line="{{item.lineId}}" bindtap="deleteDraftLine"'));
+  assert.ok(wxml.includes('question:pendingQuestions[0]'));
+  assert.equal(wxml.includes('wx:for="{{pendingQuestions}}"'), false);
+  assert.ok(wxml.includes('data-customer="{{task.draftCustomerId}}" data-line="{{task.lineId}}" bindtap="deleteDraftLine"'));
 });
 
 test('P0 #6: direct speak closes the drawer, stop transcribes into the composer, and cancel discards without sending', async t => {
@@ -10478,7 +10488,7 @@ test('P0 #8: missing-product rows expose delete with customer and line IDs and o
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   assert.ok(wxml.includes('<text wx:if="{{line.productMissing}}" class="todo-tag">缺品名</text>'));
   assert.ok(wxml.includes('!line.productMissing && priceHints[line.id]'));
-  assert.ok(wxml.includes('data-customer="{{item.draftCustomerId}}" data-line="{{item.lineId}}" bindtap="deleteDraftLine"'));
+  assert.ok(wxml.includes('data-customer="{{task.draftCustomerId}}" data-line="{{task.lineId}}" bindtap="deleteDraftLine"'));
   assert.equal(wxml.includes('data-line="{{item.lineId}}" data-tab="all" bindtap="openOrderSheetToLine">改明细'), false);
 
   page.openOrderSheet(tap({ draftId: queue.draftId, revision: queue.revision, action: queue.primary.action }));
@@ -10567,6 +10577,7 @@ test('P1: re-entering from a pending row focuses only visible price rows and kee
   page.openOrderSheet(tap({ tab: 'pending', line: 'm-2' }));
   assert.equal(page.data.orderSheetTab, 'pending');
   assert.equal(page.data.priceDrawerFocusId, 'pf-m-2', '中间行定位实际锚点');
+  assert.equal(page.data.activePriceLineId, 'm-2');
   assert.equal(page.data.orderSheetScrollTop, scrollBefore, '有效定位不滚顶');
   page.openOrderSheet(tap({ tab: 'pending', line: 'm-2' }));
   assert.equal(page.data.priceDrawerFocusId, 'pf-m-2', '重复定位保持锚点');
@@ -10577,7 +10588,7 @@ test('P1: re-entering from a pending row focuses only visible price rows and kee
   };
   const scrollBeforeTop = page.data.orderSheetScrollTop;
   page.openOrderSheet(action());
-  assert.equal(page.data.priceDrawerFocusId, '', '顶部普通待办入口不设行锚点');
+  assert.equal(page.data.priceDrawerFocusId, 'pf-m-1', '进入连续填价立即定位第一条');
   assert.notEqual(page.data.orderSheetScrollTop, scrollBeforeTop, '普通待办入口滚顶');
 
   await page.deleteDraftLine(tap({ customer: customer.id, line: 'm-2' }));
@@ -10709,10 +10720,10 @@ test('P0 #6: direct speak asks before discarding dirty drawer prices and leaves 
 test('P0 #2 static: both order-book tabs share the single explicit preview entry', () => {
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   assert.equal((wxml.match(/bindtap="previewInSheet"/g) || []).length, 1);
-  assert.ok(wxml.includes('bindtap="previewInSheet">预览并出单</button>'));
+  assert.ok(wxml.includes('保留剩余缺价，预览并出单 ›'));
   assert.ok(wxml.includes('bindtap="confirmSheetPreview">确认出单</button>'));
   assert.ok(wxml.includes('class="order-sheet-tabs"'));
-  assert.ok(wxml.includes('sheet-pending-actions'));
+  assert.ok(wxml.includes('focus-task'));
 });
 
 // 保存后的 GET 独立返回新版本，预览沿用真实的整数分和草稿校验。
@@ -11293,4 +11304,107 @@ test('reverting or discarding an inline unit edit cannot silently revive the old
     await page.previewShortcut();
   }
   assert.equal(requests.some(r => r.path === '/agent/turns' || r.method === 'PUT'), false);
+});
+
+test('focus: single-photo 19-line order without roundReceipt advances in place, then saves prices and confirms only on tap', async t => {
+  const draft = order();
+  const { page, requests, event, setTurns, current } = bookFixture(t, draft);
+  const shop = draft.customers[0];
+  shop.customer = '宋总';
+  shop.items = Array.from({ length: 19 }, (_, i) => ({
+    ...shop.items[0], id: 'row-' + i, product: ['海螺', '章鱼丸', '牛肉丸'][i] || '货品' + i,
+    sourceMaterialId: 'pic1', quantity: '4', unit: '', price: null,
+  }));
+  const turn = { id: 'single', text: '', materialIds: ['pic1'], revision: 0, status: 'completed', events: [
+    event('change', { lines: ['宋总新增 19 样'] }),
+    event('questions', { questions: require('../code/dist/core/text-order').textOrderQuestions(draft)
+      .map(q => ({ customer: q.name, text: q.issues.join('；'), options: [] })) }),
+    event('end', { revision: 1, status: 'completed', text: '订单本已更新。' }),
+  ] };
+  setTurns([turn]);
+  await page.login();
+  const summary = page.data.draftSummary;
+  assert.equal(page.data.turns[0].roundReceipt, null);
+  assert.deepEqual([summary.reportTurnId, summary.reportTitle, summary.stageText, summary.reportAmount],
+    ['single', '已读 1 张图 · 1 家 19 样', '19 样缺单位', '待填价']);
+  const { draftId, revision, primary } = summary.queue;
+  page.openOrderSheet(tap({ draftId, revision, action: primary.action }));
+  const writes = () => requests.filter(r => r.method === 'PUT');
+  for (let i = 0; i < 19; i++) {
+    const f = page.data.flow;
+    assert.deepEqual([f.phase, f.label, f.done, f.count, f.batch, f.photo, f.product],
+      ['question', '补单位', i, 19, 19 - i, 'pic1', shop.items[i].product]);
+    assert.equal(page.data.draftSummary.currentItem.key, f.key);
+    assert.equal(page.data.orderSheetOpen, true);
+    assert.equal(page.data.lineEditSheet, null);
+    const choose = tap({ key: f.key, unit: '袋' });
+    const saving = page.batchSetMissingUnit(choose);
+    assert.equal(page.data.flow.done, i, '请求尚未返回不能提前跳题');
+    await page.batchSetMissingUnit(choose);
+    await saving;
+    await page.batchSetMissingUnit(choose);
+    assert.equal(writes().length, i + 1, '忙碌和过期按钮都不重复写');
+    assert.equal(writes()[i].data.revision, i + 1);
+    assert.equal(current().customers[0].items.filter(l => l.unit === '袋').length, i + 1);
+  }
+  assert.deepEqual([page.data.flow.phase, page.data.flow.done, page.data.flow.automatic], ['recount', 19, 0]);
+  assert.equal(page.data.draftSummary.pendingCount, 19);
+  await page.enterPrices();
+  for (let i = 0; i < 19; i++) {
+    assert.equal(page.data.shopProgress, '本店 ' + (i + 1) + '/19');
+    assert.equal(page.data.flow.done, i);
+    const id = 'row-' + i;
+    assert.equal(page.data.activePriceLineId, id);
+    page.editPriceDrawerPrice({ ...tap({ line: id }), detail: { value: '1.25' } });
+    if (page.data.activePriceRow.rememberRegular) page.toggleQuickPriceRemember();
+    await page.saveNextPrice();
+    assert.equal(current().customers[0].items[i].price, '1.25');
+  }
+  assert.equal(writes().length, 38);
+  assert.equal(requests.some(r => r.path === '/trips/confirm'), false);
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(page.data.sheetPreview.displayTotal, '¥95.00');
+  await page.confirmSheetPreview();
+  assert.equal(requests.filter(r => r.path === '/trips/confirm').length, 1);
+  assert.equal(page.data.receipt, '1 家 · 19 样 · ¥95.00');
+  assert.equal(page.data.flow, null);
+  assert.equal(page.data.draftSummary, null);
+});
+
+test('focus: a failed inline save preserves quantity and unit, retry reloads before advancing to preview', async t => {
+  const draft = order();
+  const { page, setDraft, requests, handle } = setup(t, draft);
+  const line = draft.customers[0].items[0];
+  line.unit = '';
+  line.price = null;
+  let attempts = 0;
+  let working = draft;
+  handle(req => {
+    if (req.method === 'PUT') {
+      if (++attempts === 1) req.fail();
+      else {
+        working = { ...draft, revision: 2, customers: structuredClone(req.data.customers) };
+        Object.assign(working.customers[0].items[0], { priceSource: 'customer_price', price: '10.20' });
+        setDraft(working);
+        req.ok({ draft: working });
+      }
+    } else if (req.path === '/trips/preview') {
+      req.ok({ preview: { ...previewTrip(working, true), draftId: draft.id, revision: 2, previewId: 'pr', choices: [null] } });
+    } else return false;
+    return true;
+  });
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  const key = page.data.flow.key;
+  page.editFocus(tap({ key, field: 'quantity', delta: 1 }));
+  await page.batchSetMissingUnit(tap({ key, unit: '桶' }));
+  assert.ok(page.data.error);
+  assert.deepEqual([page.data.flow.quantity, page.data.flow.unit, page.data.flow.key], ['3', '桶', key]);
+  await page.batchSetMissingUnit(tap({ key }));
+  assert.equal(page.data.flow.automatic, 1);
+  assert.equal(page.data.flow.phase, 'recount');
+  assert.equal(page.data.draftSummary.reportAmount, '已算 ¥30.60');
+  await page.enterPrices();
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(requests.some(r => r.path === '/trips/confirm'), false);
 });

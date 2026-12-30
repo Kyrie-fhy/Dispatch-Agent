@@ -5,9 +5,9 @@ import { money, quantityIssue, yuanToCents, type ItemInput } from '../../core/or
 import type { CustomerDraft, PendingImageConflict, TripDraft } from '../../core/trips';
 
 const labels = {
-  image: '张未识别', conflict: '处图片冲突待确认', name: '家待填店名', customer: '家待确认客户',
+  question: '组追问', image: '张未识别', conflict: '处图片冲突待确认', name: '家待填店名', customer: '家待确认客户',
   duplicate: '家重名', product: '处缺货品', variant: '样待选款', measure: '样核对数量与单位',
-  stock: '样已下架', amount: '处金额超限', question: '组追问',
+  stock: '样已下架', amount: '处金额超限',
 };
 type Kind = keyof typeof labels;
 type LineRef = { draftCustomerId: string; lineId: string };
@@ -252,7 +252,8 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
   }
   const conflicts = [...cards.values()];
   const questions = remainingQuestions(raw, conflicts, blockers);
-  if (questions.length && !blockers.length) blockers.push({ kind: 'question', turnId: last.id, key: key('question', last.id) });
+  // 独立追问只在本 revision 可答，先于会改变版本的结构题处理。
+  questions.forEach((_, i) => blockers.push({ kind: 'question', turnId: last.id, key: key('question', last.id, String(i)) }));
   const order = Object.keys(labels) as Kind[];
   blockers.sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
   const blockerText = order.flatMap(kind => {

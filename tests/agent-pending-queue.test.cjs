@@ -62,10 +62,10 @@ test('P0: failed photos, conflict, missing name, store and variant choices stay 
     receipt, { materialIds: ['1', '2', '3', '4', '5', '6'] });
   const result = buildPendingQueue(input, false, [latest], memory({
     catalogChoices: [{ draftCustomerId: 'A', lineId: 'a' }], mentions: [{ draftCustomerId: 'A' }] }));
-  assert.deepEqual(kinds(result), ['image', 'conflict', 'name', 'customer', 'variant']);
-  assert.equal(result.blockers[0].materialId, '6');
-  assert.equal(result.blockers[1].conflictId, 'c');
-  assert.deepEqual([result.failedImageCount, result.blockerCount, result.priceCount, result.primary.stage], [1, 5, 1, 1]);
+  assert.deepEqual(kinds(result), ['question', 'image', 'conflict', 'name', 'customer', 'variant']);
+  assert.equal(result.blockers[1].materialId, '6');
+  assert.equal(result.blockers[2].conflictId, 'c');
+  assert.deepEqual([result.failedImageCount, result.blockerCount, result.priceCount, result.primary.stage], [1, 6, 1, 1]);
   assert.deepEqual([result.round.customerCount, result.round.lineCount, result.customerCount, result.lineCount], [2, 2, 3, 3]);
   assert.match(result.blockerText, /1 张未识别/);
 });
@@ -106,7 +106,7 @@ test('P0: repeated references do not double-count stores, lines, conflicts, roun
   assert.deepEqual(input, original);
   assert.deepEqual([q.customerCount, q.lineCount, q.knownTotalCents, q.knownTotalLabel], [2, 3, 30, '¥0.30']);
   assert.deepEqual([q.round.customerCount, q.round.lineCount], [1, 2]);
-  assert.deepEqual(kinds(q), ['conflict', 'conflict', 'variant']);
+  assert.deepEqual(kinds(q), ['question', 'conflict', 'conflict', 'variant']);
   assert.deepEqual(q.prices.map(p => p.draftCustomerId), ['A', 'B']);
   const keys = [...q.blockers, ...q.prices].map(item => item.key);
   assert.equal(new Set(keys).size, keys.length);
@@ -270,7 +270,7 @@ test('P0 #4: carried reminder follows the original failed material IDs through p
   const wrongId = { ...reminder, materialId: 'other' };
   const more = buildPendingQueue(input, false, [...partial, retry('c', independent, sameWords, wrongId)]);
   assert.deepEqual(more.questions, [independent, sameWords, wrongId]);
-  assert.deepEqual(kinds(more), ['question']);
+  assert.deepEqual(kinds(more), ['question', 'question', 'question']);
   assert.deepEqual(buildPendingQueue(input, false, [retry('b')]).questions, [reminder],
     'a matching string without a recorded source failure is not proof of resolution');
 });
@@ -290,7 +290,7 @@ test('P0 #5: only explicitly linked conflicts or exact legacy image actions fold
   const prefixed = { ...legacy, options: ['水饺 改成 3 箱', '水饺 加上 3 箱', '保留「水饺」原明细'] };
   others.push({ ...pair, lineId: 'y' }, { ...pair, options: ['确定', '取消'] });
   const q = buildPendingQueue(input, false, [turn([asks(legacy, linked, pair, prefixed, ...others)])]);
-  assert.deepEqual(kinds(q), ['conflict']);
+  assert.deepEqual(kinds(q), [...others.map(() => 'question'), 'conflict']);
   assert.deepEqual(q.questions, others);
   const askName = { customer: '第 1 位客户', text: '请填写客户名称', options: [] };
   const named = draft(shop('A', [line('x')]));

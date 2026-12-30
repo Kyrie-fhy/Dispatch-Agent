@@ -66,7 +66,11 @@ data-id="{{conflict.id}}" data-action="keep" bindtap="resolvePendingConflict">�
 </view>
 </template>
 <template name="sheet-pending-actions">
-<view wx:if="{{(draftSummary && (draftSummary.unnamedCustomers.length || draftSummary.pendingConflicts.length)) || choices.length || catalogChoices.length}}" class="sheet-todos">
+<view wx:if="{{(draftSummary && (draftSummary.pendingConflicts.length || draftSummary.unnamedCustomers.length || draftSummary.pendingItems.length || draftSummary.hasMeasure)) || choices.length || catalogChoices.length || pendingQuestions.length || memoryFailed}}" class="sheet-todos">
+<view wx:if="{{draftSummary && draftSummary.queue.blockerCount}}" class="pending-stage">
+<text class="pending-stage-title num">当前待处理 {{draftSummary.queue.blockerCount}} 项</text>
+<text class="pending-stage-sub">{{draftSummary.queue.blockerText}}<text wx:if="{{draftSummary.queue.priceCount}}"> · 填单价 · 处理后重算</text></text>
+</view>
 <template is="pending-conflicts" data="{{conflicts: draftSummary ? draftSummary.pendingConflicts : [], busy: busy, polling: polling}}" />
 <view wx:if="{{draftSummary && draftSummary.unnamedCustomers.length}}" class="focus-card sheet-todo-card">
 <view class="focus-head">
@@ -82,6 +86,62 @@ class="sheet-todo-btn" disabled="{{busy || polling}}" data-customer="{{unnamed.i
 </view>
 <template is="customer-choices" data="{{choices: choices, memoryNames: memoryNames, busy: busy, polling: polling}}" />
 <template is="catalog-choices" data="{{catalogChoices: catalogChoices, busy: busy, polling: polling}}" />
+<block wx:for="{{pendingQuestions}}" wx:for-item="question" wx:key="key">
+<view wx:if="{{!question.missingCustomer}}" class="focus-card">
+<view class="focus-head">
+<text class="focus-question {{question.longText && !expandedQuestions[question.key] ? 'focus-question-clamped' : ''}}">{{question.customer ? question.customer + ' · ' : ''}}{{question.text}}</text>
+<text class="focus-badge">待确认</text>
+</view>
+<button wx:if="{{question.longText}}" class="focus-text-btn" data-key="{{question.key}}"
+bindtap="toggleQuestionExpand">{{expandedQuestions[question.key] ? '收起' : '展开详情'}}</button>
+<view wx:if="{{question.canAnswer && question.options.length}}" class="actions">
+<button wx:for="{{question.options}}" wx:for-item="option" wx:key="*this" class="option-btn" disabled="{{busy || polling}}"
+data-option="{{option}}" data-turn="{{question.turnId}}" bindtap="answer">{{option}}</button>
+</view>
+</view>
+</block>
+<view wx:if="{{memoryFailed && !choices.length}}" class="inline-note">
+<text class="muted">选店信息没加载出来</text>
+<button class="card-btn-ghost inline-note-btn" disabled="{{busy}}" bindtap="reloadMemory">重新加载</button>
+</view>
+<view wx:if="{{draftSummary && draftSummary.pendingItems.length}}" class="choice-list">
+<view wx:for="{{draftSummary.pendingItems}}" wx:for-item="item" wx:key="key" class="focus-card">
+<view class="focus-head">
+<text class="focus-question">{{item.title}}</text>
+<text class="focus-badge">{{item.badge}}</text>
+</view>
+<text class="focus-hint">{{item.detail}}</text>
+<view class="actions">
+<button wx:if="{{item.kind === 'image' && item.materialId}}" class="option-btn" disabled="{{busy || polling}}"
+data-group="" data-id="{{item.materialId}}" bindtap="previewThumb">看原图</button>
+<button wx:if="{{item.kind === 'measure' && item.lineId}}" class="option-btn" disabled="{{busy || polling}}"
+data-line="{{item.lineId}}" bindtap="openLineEditor">改数量/单位</button>
+<button wx:if="{{(item.kind === 'stock' || item.kind === 'amount') && item.lineId}}" class="option-btn" disabled="{{busy || polling}}"
+data-line="{{item.lineId}}" bindtap="locatePendingLine">去订单本定位 ›</button>
+<button wx:if="{{item.kind === 'product' && item.lineId}}" class="option-btn" disabled="{{busy || polling}}"
+data-line="{{item.lineId}}" data-tab="all" bindtap="openOrderSheetToLine">改明细</button>
+<button wx:if="{{item.kind === 'product' || item.kind === 'duplicate'}}" class="option-btn" disabled="{{busy || polling}}"
+bindtap="continueWithAgent">回到助手补充</button>
+<button wx:if="{{item.kind === 'duplicate' && item.draftCustomerId}}" class="option-btn" disabled="{{busy || polling}}"
+data-customer="{{item.draftCustomerId}}" bindtap="openCustomerSheet">改店名</button>
+<button wx:if="{{item.kind === 'duplicate' && item.draftCustomerId}}" class="option-btn" disabled="{{busy || polling}}"
+data-customer="{{item.draftCustomerId}}" bindtap="locatePendingCustomer">改明细</button>
+<button wx:if="{{item.kind === 'customer' || item.kind === 'variant'}}" class="card-btn-ghost" disabled="{{busy}}" bindtap="reloadMemory">重新加载</button>
+</view>
+</view>
+</view>
+<view wx:if="{{draftSummary && draftSummary.hasMeasure}}" class="focus-card">
+<view class="focus-head">
+<text class="focus-question">{{draftSummary.hasMissingUnit ? '缺单位的可整批补齐' : '数量或单位待核对'}}</text>
+<text class="focus-badge">批量</text>
+</view>
+<view wx:if="{{draftSummary.hasMissingUnit}}" class="actions">
+<button class="option-btn" disabled="{{busy || polling}}" data-unit="袋" bindtap="batchSetMissingUnit">缺单位全按「袋」</button>
+<button class="option-btn" disabled="{{busy || polling}}" data-unit="箱" bindtap="batchSetMissingUnit">缺单位全按「箱」</button>
+</view>
+<text class="focus-hint">懒得点？直接说：“缺单位的全按袋，开花肠要2袋”</text>
+<button class="focus-text-btn" disabled="{{busy || polling}}" bindtap="startVoiceFromTodo">直接说</button>
+</view>
 </view>
 </template>
 <view class="agent">
@@ -120,19 +180,23 @@ bindinput="onActivationInput" bindconfirm="submitActivation" />
 <view wx:if="{{draftSummary || deliverySummary}}" class="trip-pill-wrap">
 <view class="trip-pill">
 <block wx:if="{{!confirmed}}">
-<view wx:if="{{draftSummary && draftSummary.hasLines}}" class="trip-pill-top">
+<view wx:if="{{draftSummary}}" class="trip-pill-top">
 <view class="trip-pill-main" data-tab="all" bindtap="openOrderSheet">
 <view class="trip-pill-dot {{draftSummary.hasTodo ? 'warn' : 'ok'}}" />
 <view class="trip-pill-text">
-<view class="trip-pill-line">
+<view wx:if="{{draftSummary.hasLines}}" class="trip-pill-line">
 <text class="trip-pill-count num">{{draftSummary.customerCount}} 家 · {{draftSummary.lineCount}} 样</text>
-<text wx:if="{{draftSummary.hasKnownAmount}}" class="trip-pill-amount num">{{draftSummary.knownTotalLabel}}</text>
+<text class="trip-pill-amount num">{{draftSummary.reportAmount}}</text>
 </view>
+<text wx:else class="trip-pill-count">本趟还没记货</text>
 </view>
 </view>
 <view class="trip-pill-actions">
-<button wx:if="{{draftSummary.pendingCount}}" class="pill-btn pill-btn-warn" data-tab="pending"
-bindtap="openOrderSheet">填价</button>
+<button wx:if="{{draftSummary.queue.primary && !confirmed}}" class="pill-btn pill-btn-soft" disabled="{{busy || polling}}"
+data-draft-id="{{draftSummary.queue.draftId}}" data-revision="{{draftSummary.queue.revision}}"
+data-action="{{draftSummary.queue.primary.action}}" bindtap="openOrderSheet">{{draftSummary.queue.primary.label}}</button>
+<button wx:elif="{{!draftSummary.hasLines && memoryFailed}}" class="pill-btn pill-btn-soft" disabled="{{busy || polling}}"
+data-tab="pending" bindtap="openOrderSheet">待处理</button>
 <button class="pill-btn pill-btn-primary" data-tab="all" bindtap="openOrderSheet">订单本 ›</button>
 </view>
 </view>
@@ -183,13 +247,6 @@ bindtap="confirmClearDraft">清除本趟</button>
 <text class="welcome-title">嗨！老白，直接传截图，剩下交给我</text>
 <text class="starter-hint">发微信订单截图、直接说话或打字，自动匹配货品库原价并整理出单。</text>
 </view>
-<template is="pending-conflicts" data="{{conflicts: draftSummary ? draftSummary.pendingConflicts : [], busy: busy, polling: polling}}" />
-<template is="customer-choices" data="{{choices: choices, memoryNames: memoryNames, busy: busy, polling: polling}}" />
-<template is="catalog-choices" data="{{catalogChoices: catalogChoices, busy: busy, polling: polling}}" />
-<view wx:if="{{memoryFailed && !choices.length}}" class="inline-note">
-<text class="muted">选店信息没加载出来</text>
-<button class="card-btn-ghost inline-note-btn" disabled="{{busy}}" bindtap="reloadMemory">重新加载</button>
-</view>
 <view class="starter-actions">
 <button wx:if="{{draftSummary && draftSummary.hasLines}}" class="card-btn-primary" data-tab="all"
 bindtap="openOrderSheet">打开订单本</button>
@@ -223,8 +280,7 @@ data-turn="{{turn.id}}" bindtap="copyTurnText">
 </button>
 <view class="user bubble">
 <text wx:if="{{turn.text}}">{{turn.text}}</text>
-<view wx:if="{{turn.pictureItems.length}}"
-class="bubble-pics {{turn.pictureItems.length === 1 ? 'pics-single' : 'pics-grid'}}">
+<view wx:if="{{turn.pictureItems.length === 1}}" class="bubble-pics pics-single">
 <view wx:for="{{turn.pictureItems}}" wx:for-item="picture" wx:key="id"
 class="bubble-pic {{picture.thumbPath ? '' : 'is-loading'}}"
 data-group="{{turn.id}}" data-id="{{picture.id}}" data-local="{{picture.thumbPath}}"
@@ -234,9 +290,25 @@ src="{{picture.thumbPath}}" data-id="{{picture.id}}" binderror="onThumbError" />
 <view wx:else class="bubble-pic-skeleton"><text class="bubble-pic-label">{{picture.label}}</text></view>
 </view>
 </view>
+<block wx:if="{{turn.pictureItems.length > 1}}">
+<view class="pic-summary-row" data-turn="{{turn.id}}" bindtap="toggleTurnPictures">
+<text class="pic-summary-text num">{{turn.pictureItems.length}} 张订单截图</text>
+<text class="pic-summary-toggle">{{expandedPictureTurns[turn.id] ? '收起 ▴' : '展开 ▾'}}</text>
+</view>
+<view wx:if="{{expandedPictureTurns[turn.id]}}" class="bubble-pics pics-grid">
+<view wx:for="{{turn.pictureItems}}" wx:for-item="picture" wx:key="id"
+class="bubble-pic {{picture.thumbPath ? '' : 'is-loading'}}"
+data-group="{{turn.id}}" data-id="{{picture.id}}" data-local="{{picture.thumbPath}}"
+bindtap="previewThumb">
+<image wx:if="{{picture.thumbPath}}" class="bubble-pic-image" mode="aspectFill"
+src="{{picture.thumbPath}}" data-id="{{picture.id}}" binderror="onThumbError" />
+<view wx:else class="bubble-pic-skeleton"><text class="bubble-pic-label">{{picture.label}}</text></view>
 </view>
 </view>
-<view class="assistant-row" wx:if="{{turn.runningStepText || turn.summaryText || turn.roundReceipt || turn.changes.length || turn.links.length || turn.questions.length || turn.preview || turn.delivery || turn.canRetry || turn.showDeliveryFooter}}">
+</block>
+</view>
+</view>
+<view class="assistant-row" wx:if="{{turn.runningStepText || turn.summaryText || turn.roundReceipt || turn.changes.length || turn.links.length || (confirmed && turn.questions.length) || turn.preview || turn.delivery || turn.canRetry || turn.showDeliveryFooter}}">
 <view class="assistant-content">
 <view wx:if="{{!turn.roundReceipt}}" class="turn-head">
 <text wx:if="{{turn.summaryText}}" class="turn-summary">{{turn.summaryText}}</text>
@@ -247,7 +319,29 @@ src="{{picture.thumbPath}}" data-id="{{picture.id}}" binderror="onThumbError" />
 <text class="running-text">{{turn.runningStepText}}</text>
 </view>
 <view wx:if="{{(turn.roundReceipt || turn.showChangeList) && turn.status !== 'running'}}" class="delta-card">
-<view wx:if="{{turn.roundReceipt}}" class="round-receipt">
+<block wx:if="{{draftSummary && turn.id === draftSummary.reportTurnId && !confirmed}}">
+<view class="battle-report">
+<view class="battle-head">
+<text class="battle-title num">{{draftSummary.reportTitle}}</text>
+<text wx:if="{{turn.elapsed}}" class="turn-elapsed num">{{turn.elapsed}}</text>
+</view>
+<view class="battle-meta">
+<text class="battle-amount num">{{draftSummary.reportAmount}}</text>
+<text wx:if="{{draftSummary.queue.failedImageCount > 0}}" class="receipt-fail-pill num">{{draftSummary.queue.failedImageCount}} 张未识别</text>
+</view>
+<text wx:if="{{draftSummary.stageText}}" class="battle-summary">{{draftSummary.stageText}}</text>
+<text wx:if="{{draftSummary.nextStageText}}" class="battle-next">{{draftSummary.nextStageText}}</text>
+<button wx:if="{{draftSummary.queue.primary}}" class="card-btn-primary battle-primary" disabled="{{busy || polling}}"
+data-draft-id="{{draftSummary.queue.draftId}}" data-revision="{{draftSummary.queue.revision}}"
+data-action="{{draftSummary.queue.primary.action}}" bindtap="openOrderSheet">{{draftSummary.queue.primary.label}}</button>
+<view wx:if="{{turn.roundReceipt}}" class="delta-collapse-btn" data-turn="{{turn.id}}" bindtap="toggleTurnReceipt">
+<text class="delta-collapse-text">分店详情（{{turn.roundReceipt.customerCount}} 家）</text>
+<text class="delta-collapse-toggle">{{expandedReceiptTurns[turn.id] ? '收起 ▴' : '展开 ▾'}}</text>
+</view>
+</view>
+</block>
+<block wx:elif="{{turn.roundReceipt}}">
+<view class="round-receipt">
 <view class="receipt-head">
 <view class="receipt-head-main">
 <text class="receipt-title num">本轮共整理 {{turn.roundReceipt.customerCount}} 家</text>
@@ -256,14 +350,19 @@ src="{{picture.thumbPath}}" data-id="{{picture.id}}" binderror="onThumbError" />
 </view>
 <text wx:if="{{turn.elapsed}}" class="turn-elapsed num">{{turn.elapsed}}</text>
 </view>
-<view class="receipt-list">
+<view class="delta-collapse-btn" data-turn="{{turn.id}}" bindtap="toggleTurnReceipt">
+<text class="delta-collapse-text">分店详情（{{turn.roundReceipt.customerCount}} 家）</text>
+<text class="delta-collapse-toggle">{{expandedReceiptTurns[turn.id] ? '收起 ▴' : '展开 ▾'}}</text>
+</view>
+</view>
+</block>
+<view wx:if="{{turn.roundReceipt && expandedReceiptTurns[turn.id]}}" class="receipt-list">
 <view wx:for="{{turn.roundReceipt.items}}" wx:for-item="shop" wx:key="key" class="receipt-row">
 <view class="receipt-shop">
 <text class="receipt-shop-name {{shop.unnamed ? 'is-unnamed' : ''}}">{{shop.name}}</text>
 <text wx:if="{{shop.unnamed}}" class="receipt-unnamed-badge">待补店名</text>
 </view>
 <text class="receipt-meta num">{{shop.metaText}}</text>
-</view>
 </view>
 </view>
 <view wx:if="{{turn.showChangeList}}" class="delta-changes {{turn.roundReceipt ? 'has-receipt-divider' : ''}}">
@@ -294,19 +393,7 @@ data-id="{{turn.id}}" bindtap="undo">撤回</button>
 </view>
 </view>
 </view>
-<view wx:if="{{turn.showChoices && !turn.canAnswer && draftSummary && draftSummary.pendingConflicts.length && !polling}}">
-<template is="pending-conflicts" data="{{conflicts: draftSummary.pendingConflicts, busy: busy, polling: polling}}" />
-</view>
-<view wx:if="{{turn.showChoices && choices.length && !polling}}">
-<template is="customer-choices" data="{{choices: choices, memoryNames: memoryNames, busy: busy, polling: polling}}" />
-</view>
-<view wx:if="{{turn.showChoices && catalogChoices.length && !polling}}">
-<template is="catalog-choices" data="{{catalogChoices: catalogChoices, busy: busy, polling: polling}}" />
-</view>
-<view wx:if="{{turn.showChoices && memoryFailed && !choices.length}}" class="inline-note">
-<text class="muted">选店信息没加载出来</text>
-<button class="card-btn-ghost inline-note-btn" disabled="{{busy}}" bindtap="reloadMemory">重新加载</button>
-</view>
+<block wx:if="{{confirmed}}">
 <block wx:for="{{turn.questions}}" wx:for-item="question" wx:key="key">
 <view wx:if="{{!question.missingCustomer}}" class="focus-card">
 <view class="focus-head">
@@ -321,90 +408,7 @@ data-option="{{option}}" data-turn="{{turn.id}}" bindtap="answer">{{option}}</bu
 </view>
 </view>
 </block>
-<view wx:if="{{turn.id === todoTurnId && todoChecklist.length}}" class="focus-card todo-card">
-<view class="focus-head">
-<text class="focus-question">还有 {{todoTotalCount}} 处要补</text>
-<text class="focus-badge">本轮待处理</text>
-</view>
-<view wx:for="{{todoChecklist}}" wx:for-item="group" wx:key="key" class="todo-group">
-<view class="todo-head">
-<text class="todo-title">{{group.title}}（{{group.count}} 样）</text>
-<text wx:if="{{group.moreCount > 0}}" class="todo-more" data-key="{{group.key}}"
-bindtap="toggleTodoGroup">{{group.expanded ? '收起' : '展开全部 (' + group.count + ')'}}</text>
-</view>
-<view class="todo-lines">
-<text wx:for="{{group.visible}}" wx:for-item="todo" wx:key="lineId" class="todo-line">{{todo.productName}} · {{todo.customerName}}</text>
-</view>
-<view class="todo-actions">
-<block wx:if="{{group.key === 'missingUnit'}}">
-<button class="todo-btn" disabled="{{busy || polling}}" data-unit="袋" bindtap="batchSetMissingUnit">一键全按「袋」</button>
-<button class="todo-btn" disabled="{{busy || polling}}" data-unit="箱" bindtap="batchSetMissingUnit">一键全按「箱」</button>
-<button class="todo-btn todo-btn-ghost" disabled="{{busy || polling}}" data-line="{{group.firstLineId}}"
-data-tab="all" bindtap="openOrderSheetToLine">逐行改 ›</button>
 </block>
-<block wx:elif="{{group.key === 'missingQuantity'}}">
-<button class="todo-btn" disabled="{{busy || polling}}" data-line="{{group.firstLineId}}"
-data-tab="all" bindtap="openOrderSheetToLine">去订单本定位 ›</button>
-</block>
-<block wx:else>
-<button class="todo-btn" disabled="{{busy || polling}}" data-tab="pending" bindtap="openOrderSheet">去填价 ›</button>
-</block>
-</view>
-</view>
-<view class="todo-voice">
-<text class="todo-voice-text">懒得点？直接说：“缺单位的全按袋，开花肠要2袋”</text>
-<button class="todo-voice-btn" disabled="{{busy || polling}}" bindtap="startVoiceFromTodo">直接说</button>
-</view>
-</view>
-<view wx:if="{{turn.showNameCard && draftSummary && draftSummary.unnamedCustomers.length}}" class="focus-card">
-<view class="focus-head">
-<text class="focus-question">这单送给哪家店？</text>
-<text class="focus-badge">待填店名</text>
-</view>
-<view wx:for="{{draftSummary.unnamedCustomers}}" wx:for-item="unnamed" wx:key="id" class="inline-customer-row">
-<text class="inline-customer-label">{{unnamed.label}}</text>
-<view class="unnamed-context">
-<view wx:if="{{unnamed.materialIds.length}}" class="unnamed-thumbs">
-<view wx:for="{{unnamed.materialIds}}" wx:for-item="materialId" wx:for-index="photoIndex"
-wx:key="*this" class="unnamed-thumb" data-group="unnamed" data-id="{{materialId}}" bindtap="previewThumb">
-<image wx:if="{{materialThumbs[materialId]}}" class="unnamed-thumb-image" mode="aspectFill"
-src="{{materialThumbs[materialId]}}" data-id="{{materialId}}" binderror="onThumbError" />
-<text wx:else class="unnamed-thumb-text num">图 {{photoIndex + 1}}</text>
-</view>
-<text class="unnamed-thumb-hint">点图看原单</text>
-</view>
-<text wx:if="{{unnamed.sourceTextExcerpt}}" class="unnamed-text-excerpt muted">原文：{{unnamed.sourceTextExcerpt}}</text>
-<text class="unnamed-items-summary">{{unnamed.itemsSummary}}</text>
-</view>
-<view class="inline-customer-line">
-<view class="input-clear-wrap inline-customer-input-wrap">
-<input class="inline-customer-input" value="{{inlineCustomerDrafts[unnamed.id]}}" placeholder="输入客户店名"
-confirm-type="done" cursor-spacing="28" data-customer="{{unnamed.id}}" bindinput="editInlineCustomerName"
-bindconfirm="saveInlineCustomerName" />
-<view wx:if="{{inlineCustomerDrafts[unnamed.id] && !busy && !polling}}" class="input-clear-btn"
-aria-label="清空店名" data-customer="{{unnamed.id}}" catchtap="clearInlineCustomerName">
-<text class="input-clear-icon">×</text>
-</view>
-</view>
-<button class="inline-customer-save" aria-label="保存店名" disabled="{{busy || polling}}"
-data-customer="{{unnamed.id}}" bindtap="saveInlineCustomerName">
-<image class="inline-customer-save-icon" src="/pages/agent/icons/check.svg" />
-</button>
-</view>
-<view wx:if="{{quickCustomers.length}}" class="quick-customers">
-<text class="quick-customers-label">点选常用熟客</text>
-<view class="quick-customers-list">
-<button wx:for="{{quickCustomers}}" wx:for-item="party" wx:key="id" class="option-btn quick-customer-btn"
-disabled="{{busy || polling}}" data-customer="{{unnamed.id}}" data-party="{{party.id}}"
-bindtap="pickQuickCustomer">{{party.name}}</button>
-</view>
-</view>
-<picker wx:if="{{memoryNames.length > 8}}" mode="selector" range="{{memoryNames}}" disabled="{{busy || polling}}"
-data-customer="{{unnamed.id}}" bindchange="pickCustomerForUnnamed">
-<view class="choice-select">从全部熟客里选</view>
-</picker>
-</view>
-</view>
 <view wx:if="{{turn.links.length}}" class="link-banner">
 <view wx:for="{{turn.links}}" wx:for-item="link" wx:key="draftCustomerId" class="link-row">
 <text class="link-label">{{link.label}}</text>
@@ -505,7 +509,7 @@ bindtap="onOrderSheetMaskTap">
 <view class="sheet-grab" />
 <view class="order-sheet-titles">
 <text class="sheet-title">本趟订单本</text>
-<text wx:if="{{draftSummary}}" class="sheet-sub num">{{draftSummary.customerCount}} 家门店 · {{draftSummary.lineCount}} 样货 · {{draftSummary.hasKnownAmount ? '已算 ' + draftSummary.knownTotalLabel : (draftSummary.pendingCount ? '待填价' : '已算 ¥0.00')}}</text>
+<text wx:if="{{draftSummary}}" class="sheet-sub num">{{draftSummary.customerCount}} 家门店 · {{draftSummary.lineCount}} 样货 · {{draftSummary.reportAmount}}</text>
 </view>
 <button wx:if="{{orderSheetStep === 'list' && draftSummary && draftSummary.hasLines}}" class="sheet-clear-btn"
 disabled="{{!canClearTrip || busy || polling}}" bindtap="confirmClearDraft">清除本趟</button>
@@ -516,7 +520,7 @@ disabled="{{!canClearTrip || busy || polling}}" bindtap="confirmClearDraft">清�
 <view wx:if="{{orderSheetStep === 'list'}}" class="order-sheet-tabs">
 <view class="seg">
 <view class="seg-item {{orderSheetTab === 'all' ? 'on' : ''}}" data-tab="all" bindtap="switchOrderSheetTab">全部明细 ({{draftSummary ? draftSummary.lineCount : 0}})</view>
-<view class="seg-item {{orderSheetTab === 'pending' ? 'on' : ''}}" data-tab="pending" bindtap="switchOrderSheetTab">只看待填价 ({{draftSummary ? draftSummary.pendingCount : 0}})</view>
+<view class="seg-item {{orderSheetTab === 'pending' ? 'on' : ''}}" data-tab="pending" bindtap="switchOrderSheetTab">待处理 ({{draftSummary ? draftSummary.pendingTabCount : 0}})</view>
 </view>
 </view>
 <scroll-view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'all' && draftSummary && draftSummary.customers.length >= 2}}"
@@ -536,7 +540,11 @@ scroll-top="{{orderSheetScrollTop}}" scroll-into-view="{{orderSheetFocusId}}">
 <text class="price-guide-text">点任意单价可改熟客价并记住，下次自动带出</text>
 <button class="price-guide-btn" bindtap="dismissPriceGuide">知道了</button>
 </view>
-<template is="sheet-pending-actions" data="{{draftSummary: draftSummary, choices: choices, catalogChoices: catalogChoices, memoryNames: memoryNames, busy: busy, polling: polling}}" />
+<view wx:if="{{draftSummary && draftSummary.queue.primary}}" class="sheet-pending-entry">
+<button class="card-btn-primary" disabled="{{busy || polling}}"
+data-draft-id="{{draftSummary.queue.draftId}}" data-revision="{{draftSummary.queue.revision}}"
+data-action="{{draftSummary.queue.primary.action}}" bindtap="openOrderSheet">{{draftSummary.queue.primary.label}}</button>
+</view>
 <view wx:if="{{adoptableCount}}" class="sheet-adopt">
 <text class="sheet-adopt-text num">{{adoptableCount}} 行缺价可沿用上次价</text>
 <button class="card-btn-ghost sheet-adopt-all" disabled="{{busy || polling}}" bindtap="adoptAll">全部沿用</button>
@@ -647,12 +655,12 @@ bindtap="adoptPrice">{{option.text}}</button>
 </scroll-view>
 <scroll-view wx:if="{{orderSheetStep === 'list' && orderSheetTab === 'pending'}}" scroll-y class="order-sheet-body drawer-body"
 scroll-top="{{orderSheetScrollTop}}" scroll-into-view="{{priceDrawerFocusId}}">
-<template is="sheet-pending-actions" data="{{draftSummary: draftSummary, choices: choices, catalogChoices: catalogChoices, memoryNames: memoryNames, busy: busy, polling: polling}}" />
-<view wx:if="{{!priceDrawerRows.length}}" class="sheet-empty">
-<text class="sheet-empty-title">全部单价已填齐</text>
-<text class="sheet-empty-sub">现在可以直接预览并出单了</text>
+<template is="sheet-pending-actions" data="{{draftSummary: draftSummary, choices: choices, catalogChoices: catalogChoices, memoryNames: memoryNames, busy: busy, polling: polling, memoryFailed: memoryFailed, pendingQuestions: pendingQuestions, expandedQuestions: expandedQuestions}}" />
+<view wx:if="{{!priceDrawerRows.length && !(draftSummary && draftSummary.queue.blockerCount)}}" class="sheet-empty">
+<text class="sheet-empty-title">{{draftSummary && draftSummary.hasLines ? '全部单价已填齐' : '本趟还没记货'}}</text>
+<text class="sheet-empty-sub">{{draftSummary && draftSummary.hasLines ? '现在可以直接预览并出单了' : '传截图或说话即可开始'}}</text>
 </view>
-<block wx:else>
+<block wx:elif="{{priceDrawerRows.length}}">
 <text class="sheet-tip">看着下面货品名，点底部语音条可一次报多行单价</text>
 <view wx:for="{{priceDrawerRows}}" wx:for-item="row" wx:key="lineId" id="pf-{{row.lineId}}"
 class="swipe-row drawer-swipe-row">

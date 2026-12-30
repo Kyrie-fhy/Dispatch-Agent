@@ -19,9 +19,9 @@ import { readVoiceFile, startVoiceRecording, transcribeVoice, VoiceFileError, Vo
 import { revokeSession, wechatCode, WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage, catalogHintText, catalogReferencePrices, lineMetaLabel, lineNameOnly, parseBatchSpokenPrices,
   parseSingleSpokenPrice, tripView } from '../order-view';
-import { buildTodoChecklist, catalogCandidateView, customerItemsSummary, deliverySummaryView, draftSummary,
+import { catalogCandidateView, customerItemsSummary, deliverySummaryView, draftSummary,
   findSimilarDraftCustomer, lineEditFlags, priceHintView, sameName, samePriceValue, view,
-  type CatalogCandidateView, type CatalogPrice, type PriceHint, type TodoGroup } from './view-model';
+  type CatalogCandidateView, type CatalogPrice, type PriceHint, type QuestionView } from './view-model';
 import { buildPendingQueue } from './pending-queue';
 import { createOverlayController, createTimerRegistry, DRAWER_HIGHLIGHT_MS, NON_POLL_TIMER_KEYS,
   POLL_INTERVAL_MS, TEMP_NOTICE_MS, UNDO_DELETE_MS,
@@ -144,12 +144,14 @@ Page({
     priceDrawerFilledCount: 0, quickPriceActionLabel: '下一项',
     expandedQuestions: {} as Record<string, boolean>,
     expandedChangeTurns: {} as Record<string, boolean>,
+    expandedPictureTurns: {} as Record<string, boolean>,
+    expandedReceiptTurns: {} as Record<string, boolean>,
+    pendingQuestions: [] as (QuestionView & { turnId: string; canAnswer: boolean })[],
     sheetPreview: null as SheetPreview | null,
     priceDrawerDirty: false,
     drawerVoiceTarget: '' as DrawerVoiceTarget, drawerVoiceLineId: '', drawerVoicePhase: '' as DrawerVoicePhase,
     priceFlash: {} as Record<string, boolean>,
     swipedLineId: '', undoDeleteBar: null as UndoDeleteBar | null,
-    todoChecklist: [] as TodoGroup[], todoTotalCount: 0, todoTurnId: '',
     priceGuideDismissed: false, showPriceGuide: false,
     commonUnits,
     editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' } as LineEdit, lineEditError: '',
@@ -196,7 +198,7 @@ Page({
   onShow(): Promise<void> | undefined {
     this.visible = true;
     if (!agentSession.token) {
-      // 其他标签页收到停用提示后切回助手页，也要保留同一个停用态。
+
       const disabledMessage = agentSession.disabledMessage;
       if (this.data.signedIn) this.clear();
       if (disabledMessage) {
@@ -341,11 +343,11 @@ Page({
       catalogChoices: [], memoryCustomers: [], quickCustomers: [],
       ...this.overlays().resetImmediatePatch(),
       ...this.quickPriceResetPatch(),
-      expandedQuestions: {}, expandedChangeTurns: {},
+      expandedQuestions: {}, expandedChangeTurns: {}, expandedPictureTurns: {}, expandedReceiptTurns: {},
+      pendingQuestions: [],
       inlineCustomerDrafts: {},
       drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '', priceFlash: {},
-      swipedLineId: '', undoDeleteBar: null,
-      todoChecklist: [], todoTotalCount: 0, todoTurnId: '' });
+      swipedLineId: '', undoDeleteBar: null });
     applyNavTitle('录单助手');
   },
 
@@ -382,7 +384,7 @@ Page({
         result = await workspaceRequest('POST', '/session/wechat', '', { code });
       } catch (error) {
         if (error instanceof WorkspaceError && error.status === 403 && error.code === 'activation_required') {
-          // 首次开通不当成报错，安静切到输码界面。
+
           this.setData({ authGate: 'activation', activationCode: '', disabledMessage: '', error: '' });
           return;
         }
@@ -424,7 +426,7 @@ Page({
     }
     return this.run(async () => {
       const generation = this.generation;
-      // wx.login 的 code 只能用一次，输码后重新取一枚全新凭证再提交。
+
       const code = await wechatCode();
       let result: WechatSessionResponse;
       try {
@@ -437,7 +439,7 @@ Page({
         }
         if (error instanceof WorkspaceError && error.status === 403 &&
             (error.code === 'invalid_activation_code' || error.code === 'activation_rate_limited')) {
-          // 留在输码态，保留已填内容，只换一条清楚的错因。
+
           this.setData({ authGate: 'activation', error: error.message || '开通码无效或已被使用，请联系管理员核对' });
           return;
         }
@@ -502,7 +504,7 @@ Page({
       this.resetUndoDelete();
       this.lineTouch = null;
       this.clearTempNotice();
-      // 换趟才丢弃缩略图；本趟录单确认出单只是切送货态，保留原图避免气泡图闪烁重下。
+
       if (!sameTrip) {
         this.thumbFailures.clear();
         this.thumbErrorRetried.clear();
@@ -515,7 +517,7 @@ Page({
         pendingMaterial: '', voiceRetry: false, inputMode: 'text', voiceCorrectionHint: '',
         ...this.overlays().resetImmediatePatch(),
         ...this.quickPriceResetPatch(),
-        expandedQuestions: {}, expandedChangeTurns: {} } : {}),
+        expandedQuestions: {}, expandedChangeTurns: {}, expandedPictureTurns: {}, expandedReceiptTurns: {} } : {}),
       ...(prefill ? { text: `${target.name}：`, focusInput: !active, inputMode: 'text' } : { focusInput: false }) });
     await this.loadMemory(draft, draftConfirmed, generation, token);
     if (generation !== this.generation || token !== agentSession.token) return;
@@ -590,24 +592,21 @@ Page({
     const turns = this.turns.map((turn, index) => view(turn, revision, this.data.confirmed,
       index === this.turns.length - 1, preview?.id === turn.id, this.confirmedPreviewId, this.delivery, this.draft,
       this.data.materialThumbs));
-    const recent = turns[turns.length - 1];
     const deliverySummary = this.delivery ? deliverySummaryView(this.delivery) : null;
     const candidateCustomerIds = new Set(choices.filter(choice => choice.candidates.length > 0)
       .map(choice => choice.draftCustomerId));
     const draftInfo = !this.data.confirmed && this.draft
       ? draftSummary(this.draft, this.turns, memory, candidateCustomerIds) : null;
-    const expandedTodo = new Set(this.data.todoChecklist.filter(group => group.expanded)
-      .map(group => group.key));
-    const todoChecklist = draftInfo ? buildTodoChecklist(draftInfo, expandedTodo) : [];
-    const todoTotalCount = todoChecklist.reduce((sum, group) => sum + group.count, 0);
-    const todoTurnId = recent && recent.status !== 'running' && todoChecklist.length ? recent.id : '';
+    const lastTurn = turns[turns.length - 1];
+    const pendingQuestions = !this.data.confirmed && lastTurn
+      ? lastTurn.questions.map(question => ({ ...question, turnId: lastTurn.id, canAnswer: lastTurn.canAnswer })) : [];
     const showPriceGuide = !this.data.priceGuideDismissed && Boolean(draftInfo &&
       draftInfo.customers.some(customer => customer.lines.some(line => !line.pending)));
     const navTitle = !this.data.signedIn || !this.data.confirmed ? '录单助手' : '送货助手';
     this.setData({ turns, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
       deliverySummary, draftSummary: draftInfo, navTitle, choices, memoryNames, priceHints, adoptableCount,
-      catalogChoices, memoryCustomers, quickCustomers,
-      todoChecklist, todoTotalCount, todoTurnId, showPriceGuide, canClearTrip: this.canClearTripNow(draftInfo) });
+      catalogChoices, memoryCustomers, quickCustomers, pendingQuestions,
+      showPriceGuide, canClearTrip: this.canClearTripNow(draftInfo) });
     if (scrollToLatest) this.setData({ scrollTo: 'latest' });
     applyNavTitle(navTitle);
     this.loadThumbs();
@@ -856,11 +855,15 @@ Page({
     return this.choose({ draftCustomerId, choice: 'new' });
   },
 
-  notHim(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
+  async notHim(event: WechatMiniprogram.TouchEvent): Promise<void> {
     const { turn: turnId, customer } = event.currentTarget.dataset;
     const link = this.data.turns.find(turn => turn.id === turnId)?.links.find(item => item.draftCustomerId === customer);
     if (!link) return;
-    return this.choose({ draftCustomerId: link.draftCustomerId, choice: 'unlink', spoken: link.spoken });
+    await this.choose({ draftCustomerId: link.draftCustomerId, choice: 'unlink', spoken: link.spoken });
+    if (this.data.error || this.data.confirmed || this.data.polling || !this.data.choices.length) return;
+    if (!this.data.orderSheetOpen || this.data.orderSheetTab !== 'pending') {
+      this.openOrderSheet({ currentTarget: { dataset: { tab: 'pending' } } } as unknown as WechatMiniprogram.TouchEvent);
+    }
   },
 
   toggleRemember(event: WechatMiniprogram.TouchEvent) {
@@ -1018,19 +1021,6 @@ Page({
     this.overlays().closeTop('customer');
   },
 
-  editInlineCustomerName(event: WechatMiniprogram.Input) {
-    const id = String(event.currentTarget.dataset.customer ?? '');
-    if (!id) return;
-    this.setData({ inlineCustomerDrafts: { ...this.data.inlineCustomerDrafts, [id]: event.detail.value } });
-  },
-
-  clearInlineCustomerName(event: WechatMiniprogram.TouchEvent): void {
-    if (this.data.busy || this.data.polling) return;
-    const id = String(event.currentTarget.dataset.customer ?? '');
-    if (!id) return;
-    this.setData({ inlineCustomerDrafts: { ...this.data.inlineCustomerDrafts, [id]: '' } });
-  },
-
   editSheetCustomerName(event: WechatMiniprogram.Input) {
     if (!this.data.customerSheet) return;
     const value = event.detail.value;
@@ -1055,16 +1045,6 @@ Page({
     if (this.data.customerSheetFocus || this.data.customerSheetKeyboardHeight) {
       this.setData({ customerSheetFocus: false, customerSheetKeyboardHeight: 0 });
     }
-  },
-
-  saveInlineCustomerName(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    const id = String(event.currentTarget.dataset.customer ?? '');
-    if (!id) return;
-    return this.saveCustomerName(id, this.data.inlineCustomerDrafts[id] ?? '', () => {
-      const rest = { ...this.data.inlineCustomerDrafts };
-      delete rest[id];
-      this.setData({ inlineCustomerDrafts: rest });
-    });
   },
 
   saveCustomerSheet(): Promise<void> | undefined {
@@ -1217,7 +1197,6 @@ Page({
       this.setData({ priceEditSheet: { ...sheet, error: '单价需大于 0，最多两位小数' } });
       return;
     }
-    // 原本就是库内原价且未改价、也未显式点选记住复选框时，不把原价无意义写入熟客价。
     if (sheet.originalPriceSource === 'catalog' && samePriceValue(price, sheet.originalPrice)
       && !sheet.rememberTouched && !sheet.forgetRegular) {
       this.closePriceEditSheet();
@@ -1400,7 +1379,6 @@ Page({
   },
 
   mergePriceDrawerRow(fresh: PriceDrawerRow, previous: PriceDrawerRow): PriceDrawerRow {
-    // 只回放用户在抽屉里真正改过的字段与展开态，其余一律采用最新草稿值，避免旧快照覆盖刚保存的行。
     const priceEdited = previous.price.trim() !== '';
     const qtyEdited = previous.inputQuantity.trim() !== previous.originalQuantity.trim();
     const unitEdited = previous.inputUnit.trim() !== previous.originalUnit.trim();
@@ -1433,7 +1411,6 @@ Page({
     const present = new Set(rows.map(row => row.lineId));
     for (const old of this.data.priceDrawerRows) {
       if (present.has(old.lineId) || !this.priceDrawerRowEdited(old)) continue;
-      // 这一行已被别处补齐定价，但抽屉里还有用户手改的内容；保留这一行，避免静默丢掉输入。
       const found = this.findDraftLine(old.lineId);
       if (!found) continue;
       rows.push(this.mergePriceDrawerRow(this.priceRow(found.customer, found.line), old));
@@ -1489,7 +1466,6 @@ Page({
     this.setData({ orderSheetScrollTop: this.data.orderSheetScrollTop === 0 ? 1 : 0 });
   },
 
-  // 「只看待填价」改成列表纯展示、底部单一连续速填条，避免 62 个原生输入框与滚动层打架。
   selectPriceDrawerRow(event: WechatMiniprogram.TouchEvent): void {
     if (this.data.swipedLineId) {
       this.collapseSwipe();
@@ -1518,7 +1494,6 @@ Page({
     if (index < 0) return;
     const rows = this.data.priceDrawerRows.map((row, cursor) => cursor === index ? { ...row, price: '' } : row);
     const priceDrawerDirty = Boolean(this.priceDrawerCustomers(rows));
-    // 只按单字段路径清空当前行，绝不整组回传 priceDrawerRows。
     this.setData({
       [`priceDrawerRows[${index}].price`]: '',
       activePriceInput: '',
@@ -1556,7 +1531,6 @@ Page({
       }
     }
     if (nextIndex < 0) {
-      // 7.1-polish-2A 6F：最后一项填完直接收口保存，避免填完忘保存。
       if (this.priceDrawerCustomers()) return this.savePriceDrawer();
       this.closeQuickPriceBar();
       return;
@@ -1583,22 +1557,26 @@ Page({
       [turnId]: !this.data.expandedChangeTurns[turnId] } });
   },
 
+  toggleTurnPictures(event: WechatMiniprogram.TouchEvent): void {
+    const turnId = String(event.currentTarget.dataset.turn ?? '');
+    if (!turnId) return;
+    this.setData({ expandedPictureTurns: { ...this.data.expandedPictureTurns,
+      [turnId]: !this.data.expandedPictureTurns[turnId] } });
+  },
+
+  toggleTurnReceipt(event: WechatMiniprogram.TouchEvent): void {
+    const turnId = String(event.currentTarget.dataset.turn ?? '');
+    if (!turnId) return;
+    this.setData({ expandedReceiptTurns: { ...this.data.expandedReceiptTurns,
+      [turnId]: !this.data.expandedReceiptTurns[turnId] } });
+  },
+
   findDraftLine(lineId: string) {
     for (const customer of this.draft?.customers ?? []) {
       const line = customer.items.find(item => item.id === lineId);
       if (line) return { customer, line };
     }
     return null;
-  },
-
-  toggleTodoGroup(event: WechatMiniprogram.TouchEvent) {
-    const key = String(event.currentTarget.dataset.key ?? '');
-    if (!this.data.draftSummary || !key) return;
-    const expanded = new Set<string>(this.data.todoChecklist.filter(group => group.expanded).map(group => group.key));
-    if (expanded.has(key)) expanded.delete(key);
-    else expanded.add(key);
-    const todoChecklist = buildTodoChecklist(this.data.draftSummary, expanded);
-    this.setData({ todoChecklist, todoTotalCount: todoChecklist.reduce((sum, group) => sum + group.count, 0) });
   },
 
   batchSetMissingUnit(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
@@ -1788,7 +1766,6 @@ Page({
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
         await this.reload();
         if (this.data.orderSheetOpen && this.data.priceDrawerRows.some(row => row.lineId === lineId)) {
-          // 该行刚通过半弹层提交了新的数量/单位/规格：重置本地规格草稿；若单位或规格已变更，一并清掉旧单位下未保存的单价与熟客价勾选。
           const cleaned = this.data.priceDrawerRows.map(row => row.lineId === lineId
             ? { ...row, inputQuantity: row.originalQuantity, inputUnit: row.originalUnit,
               inputSpecification: row.originalSpecification,
@@ -1833,6 +1810,14 @@ Page({
       this.notify('当前没有待填价货品');
       return;
     }
+    if (this.data.orderSheetOpen) {
+      this.resetDrawerVoice();
+      this.lineTouch = null;
+      this.applySheetReentry(tab, rows, keepDirty);
+      if (tab === 'pending') this.scrollOrderSheetTop();
+      if (primary && primary.stage === 3) return this.previewInSheet();
+      return;
+    }
     this.resetDrawerVoice();
     this.resetUndoDelete();
     this.lineTouch = null;
@@ -1850,6 +1835,52 @@ Page({
 
   openPriceDrawer(event?: WechatMiniprogram.TouchEvent): void {
     this.openOrderSheet(event, true);
+  },
+
+  applySheetReentry(tab: 'all' | 'pending', rows: PriceDrawerRow[], keepDirty: boolean,
+    focusId = '', customerId = ''): void {
+    this.overlays().switchOrderSheetTab({
+      orderSheetTab: tab, orderSheetStep: 'list', sheetPreview: null, priceDrawerOpen: tab === 'pending',
+      priceDrawerRows: rows, priceDrawerDirty: keepDirty, priceDrawerError: '',
+      priceDrawerFilledCount: this.countFilledDrawerRows(rows), quickPriceActionLabel: '下一项',
+      priceDrawerFocusId: '', swipedLineId: '',
+      editingLineId: '', lineEdit: { quantity: '', unit: '', specification: '' }, lineEditError: '',
+      orderSheetFocusId: focusId, activeJumpCustomerId: customerId, ...this.quickPriceResetPatch(),
+    });
+  },
+
+  openBookAt(tab: 'all' | 'pending', customerId: string, focusId: string): void {
+    const keepDirty = Boolean(this.data.orderSheetOpen && this.data.priceDrawerDirty);
+    const rows = keepDirty ? this.data.priceDrawerRows : this.buildPriceRows();
+    this.resetDrawerVoice();
+    this.lineTouch = null;
+    if (this.data.orderSheetOpen) {
+      this.applySheetReentry(tab, rows, keepDirty, focusId, customerId);
+      return;
+    }
+    this.openOrderSheet({ currentTarget: { dataset: { tab } } } as unknown as WechatMiniprogram.TouchEvent);
+    this.setData({ orderSheetFocusId: focusId, activeJumpCustomerId: customerId });
+  },
+
+  locatePendingLine(event: WechatMiniprogram.TouchEvent): void {
+    const lineId = String(event.currentTarget.dataset.line ?? '');
+    const found = lineId ? this.findDraftLine(lineId) : null;
+    if (!found || this.data.confirmed || this.data.busy || this.data.polling) return;
+    this.openBookAt('all', found.customer.id, `dl-${lineId}`);
+  },
+
+  locatePendingCustomer(event: WechatMiniprogram.TouchEvent): void {
+    const customerId = String(event.currentTarget.dataset.customer ?? '');
+    const customer = this.draft?.customers.find(entry => entry.id === customerId);
+    if (!customer || this.data.confirmed || this.data.busy || this.data.polling) return;
+    this.openBookAt('all', customerId, `sc-${customerId}`);
+  },
+
+  focusPendingTab(): void {
+    if (this.data.orderSheetTab !== 'pending') {
+      this.switchOrderSheetTab({ currentTarget: { dataset: { tab: 'pending' } } } as unknown as WechatMiniprogram.TouchEvent);
+    }
+    this.scrollOrderSheetTop();
   },
 
   switchOrderSheetTab(event: WechatMiniprogram.TouchEvent): void {
@@ -1924,7 +1955,6 @@ Page({
     this.setData({ inputMode: 'text', focusInput: !this.data.busy, voiceCorrectionHint: '' });
   },
 
-  // ---- 7.1-5 单据本一键清空与左滑免确认删除 / 7.1-r3-2 常驻清除本趟 ----
 
   canClearTripNow(summary?: ReturnType<typeof draftSummary> | null): boolean {
     const current = summary === undefined ? this.data.draftSummary : summary;
@@ -1942,7 +1972,6 @@ Page({
     const draft = this.draft;
     if (!draft || this.data.confirmed || this.data.busy || this.data.polling || !this.canClearTripNow()) return;
     const summary = this.data.draftSummary;
-    // 仅输入框文字、待发图或上传队列时没有服务端记录，直接清零不打扰用户。
     const hasServerRecord = Boolean(summary?.hasLines || this.turns.length);
     if (!hasServerRecord || typeof wx.showModal !== 'function') {
       void this.clearCurrentTrip();
@@ -1967,7 +1996,6 @@ Page({
     const hadServerMaterials = hasServerRecord || this.data.attachments.length > 0 || this.data.readyImages.length > 0 ||
       this.data.uploadRows.some(row => !row.local) ||
       (summary?.unnamedCustomers ?? []).some(customer => customer.materialIds.length > 0);
-    // 清空前先推进本趟代次，正在进行的上传、轮询与缩略图回写都不再落回页面。
     this.generation += 1;
     this.pauseUpload = true;
     this.activeUploads.clear();
@@ -1988,9 +2016,9 @@ Page({
     this.thumbErrorRetried.clear();
     this.setData({ text: '', attachments: [], uploadQueue: [], readyImages: [], uploadRows: [],
       materialThumbs: {}, pendingMaterial: '', uploadLabel: '', voiceCorrectionHint: '', error: '', notice: '',
-      canClearTrip: false, focusInput: false, voicePhase: '', voiceRetry: false });
+      canClearTrip: false, focusInput: false, voicePhase: '', voiceRetry: false,
+      expandedQuestions: {}, expandedChangeTurns: {}, expandedPictureTurns: {}, expandedReceiptTurns: {} });
     if (!hasServerRecord && !hadServerMaterials) {
-      // 纯本地草稿：从未提交过服务器，本页清零即可回到默认欢迎态。
       this.render();
       this.notify('已清除本趟记录');
       return;
@@ -2026,7 +2054,6 @@ Page({
     if (!start || !touch) return;
     const dx = touch.clientX - start.x;
     const dy = touch.clientY - start.y;
-    // 只有横向位移明显大于纵向、且超过 28px 才判定为左滑删手势，避免影响上下滚动。
     if (Math.abs(dx) < 28 || Math.abs(dx) <= Math.abs(dy)) return;
     const swipedLineId = dx <= -28 ? start.lineId : '';
     if (this.data.swipedLineId !== swipedLineId) this.setData({ swipedLineId });
@@ -2075,7 +2102,6 @@ Page({
         await this.reloadAfterConflict(error, draftConflicts);
         throw error;
       }
-      // 删除已成功：先吃下服务端新草稿与版本号，撤销即使随后刷新失败也能用新版本重放。
       if (saved?.draft) this.draft = saved.draft;
       this.setData({ swipedLineId: '',
         undoDeleteBar: { text: `已删除「${lineNameOnly(line)}」`, lineId } });
@@ -2086,7 +2112,6 @@ Page({
         this.syncPriceDrawerRows(syncOptions);
       } catch (error) {
         if (saved?.draft) this.syncPriceDrawerRows(syncOptions);
-        // 刷新失败不得回滚已删除结果；保留撤销条，由外层统一提示重试。
         throw error;
       }
     });
@@ -2120,7 +2145,6 @@ Page({
             ...(pendingConflicts?.length ? { pendingConflicts } : {}) };
         });
         if (!customers.some(entry => entry.id === snapshot.draftCustomerId)) {
-          // 门店已被删行带走时重建该门店，并移除自动补出的空占位客户。
           const kept = customers.filter(entry => entry.customer.trim() || entry.items.some(item => !isPlaceholder(item)));
           customers = [...kept, { id: snapshot.draftCustomerId, customer: snapshot.customer,
             partyId: snapshot.partyId, items: [{ ...restoredLine }],
@@ -2137,7 +2161,6 @@ Page({
         this.syncPriceDrawerRows();
         this.notify('已撤销删除');
       } catch (error) {
-        // 断网或 5xx 时保留快照和撤销条，重新计时让配送员可以再试一次。
         if (this.deletedLine === snapshot && agentSession.token && this.draft) {
           this.setData({ undoDeleteBar: { text: `已删除「${lineNameOnly(snapshot.line)}」`, lineId: snapshot.line.id } });
           this.armUndoDelete();
@@ -2153,7 +2176,6 @@ Page({
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
     if (index < 0) return;
     const value = String(event.detail.value ?? '');
-    // 只按微信原生单字段路径写一行，绝不再把整组 62 行数组塞回 setData。
     const nextRows = this.data.priceDrawerRows.map((row, cursor) => cursor === index ? { ...row, price: value } : row);
     const priceDrawerDirty = Boolean(this.priceDrawerCustomers(nextRows));
     const activeIndex = nextRows.findIndex(row => row.lineId === this.data.activePriceLineId);
@@ -2218,7 +2240,6 @@ Page({
     const lineId = String(event.currentTarget.dataset.line ?? '');
     const index = this.data.priceDrawerRows.findIndex(row => row.lineId === lineId);
     if (index < 0) return;
-    // 任意时刻列表内最多只展开一行的单位/规格编辑，避免原生输入框堆叠。
     const open = !this.data.priceDrawerRows[index].showSpec;
     const patch: Record<string, unknown> = { priceDrawerFocusId: '' };
     this.data.priceDrawerRows.forEach((row, cursor) => {
@@ -2283,7 +2304,6 @@ Page({
     this.setData(patch);
   },
 
-  // 同屏语音：单行直报数字与底部连报都只回填本地输入框，是否提交仍由「保存价格」决定。
   toggleRowVoicePrice(event: WechatMiniprogram.TouchEvent) {
     const lineId = String(event.currentTarget.dataset.line ?? '');
     if (!lineId || !this.draft || this.data.busy || this.data.polling) return;
@@ -2435,7 +2455,6 @@ Page({
       const qtyEdited = row.inputQuantity.trim() !== row.originalQuantity.trim();
       const unitEdited = row.inputUnit.trim() !== row.originalUnit.trim();
       const specEdited = row.inputSpecification.trim() !== row.originalSpecification.trim();
-      // 没在抽屉里动过的字段保留最新草稿值；只改单价不能把别处刚保存的单位和规格清空。
       const price = priceEdited ? row.price.trim() || null : nullablePrice(item.price);
       const quantity = qtyEdited ? row.inputQuantity.trim() : item.quantity;
       const unit = unitEdited ? row.inputUnit.trim() : item.unit;
@@ -2603,19 +2622,23 @@ Page({
     if (!draft || this.data.confirmed || this.data.busy || this.data.polling) return;
     if (this.priceDrawerCustomers()) {
       const invalid = this.validatePriceDrawer(this.data.priceDrawerRows);
+      if (this.data.orderSheetTab !== 'pending') {
+        this.switchOrderSheetTab({ currentTarget: { dataset: { tab: 'pending' } } } as unknown as WechatMiniprogram.TouchEvent);
+      }
       this.setData({ priceDrawerError: invalid ? `${invalid}；请先点「保存价格」后再预览` : '请先点「保存价格」后再预览' });
       return;
     }
     const pendingConflicts = this.data.draftSummary?.pendingConflicts ?? [];
     if (pendingConflicts.length > 0) {
-      this.scrollOrderSheetTop();
-      this.setData({ priceDrawerError: `还有 ${pendingConflicts.length} 处图片数量冲突未确认，请先在上方处理` });
+      this.focusPendingTab();
+      this.setData({ priceDrawerError: `还有 ${pendingConflicts.length} 处图片数量冲突未确认，请先在待处理中处理` });
       return;
     }
     const unnamed = this.data.draftSummary?.unnamedCustomers ?? [];
     if (unnamed.length > 0) {
       const first = unnamed[0];
       const customer = draft.customers.find(entry => entry.id === first.id);
+      this.focusPendingTab();
       this.setData({ priceDrawerError: '' });
       this.showCustomerSheet({ id: first.id, label: '未命名客户',
         value: this.data.inlineCustomerDrafts[first.id] ?? customer?.customer ?? '',
@@ -2625,9 +2648,9 @@ Page({
       return;
     }
     if (this.data.choices.length > 0) {
-      this.scrollOrderSheetTop();
+      this.focusPendingTab();
       this.setData({ priceDrawerError:
-        `请先在上方确认「${this.data.choices[0].spoken}」是已有熟客还是新建客户` });
+        `请先在待处理确认「${this.data.choices[0].spoken}」是已有熟客还是新建客户` });
       return;
     }
     return this.run(async () => {
@@ -3099,7 +3122,6 @@ Page({
   async ensureThumb(id: string, force = false): Promise<string | undefined> {
     const cached = id ? this.data.materialThumbs[id] : '';
     if (cached) return cached;
-    // 用户主动点图或坏图自愈时允许清掉失败标记再拉一次；正常批量加载仍受失败标记保护。
     if (force && id) this.thumbFailures.delete(id);
     const existing = this.thumbPromises.get(id);
     if (existing) return existing;
@@ -3113,7 +3135,6 @@ Page({
       this.render();
       return path;
     }).catch(() => {
-      // 已切页或退出的旧下载失败不污染下一次会话的重试记录。
       if (generation === this.generation && token === agentSession.token) this.thumbFailures.add(id);
       return undefined;
     }).finally(() => {
@@ -3126,7 +3147,6 @@ Page({
   onThumbError(event: WechatMiniprogram.CustomEvent): void {
     const id = String(event.currentTarget.dataset.id ?? '');
     if (!id) return;
-    // 同一张图只自动自愈一次：坏图不进入无限重拉循环，用户仍可点图手动再试。
     if (this.thumbErrorRetried.has(id)) return;
     this.thumbErrorRetried.add(id);
     this.thumbFailures.delete(id);
@@ -3134,7 +3154,6 @@ Page({
     delete thumbs[id];
     this.setData({ materialThumbs: thumbs,
       attachments: this.data.attachments.map(item => item.id === id ? { ...item, thumbPath: '' } : item) });
-    // 坏路径可能已被服务层缓存，清掉缓存再重拉一次，否则会拿回同一个坏文件。
     clearMaterialPreviewCache();
     const inflight = [...this.thumbPromises.keys()].filter(key => key !== id);
     void this.ensureThumb(id, true).finally(() => {
@@ -3163,7 +3182,6 @@ Page({
     this.thumbLoading = true;
     void (async () => {
       for (const id of batch) {
-        // 切离助手页立即停止后台批量下载，回来时再由 onShow/reload 续跑。
         if (!this.visible || generation !== this.generation || token !== agentSession.token) break;
         await this.ensureThumb(id);
       }
@@ -3312,7 +3330,6 @@ Page({
     const attachment: Attachment = { id: image.id, name: image.name, thumbPath: image.thumbPath,
       ...(image.order === undefined ? {} : { order: image.order }) };
     const attachments = [...this.data.attachments];
-    // 同批选图按原始选图序号插入，先选的大图慢传完也不排到后选图片后面。
     const at = attachment.order === undefined ? attachments.length
       : attachments.findIndex(entry => entry.order !== undefined && entry.order > attachment.order!);
     attachments.splice(at < 0 ? attachments.length : at, 0, attachment);

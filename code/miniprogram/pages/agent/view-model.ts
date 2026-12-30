@@ -15,10 +15,6 @@ export type CatalogCandidateView = { variantId: string; label: string; name: str
 export type PriceOption = { cents: number; text: string; brand?: string; spec?: string };
 export type PriceHint = { draftCustomerId: string; lineId: string; text: string; options: PriceOption[]; adoptable: boolean };
 export type QuestionView = Question & { missingCustomer: boolean; key: string; longText: boolean };
-export type TodoLine = { lineId: string; draftCustomerId: string; customerName: string; productName: string;
-  quantity: string; unit: string };
-export type TodoGroup = { key: 'missingUnit' | 'missingQuantity' | 'pendingPrice'; title: string; count: number;
-  items: TodoLine[]; visible: TodoLine[]; moreCount: number; expanded: boolean; firstLineId: string };
 export type StepView = PlanStep & { state: StepState; result?: string };
 export type RoundReceiptRowView = {
   key: string;
@@ -33,7 +29,7 @@ export type RoundReceiptView = {
   items: RoundReceiptRowView[];
 };
 
-// 模型不可用时才提示「我的」页应急表单；普通业务报错不引导离开对话。
+
 const modelUnavailableCodes = ['agent_model_unavailable', 'image_model_unavailable', 'voice_model_unavailable',
   'text_model_unavailable'];
 const stepIcon: Record<StepState, string> = { pending: '○', running: '', done: '✓', needs_input: '！', failed: '✗', skipped: '–' };
@@ -102,7 +98,6 @@ export function catalogCandidateView(candidate: CatalogCandidate): CatalogCandid
     label: `${name} ${priced}${candidate.status === 'discontinued' ? ' · 已下架' : ''}` };
 }
 
-// 缺项追问已由「本轮待处理清单卡」「待填店名卡」「选门店卡」承接时，旧文本黄卡一律不再刷出。
 function fieldQuestionCovered(question: Question, draft: TripDraft | null): boolean {
   if (!draft || question.options.length > 0) return false;
   const text = question.text;
@@ -195,7 +190,6 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
     if (event.kind === 'preview') preview = event.payload.preview;
     if (event.kind === 'end') {
       end = event.payload;
-      // 服务端在结束事件里带上 errorCode，但旧客户端类型没声明，按未知字段安全读取。
       const code = (event.payload as unknown as { errorCode?: unknown }).errorCode;
       endCode = typeof code === 'string' ? code : '';
     }
@@ -241,7 +235,6 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
   const deliveryActive = Boolean(proposal && !stale && !deliveryState && turn.status === 'completed');
   const canAnswer = Boolean(last && (!confirmed || plan.some(step => step.id === 'delivery-check')) && !undone &&
     turn.status === 'completed' && end?.revision === revision);
-  // 只有最后一轮展开追问；历史回合全部收敛，最新一轮里过期的带选项确认卡也不再占屏。
   const questionViews: QuestionView[] = !last ? [] : questions.map((question, index) => ({
     ...question,
     missingCustomer: question.text.includes('客户名称'),
@@ -274,7 +267,6 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
     else if (turn.status === 'failed' || turn.status === 'interrupted') summaryText = '这一步没跑完，可以把原消息放回输入框重试';
   }
   const showChangeList = Boolean(changes.length) && turn.status !== 'running';
-  // 7.4-fix-2：整理过程明细默认一律收起（无论是否已出单或条数多少），按需点击展开。
   const collapsibleChanges = Boolean(changes.length > 0);
   const roundReceipt = !undone && turn.status !== 'running' ? roundReceiptView(end?.roundReceipt) : null;
   const materialIds = turn.materialIds ?? [];
@@ -311,6 +303,16 @@ export function deliverySummaryView(progress: DeliveryProgress) {
       : `预计应收 ¥${money(knownTotalCents)}${pendingPricesTotal ? ` · ${pendingPricesTotal} 项待补价` : ''}`,
     shops: progress.shops.map(shop => ({ ...shop, description: `${shop.locked ? '已锁定应收' : '预计应收'} ¥${money(shop.totalCents)}` +
       (shop.pendingPrices ? ` · ${shop.pendingPrices} 项待补价` : '') })) };
+}
+
+function reportTurnId(turns: readonly AgentTurn[]): string {
+  const turn = turns[turns.length - 1];
+  if (!turn || turn.status !== 'completed') return '';
+  const events = Array.isArray(turn.events) ? turn.events : [];
+  if (events.some(event => event.kind === 'undo' || event.kind === 'preview' ||
+    event.kind === 'delivery_proposal' || event.kind === 'delivery_applied')) return '';
+  const end = events.find(event => event.kind === 'end');
+  return end && end.payload && roundReceiptView(end.payload.roundReceipt) ? turn.id : '';
 }
 
 export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memory: AgentMemoryResponse | null,
@@ -432,28 +434,64 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
   }));
   const unnamedCount = customers.filter(customer => customer.unnamed).length;
   const hasTodo = !!(blockerText || pendingCount);
+  const reportId = reportTurnId(turns);
+  const round = queue.round && queue.round.turnId === reportId ? queue.round : null;
+  const reportTitle = !reportId ? '' : round
+    ? `本轮 ${round.imageCount} 张图 · 本趟 ${queue.customerCount} 家 ${queue.lineCount} 样`
+    : `本趟 ${queue.customerCount} 家 ${queue.lineCount} 样`;
+  const reportAmount = queue.knownTotalCents !== null ? `已算 ${queue.knownTotalLabel}` : queue.knownTotalLabel;
+  const stageText = queue.blockerCount ? queue.blockerText
+    : queue.priceCount ? `${queue.priceCount} 样待填价`
+    : lineCount ? '单价齐全，可直接出单' : '';
+  const nextStageText = queue.blockerCount && queue.priceCount ? '填单价 · 处理后重算' : '';
+  const mentionIds = new Set((memory && memory.mentions || []).map(item => item.draftCustomerId));
+  const catalogCovered = new Set((memory && memory.catalogChoices || []).map(item => `${item.draftCustomerId}:${item.lineId}`));
+  const nameById = new Map(draft.customers.map(item => [item.id, (item.customer || '').trim() || '未命名客户']));
+  const lineById = new Map<string, ItemInput>();
+  for (const customer of draft.customers) for (const line of customer.items) {
+    lineById.set(`${customer.id}:${line.id}`, line);
+  }
+  const badges: Record<string, string> = { image: '漏图', customer: '选店', variant: '选款', product: '缺品名',
+    measure: '数量单位', stock: '已下架', amount: '金额', duplicate: '重名' };
+  const pendingItems = queue.blockers.flatMap(blocker => {
+    const kind = blocker.kind;
+    if (kind === 'conflict' || kind === 'name' || kind === 'question') return [];
+    const draftCustomerId = 'draftCustomerId' in blocker ? blocker.draftCustomerId : '';
+    const lineId = 'lineId' in blocker ? blocker.lineId : '';
+    const materialId = kind === 'image' ? blocker.materialId : '';
+    if (kind === 'customer' && mentionIds.has(draftCustomerId)) return [];
+    if (kind === 'variant' && catalogCovered.has(`${draftCustomerId}:${lineId}`)) return [];
+    const customer = nameById.get(draftCustomerId) || '';
+    const line = draftCustomerId && lineId ? lineById.get(`${draftCustomerId}:${lineId}`) : undefined;
+    const product = line ? productLabel(line) || '未命名货品' : '';
+    const detail = kind === 'image' ? (materialId ? '点原图核对，底部可重发' : '请核对后重传')
+      : kind === 'customer' ? '选店信息未加载'
+      : kind === 'variant' ? `${customer} · 候选未加载`
+      : kind === 'measure' ? `${customer} · 核对数量与单位`
+      : kind === 'stock' ? `${customer} · 已下架，核库存`
+      : kind === 'amount' ? `${customer} · 核对数量与单价`
+      : kind === 'product' ? (product ? `${customer} · 缺品名` : '回到助手补充或移除空店')
+      : kind === 'duplicate' ? '改店名、关联熟客或回助手补充' : '请重新加载后核对';
+    const title = kind === 'image' ? '图片未识别'
+      : kind === 'customer' ? `「${customer}」待确认`
+      : kind === 'variant' ? `${product || '货品'}待选款`
+      : kind === 'product' ? (product || `${customer} 无货品`)
+      : kind === 'duplicate' ? `${customer} · 重名`
+      : kind === 'measure' ? (product || '待核对货品')
+      : kind === 'stock' ? (product || '已下架货品')
+      : kind === 'amount' ? (product || '金额超限') : '待核对';
+    return [{ key: blocker.key, kind, badge: badges[kind] || '待核对',
+      draftCustomerId, lineId, materialId, title, detail }];
+  });
+  const hasMeasure = queue.blockers.some(blocker => blocker.kind === 'measure');
+  const hasMissingUnit = draft.customers.some(customer => customer.items.some(line =>
+    Boolean((line.product || '').trim()) && !(line.unit || '').trim()));
+  const pendingTabCount = queue.blockerCount || queue.priceCount;
   return { queue, customers, hasLines: lineCount > 0, customerCount, lineCount,
     unnamedCount, pendingCount, discontinuedCount, knownTotalCents, knownTotalLabel, hasKnownAmount,
     hasTodo, todoText: blockerText || (pendingCount ? `${pendingCount} 样待填价` : '单价齐全，可直接出单'),
     alertText, unnamedCustomers, unnamedLineCounts, pendingConflicts,
+    reportTurnId: reportId, reportTitle, reportAmount, stageText, nextStageText,
+    pendingItems, pendingTabCount, hasMeasure, hasMissingUnit,
     label: `当前整单 · ${customerCount} 家 ${lineCount} 样` };
-}
-
-export function buildTodoChecklist(summary: NonNullable<ReturnType<typeof draftSummary>>, expanded: Set<string>): TodoGroup[] {
-  const buckets: Record<TodoGroup['key'], TodoLine[]> = { missingUnit: [], missingQuantity: [], pendingPrice: [] };
-  const titles: Record<TodoGroup['key'], string> = {
-    missingUnit: '缺计价单位', missingQuantity: '缺有效数量', pendingPrice: '待填单价' };
-  for (const customer of summary.customers) for (const line of customer.lines) {
-    const key = line.unitMissing ? 'missingUnit' : line.quantityMissing ? 'missingQuantity' : line.pending ? 'pendingPrice' : null;
-    if (key) buckets[key].push({ lineId: line.id, draftCustomerId: customer.id,
-      customerName: customer.name, productName: line.nameOnly, quantity: line.quantity, unit: line.unit });
-  }
-  return (Object.keys(titles) as TodoGroup['key'][]).flatMap(key => {
-    const items = buckets[key];
-    if (!items.length) return [];
-    const open = expanded.has(key);
-    return [{ key, title: titles[key], count: items.length, items,
-      visible: open ? items : items.slice(0, 3), moreCount: Math.max(0, items.length - 3),
-      expanded: open, firstLineId: items[0].lineId }];
-  });
 }

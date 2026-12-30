@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { buildPendingQueue, pendingLine } = require('../code/dist/pages/agent/pending-queue');
-const { draftSummary, buildTodoChecklist } = require('../code/dist/pages/agent/view-model');
+const { draftSummary } = require('../code/dist/pages/agent/view-model');
 const { emptyTrip, previewTrip } = require('../code/dist/core/trips');
 
 const line = (id, fields) => ({ id, product: '水饺', brand: '', specification: '', unit: '箱',
@@ -83,7 +83,9 @@ test('P0: quantity plus unit is one decision, with the same line queued once for
   assert.equal(q.knownTotalLabel, '待填价');
   assert.equal(pendingLine(item).priceCents, null);
   assert.equal(summary.customers[0].lines[0].price, '待填价');
-  assert.equal(buildTodoChecklist(summary, new Set()).length, 1);
+  assert.equal(q.blockerCount, 1);
+  assert.equal(summary.queue.priceCount, 1);
+  assert.equal(summary.queue.prices[0].lineId, summary.queue.blockers[0].lineId);
   for (const quantity of ['0', '-1', '1.5', '9007199254740992']) {
     assert.equal(pendingLine({ ...item, quantity }).quantityMissing, true);
   }

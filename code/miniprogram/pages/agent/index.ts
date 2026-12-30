@@ -151,7 +151,7 @@ Page({
     materialThumbs: {} as Record<string, string>, pendingMaterial: '', uploadLabel: '',
     draftsAvailable: false, scrollTo: '', voicePhase: '', voiceRetry: false, inputMode: 'text' as 'text' | 'voice',
     readyImages: [] as Attachment[], uploadRows: [] as (MaterialSource & { id?: string; local: boolean })[],
-    flow: null as Focus | null, shopProgress: '', receipt: '',
+    flow: null as Focus | null, shopProgress: '', receipt: '', receiptPending: false,
     draftSummary: null as ReturnType<typeof draftSummary> | null, issuedCard: false, revokeFailed: false,
     deliverySummary: null as ReturnType<typeof deliverySummaryView> | null, navTitle: '录单助手', focusInput: false, imageLimit,
     voiceCorrectionHint: '', canClearTrip: false,
@@ -371,7 +371,7 @@ Page({
       error: '', text: '', turns: [], attachments: [], uploadQueue: [], materialThumbs: {},
       readyImages: [], uploadRows: [], pendingMaterial: '', canClearTrip: false,
       authGate: '', activationCode: '', disabledMessage: '',
-      scrollTo: '', flow: null, receipt: '', draftSummary: null, deliverySummary: null, navTitle: '录单助手', focusInput: false,
+      scrollTo: '', flow: null, receipt: '', receiptPending: false, draftSummary: null, deliverySummary: null, navTitle: '录单助手', focusInput: false,
       issuedCard: false, voiceRetry: false, inputMode: 'text', revokeFailed: !!this.retiredToken,
       voiceCorrectionHint: '', choices: [], memoryNames: [], rememberOff: {}, memoryFailed: false, notice: '', priceHints: {}, adoptableCount: 0,
       catalogChoices: [], memoryCustomers: [], quickCustomers: [],
@@ -664,7 +664,8 @@ Page({
       ? this.turns.some(t => t.status === 'running') ? this.data.flow : nextFocus(this.draft, draftInfo.queue, this.data.flow)
       : null;
     const receipt = this.data.confirmed && this.confirmedPreviewId && this.draft ? issuedReceipt(this.draft) : '';
-    this.setData({ flow, receipt, turns, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
+    const receiptPending = receipt.includes('待填价');
+    this.setData({ flow, receipt, receiptPending, turns, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
       deliverySummary, draftSummary: draftInfo, navTitle, choices, memoryNames, priceHints, adoptableCount,
       catalogChoices, memoryCustomers, quickCustomers, pendingQuestions,
       showPriceGuide, canClearTrip: this.canClearTripNow(draftInfo) });

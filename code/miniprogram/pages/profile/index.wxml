@@ -1,11 +1,11 @@
 <view class="profile">
-<view wx:if="{{error && authGate !== 'activation'}}" class="error">{{error}}</view>
+<view wx:if="{{error && (!signedIn || loaded) && authGate !== 'activation'}}" class="error">{{error}}</view>
 <block wx:if="{{!signedIn}}">
 <view wx:if="{{authGate === 'activation'}}" class="card gate-card">
 <view class="gate-title">首次使用请输入开通码</view>
 <view class="gate-desc">请输入管理员发来的开通码（如 DZ-XXXX-XXXX），绑定一次后以后直接微信登录</view>
 <view class="input-clear-wrap">
-<input class="gate-input num" value="{{activationCode}}" maxlength="40" placeholder="输入开通码"
+<input class="gate-input num" cursor-spacing="120" value="{{activationCode}}" maxlength="40" placeholder="输入开通码"
 placeholder-class="gate-placeholder" focus="{{true}}" disabled="{{busy}}"
 bindinput="onActivationInput" bindconfirm="submitActivation" />
 <view wx:if="{{activationCode && !busy}}" class="input-clear-btn" aria-label="清空开通码" catchtap="clearActivationCode">
@@ -13,15 +13,15 @@ bindinput="onActivationInput" bindconfirm="submitActivation" />
 </view>
 </view>
 <view wx:if="{{error}}" class="gate-error">{{error}}</view>
-<button class="btn-primary gate-btn" loading="{{busy}}" disabled="{{busy}}" bindtap="submitActivation">确认开通</button>
-<button class="btn-ghost gate-btn" disabled="{{busy}}" bindtap="cancelActivation">返回微信登录</button>
+<button class="btn-primary" loading="{{busy}}" disabled="{{busy}}" bindtap="submitActivation">确认开通</button>
+<button class="btn-ghost" disabled="{{busy}}" bindtap="cancelActivation">返回微信登录</button>
 </view>
 <view wx:elif="{{authGate === 'disabled'}}" class="card gate-card gate-card-disabled">
 <view class="gate-badge">账号受限</view>
 <view class="gate-title">当前账号已暂停使用</view>
 <view class="gate-desc">{{disabledMessage || '当前账号已暂停使用，请联系管理员'}}</view>
 <view class="gate-note">管理员在后台恢复启用后，可点击下方按钮重新登录</view>
-<button class="btn-primary gate-btn" loading="{{busy}}" disabled="{{busy}}" bindtap="login">重新登录</button>
+<button class="btn-primary" loading="{{busy}}" disabled="{{busy}}" bindtap="login">重新登录</button>
 </view>
 <view wx:else class="card account-card">
 <view class="account-title">我的账号</view>
@@ -39,16 +39,22 @@ bindinput="onActivationInput" bindconfirm="submitActivation" />
 <view class="identity-sub">{{remarkName ? '微信账号已登录 · 数据独立同步' : '本账号本趟订单、正式单与熟客独立同步'}}</view>
 </view>
 </view>
-<view class="identity-tag">已同步</view>
+<view class="identity-tag" wx:if="{{loaded && !error && !catalogError && !aliasError}}">已同步</view>
 </view>
-<view class="trip-status-card {{loaded ? 'trip-status-card-link' : ''}}" bindtap="goCurrentStage">
+<view wx:if="{{!loaded && busy}}" class="skeleton-card" aria-label="正在同步本趟及账号信息">
+  <view class="skeleton-line skeleton-line-lg"></view>
+  <view class="skeleton-line skeleton-line-md"></view>
+  <view class="skeleton-line skeleton-line-sm"></view>
+</view>
+<block wx:elif="{{loaded}}">
+<view class="trip-status-card trip-status-card-link" bindtap="goCurrentStage">
 <view class="trip-status-head">
-<view class="trip-status-dot {{!loaded ? 'dot-idle' : canEditForm ? 'dot-warning' : 'dot-done'}}"></view>
+<view class="trip-status-dot {{canEditForm ? 'dot-warning' : 'dot-done'}}"></view>
 <view class="trip-status-main">
 <view class="trip-status-label">本趟阶段</view>
-<view class="trip-status-value">{{loaded ? tripMode : '正在同步…'}}</view>
+<view class="trip-status-value">{{tripMode}}</view>
 </view>
-<view wx:if="{{loaded}}" class="trip-status-go">{{canEditForm ? '去录单 ›' : '去送货 ›'}}</view>
+<view class="trip-status-go">{{canEditForm ? '去录单 ›' : '去送货 ›'}}</view>
 </view>
 <view wx:if="{{tripDetail}}" class="trip-status-detail num">{{tripDetail}}</view>
 </view>
@@ -56,7 +62,7 @@ bindinput="onActivationInput" bindconfirm="submitActivation" />
 <view class="metric-card metric-card-link" bindtap="openCustomers">
 <view class="metric-label">熟客档案</view>
 <view class="metric-value num">{{partyCount}} 家</view>
-<view class="metric-note">{{loaded ? '已建档熟客' : '正在同步…'}}</view>
+<view class="metric-note">已建档熟客</view>
 <view class="metric-link">管理叫法与熟客价 ›</view>
 </view>
 <view class="metric-card metric-card-link" bindtap="openCatalog">
@@ -73,7 +79,7 @@ bindinput="onActivationInput" bindconfirm="submitActivation" />
 <view class="metric-value metric-value-warning">读取失败</view>
 </block>
 <block wx:else>
-<view class="metric-value metric-value-idle">正在同步…</view>
+<view class="skeleton-line skeleton-line-md" aria-label="正在读取货品库"></view>
 </block>
 <view class="metric-link {{catalogInboxCount ? 'metric-link-warn num' : ''}}">{{catalogInboxCount ? '有 ' + catalogInboxCount + ' 样待审核入库 ›' : '维护货品与挂牌价 ›'}}</view>
 </view>
@@ -103,15 +109,16 @@ bindtap="unbindAlias" disabled="{{busy}}">解绑</button>
 <button class="btn-ghost retry-inline-btn" bindtap="retryLoad" disabled="{{busy}}">重试</button>
 </view>
 <view wx:elif="{{aliasesLoaded && !aliases.length}}" class="aliases-empty">录单选店时勾选「记住这个叫法」，就会记在这里。</view>
-<view wx:elif="{{!aliasesLoaded}}" class="aliases-empty">正在同步…</view>
+<view wx:elif="{{!aliasesLoaded}}" class="skeleton-line skeleton-line-md" aria-label="正在读取叫法"></view>
 </view>
+</block>
 <view wx:if="{{signedIn && !loaded && error}}" class="retry-banner error-row">
-<text class="retry-text">本页信息没加载出来</text>
+<text class="retry-text">{{error}}</text>
 <button class="btn-ghost retry-inline-btn" bindtap="retryLoad" disabled="{{busy}}">重试</button>
 </view>
 <view class="action-group">
 <button wx:if="{{canEditForm}}" class="btn-secondary workspace-btn" bindtap="openWorkspace" disabled="{{busy}}">打开表单手动改订单</button>
-<button class="btn-danger-ghost logout-btn" bindtap="logout" disabled="{{busy}}">退出登录</button>
+<button class="btn-danger-ghost" bindtap="logout" disabled="{{busy}}">退出登录</button>
 </view>
 </block>
 </view>

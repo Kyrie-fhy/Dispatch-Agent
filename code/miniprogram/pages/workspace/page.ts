@@ -71,6 +71,18 @@ function initialData() {
 }
 
 export function registerWorkspacePage(tab?: 'picking' | 'delivery'): void {
+// 只改手动表单的展示副本，保留 S5、取送货和已出单快照的金额口径。
+function formSummary<T extends ReturnType<typeof tripView>>(view: T): T {
+  if (!deliveryMvp || tab) return view;
+  const customers = view.customers.map(customer => {
+    const pendingPrices = customer.items.filter(line => line.amountCents === null).length;
+    const allPending = pendingPrices > 0 && pendingPrices === customer.items.length;
+    return { ...customer, pendingPrices, allPending, totalLabel: allPending ? '待补价' : customer.totalLabel };
+  });
+  const allPending = customers.length > 0 && customers.every(customer => customer.allPending);
+  return { ...view, customers, allPending, totalLabel: allPending ? '待补价' : view.totalLabel };
+}
+
 Page({
   data: { ...initialData(), onTripTab: Boolean(tab) },
   generation: 0,
@@ -87,6 +99,7 @@ Page({
   agentLoaded: false,
 
   onLoad(query: Record<string, string | undefined>): Promise<void> | undefined {
+    if (this.data.deliveryMvp && !tab) wx.setNavigationBarTitle?.({ title: '手动改订单' });
     if (!this.data.deliveryMvp || query.from !== 'agent' || !agentSession.token) return;
     this.fromAgent = true;
     this.token = agentSession.token;
@@ -292,7 +305,7 @@ Page({
     if (!this.data.sheetRetry) this.pending = null;
     this.setData({
       parties: workspace.parties.map((party, index) => ({ ...party, label: `${party.name} · 客户 ${index + 1}` })),
-      draftConfirmed: workspace.draftConfirmed, formal: formal ? formalTripView(formal) : null,
+      draftConfirmed: workspace.draftConfirmed, formal: formal ? formSummary(formalTripView(formal)) : null,
       dirty: false, conflict: null, preview: null,
       ...(sameTrip ? {} : { orderText: '', textSaved: false, textNotice: '', textQuestions: [], selectedImage: '' }),
     });
@@ -376,9 +389,23 @@ Page({
       this.updateAmendment(editLines(this.data.amendment, id, field, event.detail.value));
       return;
     }
-    if (active && active.items.some(item => item.id === id)) {
-      this.editActive({ ...active, items: editLines(active.items, id, field, event.detail.value) });
-    }
+    if (active) this.editFormLine(active, id, field, event.detail.value);
+  },
+
+  editFormLine(active: CustomerDraft, id: string, field: string, value: string) {
+    const line = active.items.find(item => item.id === id);
+    if (!line) return;
+    let items = editLines(active.items, id, field, value);
+    if (this.data.deliveryMvp && field === 'unit' && line.unit !== value) items = editLines(items, id, 'price', '');
+    this.editActive({ ...active, items });
+  },
+
+  clearManualField(event: WechatMiniprogram.TouchEvent) {
+    const { active, deliveryMvp, section } = this.data;
+    if (!deliveryMvp || tab || !active || section !== 'draft') return;
+    const { id, field } = event.currentTarget.dataset;
+    if (field !== 'customer') this.editFormLine(active, id, field, '');
+    else if (active.id === id && !active.partyId) this.editActive({ ...active, customer: '' });
   },
 
   addItem() {
@@ -613,7 +640,7 @@ Page({
       const { preview } = await this.command<{ preview: TripPreview }>('POST', '/trips/preview', token,
         { draftId: saved.id, revision: saved.revision });
       if (generation !== this.generation) return;
-      this.setData({ preview: { ...tripView(preview), previewId: preview.previewId,
+      this.setData({ preview: { ...formSummary(tripView(preview)), previewId: preview.previewId,
         identities: preview.choices.map((party, index) => party
           ? this.data.parties.find(entry => entry.id === party.id)?.label ?? party.name
           : `${preview.customers[index].customer} · 新建客户`) } });
@@ -630,7 +657,7 @@ Page({
     return this.run(async generation => {
       const result = await this.command<FormalTrip>('POST', '/trips/confirm', this.token, { previewId: preview.previewId });
       if (generation !== this.generation) return;
-      this.setData({ formal: formalTripView(result), draftConfirmed: true, preview: null });
+      this.setData({ formal: formSummary(formalTripView(result)), draftConfirmed: true, preview: null });
     });
   },
 

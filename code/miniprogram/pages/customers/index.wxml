@@ -1,13 +1,13 @@
 <view class="customers {{signedIn && !selectedCustomer && customers.length ? 'has-bottom-bar' : ''}}">
 <view wx:if="{{error && signedIn}}" class="error">{{error}}</view>
 <block wx:if="{{!signedIn}}">
-<view wx:if="{{authGate === 'disabled'}}" class="card gate-card">
+<view wx:if="{{authGate === 'disabled'}}" class="card gate-card gate-card-disabled">
 <view class="gate-badge">账号受限</view>
 <view class="gate-title">当前账号已暂停使用</view>
 <view class="gate-desc">{{disabledMessage || '当前账号已暂停使用，请联系管理员'}}</view>
-<button class="btn-primary gate-btn" bindtap="goAssistant">回助手页</button>
+<button class="btn-primary" bindtap="goAssistant">回助手页</button>
 </view>
-<view wx:else class="card account-card">
+<view wx:else class="card">
 <view class="empty-title">微信登录后管理熟客档案</view>
 <view class="hint">登录后可以新建熟客、维护微信群名与叫法、设置熟客专属价。</view>
 <button class="btn-primary" bindtap="goAssistant">去助手登录</button>
@@ -15,12 +15,7 @@
 </block>
 <block wx:else>
 <block wx:if="{{!selectedCustomer}}">
-<view class="page-head">
-<view class="page-head-main">
-<view class="page-title">熟客档案</view>
-<view class="page-sub num">{{customersLoaded ? customers.length + ' 家熟客' : '正在同步…'}}</view>
-</view>
-</view>
+<view wx:if="{{customersLoaded}}" class="page-sub num">{{customers.length}} 家熟客</view>
 <view class="search-row">
 <view class="input-clear-wrap">
 <input class="search-input" value="{{search}}" placeholder="按店名搜索熟客" maxlength="40"
@@ -30,16 +25,25 @@ cursor-spacing="28" confirm-type="search" bindinput="onSearchInput" disabled="{{
 </view>
 </view>
 </view>
-<view wx:if="{{listError}}" class="retry-banner error-row">
+<view wx:if="{{busy && !customersLoaded}}" class="skeleton-card" aria-label="正在读取熟客档案">
+  <view class="skeleton-line skeleton-line-lg"></view>
+  <view class="skeleton-line skeleton-line-md"></view>
+  <view class="skeleton-line skeleton-line-sm"></view>
+</view>
+<view wx:elif="{{listError}}" class="retry-banner error-row">
 <text class="retry-text">{{listError}}</text>
 <button class="btn-ghost retry-inline-btn" bindtap="retryLoad" disabled="{{busy}}">重试</button>
 </view>
-<view wx:if="{{customersLoaded && !customers.length}}" class="card empty-card">
+<view wx:if="{{detailError && failedDetailId}}" class="retry-banner error-row">
+<text class="retry-text">熟客详情读取失败，{{detailError}}</text>
+<button class="btn-ghost retry-inline-btn" bindtap="retryDetail" disabled="{{busy}}">重试</button>
+</view>
+<view wx:if="{{customersLoaded && !customers.length && !listError}}" class="card">
 <view class="empty-title">还没有熟客档案</view>
 <view class="hint">建档后可以记住微信群名与叫法，下次报单直接带出熟客价。</view>
 <button class="btn-primary" bindtap="openCreate" disabled="{{busy}}">+ 新建第一位熟客</button>
 </view>
-<view wx:elif="{{customersLoaded && customers.length && !filteredCustomers.length}}" class="empty-note">
+<view wx:elif="{{customersLoaded && customers.length && !filteredCustomers.length && !listError}}" class="empty-note">
 没有匹配「{{search}}」的熟客
 </view>
 <view wx:if="{{filteredCustomers.length}}" class="customer-list">
@@ -60,7 +64,7 @@ bindtap="openCustomer">
 <view class="modal-panel" catchtap="noop">
 <view class="modal-head">
 <text class="modal-title">新建熟客</text>
-<button class="modal-close" bindtap="closeCreate" disabled="{{busy}}">关闭</button>
+<button class="btn-secondary modal-close" bindtap="closeCreate" disabled="{{busy}}">关闭</button>
 </view>
 <text class="field-label">正式店名</text>
 <view class="input-clear-wrap">
@@ -71,7 +75,7 @@ cursor-spacing="28" bindinput="inputCreateName" disabled="{{busy}}" />
 </view>
 </view>
 <text class="field-label">微信群名或常用叫法（可选）</text>
-<textarea class="field-textarea" value="{{createAliases}}" placeholder="多个叫法用逗号或换行分隔"
+<textarea class="field-textarea" cursor-spacing="108" value="{{createAliases}}" placeholder="多个叫法用逗号或换行分隔"
 maxlength="400" auto-height bindinput="inputCreateAliases" disabled="{{busy}}" />
 <text wx:if="{{createError}}" class="field-error">{{createError}}</text>
 <view class="modal-actions">
@@ -82,7 +86,7 @@ maxlength="400" auto-height bindinput="inputCreateAliases" disabled="{{busy}}" /
 </view>
 </block>
 <block wx:else>
-<view class="detail-back" bindtap="backToList">‹ 全部熟客</view>
+<view class="back-bar"><button class="btn-ghost back-pill" bindtap="backToList" disabled="{{busy}}">‹ 全部熟客</button></view>
 <view class="detail-hero">
 <view class="detail-name">{{selectedCustomer.name}}</view>
 <view class="detail-sub num">{{detailAliases.length}} 条叫法 · {{detailPrices.length}} 个熟客价</view>
@@ -160,7 +164,7 @@ disabled="{{busy}}">设为熟客价</button>
 <view class="modal-panel price-panel" catchtap="noop">
 <view class="modal-head">
 <text class="modal-title">{{editingPriceId ? '改熟客价' : '添加熟客价'}}</text>
-<button class="modal-close" bindtap="closePriceModal" disabled="{{busy}}">关闭</button>
+<button class="btn-secondary modal-close" bindtap="closePriceModal" disabled="{{busy}}">关闭</button>
 </view>
 <view class="mode-seg">
 <view class="mode-item {{priceMode === 'catalog' ? 'on' : ''}}" data-mode="catalog"
@@ -225,7 +229,7 @@ data-field="priceSpecification" catchtap="clearPriceField">
 <text class="field-label">计价单位</text>
 <view class="input-clear-wrap">
 <input class="field-input" value="{{priceUnit}}" placeholder="例如 袋" maxlength="20"
-cursor-spacing="28" bindinput="inputPriceUnit" disabled="{{busy}}" />
+cursor-spacing="180" bindinput="inputPriceUnit" disabled="{{busy}}" />
 <view wx:if="{{priceUnit && !busy}}" class="input-clear-btn" aria-label="清空单位"
 data-field="priceUnit" catchtap="clearPriceField">
 <text class="input-clear-icon">×</text>
@@ -235,7 +239,7 @@ data-field="priceUnit" catchtap="clearPriceField">
 <text class="field-label">熟客单价（元）</text>
 <view class="price-input-box">
 <input class="field-input price-input-field num" type="digit" value="{{priceValue}}" placeholder="例如 12.50"
-maxlength="18" cursor-spacing="28" focus="{{priceValueFocus}}" confirm-type="done"
+maxlength="18" cursor-spacing="108" focus="{{priceValueFocus}}" confirm-type="done"
 bindinput="inputPriceValue" bindconfirm="savePrice" bindblur="onPriceValueBlur" disabled="{{busy}}" />
 <view wx:if="{{priceValue && !busy}}" class="input-clear-pill" aria-label="清空单价" catchtap="clearPriceValue">
 <text class="input-clear-pill-x">×</text>

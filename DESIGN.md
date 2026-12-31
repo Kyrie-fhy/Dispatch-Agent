@@ -1,6 +1,6 @@
 # Dispatch Agent 设计规范
 
-2026-12-31 · 微信小程序配送 MVP · 全部规则经项目负责人确认生效（各条保留原始来源）
+更新于 2026-12-31 · 微信小程序配送 MVP · 全部规则经项目负责人确认生效（各条保留原始来源）
 
 ## 方向
 
@@ -76,6 +76,14 @@
 - 第三步预览展示各店应收或待补价，提供「返回修改」「确认出单」。只有配送员确认成功才显示「已确认出单」回执。（用户确认）
 - 预览中已计价门店的金额旁显示「应收金额」。回执按出单快照展示，保留取货单、送货单和下一趟入口。（Agent 推断）
 
+- `code/miniprogram/pages/trip-picking` 的冷库清单左放品名、规格，右放大数量，整件和散件分色。历史取货分段复用只读行。（Agent 推断）
+- `code/miniprogram/pages/trip-delivery` 用辅助字号提示「点我改数/价」，在门店详情核对实收、改价，最后确认锁账。（Agent 推断）
+- `code/miniprogram/pages/history` 分别展示首次读取骨架、无记录和读取失败。趟次档案可切换送货、取货和当趟对话，均为只读。（Agent 推断）
+- `code/miniprogram/pages/profile` 从本趟阶段直达录单或送货，保留熟客、货品双入口，叫法与货品读取失败时在原处重试。（Agent 推断）
+- `code/miniprogram/pages/customers` 用原生标题，首屏保留家数、搜索和新建入口，详情维护叫法与熟客价。（Agent 推断）
+- `code/miniprogram/pages/catalog` 用原生标题，保留在售筛选、变更预览和新增入口，列表重试与熟客档案共用布局。（Agent 推断）
+- `code/miniprogram/pages/workspace` 的配送 MVP 手动表单使用通用按钮和可清空输入框，数量与金额等宽，预览和确认分开。S5 工作区单独保留。（Agent 推断）
+
 ## 用户取舍
 
 - 2026-12-27 选定方向 A「微信绿 · 分组列表」，保留主绿、灰底、白卡与墨黑字。（用户确认）
@@ -90,11 +98,3 @@
 - 不把预览当正式单，订单修改后不得继续确认旧预览。更换计价单位不得带入旧价。（用户确认）
 - 不在助手添加应急表单按钮。手动改订单从「我的」进入，历史页只读，取货单不带金额、勾选或编辑。（用户确认）
 - 不把冷库大数量、助手热区或后台桌面密度套给其他页面。禁止用 HTML 示意图代替微信截图验收。（Agent 推断）
-
-## 待迁移
-
-- `code/miniprogram/pages/trip-delivery` 将「点我改数/价」等操作提示从徽章字号调至辅助说明字号，保留实收步进与锁账确认。（Agent 推断）
-- `code/miniprogram/pages/history` 将读取占位与无记录提示分开，去掉「稍等一下，马上就好」，保留只读分段。（Agent 推断）
-- `code/miniprogram/pages/customers` 合并原生导航下重复的熟客档案大标题，保留家数、搜索和新建入口。（Agent 推断）
-- `code/miniprogram/pages/catalog` 合并重复的货品库大标题，对齐原位重试和受限徽标，保留筛选与变更预览。（Agent 推断）
-- `code/miniprogram/pages/workspace` 的 MVP 分支替换迷你按钮、旧主按钮与硬编码输入样式，补齐金额等宽，隔离 S5。（Agent 推断）

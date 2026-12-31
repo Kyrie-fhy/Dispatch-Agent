@@ -22,20 +22,30 @@ type HistoryTurnView = {
 
 function present(row: TripHistoryRow) {
   const date = new Date(row.issuedAt);
-  const allPending = row.pendingPrices > 0 && row.totalCents === 0;
+  const allPending = row.pendingPrices > 0 && row.pendingPrices >= row.lines && row.totalCents === 0;
   const deliveredAll = row.customers > 0 && row.delivered >= row.customers;
   return { ...row, time: localDay(date) + ' ' +
     [date.getHours(), date.getMinutes()].map(value => String(value).padStart(2, '0')).join(':'),
-    total: amountLabel(row.totalCents, row.pendingPrices, '送货金额'),
+    total: allPending ? '待补价' : amountLabel(row.totalCents, row.pendingPrices, '送货金额'),
     allPending,
     amountDisplay: allPending ? '待补价' : '¥' + money(row.totalCents),
-    pendingNote: row.pendingPrices > 0 && row.totalCents > 0 ? `另有 ${row.pendingPrices} 样待补价` : '',
+    pendingNote: row.pendingPrices > 0 && !allPending ? `另有 ${row.pendingPrices} 样待补价` : '',
     statusLabel: row.current ? '进行中' : (deliveredAll ? '已全部送达' : '未送完'),
     statusTone: row.current ? 'current' : (deliveredAll ? 'done' : 'pending') };
 }
 
 function syncTitle(title: string) {
   wx.setNavigationBarTitle?.({ title });
+}
+
+function proposalAmount(proposal: DeliveryProposal) {
+  const pending = proposal.pendingPriceNames?.length ?? 0;
+  if (!pending) return '¥' + money(proposal.totalCents);
+  // 提案仅记录改动行，没有完整行数。零额时有实收 0 的证据才展示已算零元。
+  if (proposal.totalCents || proposal.edits.some(edit => edit.receivedQuantity === 0)) {
+    return amountLabel(proposal.totalCents, pending, '预计应收');
+  }
+  return `${pending} 项待补价`;
 }
 
 function historyTurnView(turn: AgentTurn): HistoryTurnView {
@@ -51,7 +61,11 @@ function historyTurnView(turn: AgentTurn): HistoryTurnView {
     if (event.kind === 'undo') undone = true;
     if (event.kind === 'questions') questions.push(...event.payload.questions.map(question =>
       question.customer ? `${question.customer}：${question.text}` : question.text));
-    if (event.kind === 'preview') previewLabel = '送货单预览 · ' + tripView(event.payload.preview).totalLabel;
+    if (event.kind === 'preview') {
+      const preview = event.payload.preview;
+      const allPending = preview.customers.every(shop => shop.items.every(line => line.amountCents === null));
+      previewLabel = '送货单预览 · ' + (allPending ? '待补价' : tripView(preview).totalLabel);
+    }
     if (event.kind === 'delivery_proposal') proposal = event.payload;
     if (event.kind === 'delivery_applied') applied = event.payload.status;
     if (event.kind === 'end') reply = event.payload.text;
@@ -61,7 +75,7 @@ function historyTurnView(turn: AgentTurn): HistoryTurnView {
   return {
     id: turn.id, text: turn.text, pictures: turn.materialIds.length, changes, undone, questions, previewLabel,
     deliverySummary: proposal ? { customer: proposal.customer, edits: proposal.edits,
-      totalLabel: '¥' + money(proposal.totalCents), outcome } : null,
+      totalLabel: proposalAmount(proposal), outcome } : null,
     reply: changes.length && (reply === '订单本已更新。' || reply === '草稿已更新。') ? '' : reply,
   };
 }
@@ -73,10 +87,12 @@ Page({
     tripTurns: [] as HistoryTurnView[], turnsLoadedId: '', turnsLoading: false },
   generation: 0,
   token: '',
+  retryRead: null as (() => Promise<void>) | null,
 
   onShow(): Promise<void> | undefined {
     const token = agentSession.token;
     if (token !== this.token) {
+      this.retryRead = null;
       this.token = token;
       this.generation++;
       this.setData({ signedIn: !!token, trips: [], nextBefore: '', formal: null, error: '', busy: false,
@@ -90,11 +106,16 @@ Page({
 
   goAssistant(): void { wx.switchTab({ url: '/pages/agent/index' }); },
 
-  async run(action: (current: () => boolean, token: string) => Promise<void>) {
+  retryHistory() {
+    if (this.data.error && !this.data.busy && this.token === agentSession.token) return this.retryRead?.();
+  },
+
+  async run(action: (current: () => boolean, token: string) => Promise<void>, retry: () => Promise<void>) {
     const token = agentSession.token;
     if (!token || this.data.busy) return;
     const generation = this.generation;
     const current = () => token === agentSession.token && generation === this.generation;
+    this.retryRead = null;
     this.setData({ busy: true, error: '' });
     try { await action(current, token); }
     catch (error) {
@@ -113,7 +134,10 @@ Page({
           selectedTime: '', historyTab: 'delivery', selectedShopId: '', selectedShop: null, tripTurns: [],
           turnsLoadedId: '', turnsLoading: false });
         syncTitle('历史');
-      } else this.setData({ error: errorMessage(error) });
+      } else {
+        this.retryRead = retry;
+        this.setData({ error: errorMessage(error) });
+      }
     } finally { if (current()) this.setData({ busy: false }); }
   },
 
@@ -123,12 +147,13 @@ Page({
       if (!current()) return;
       this.setData({ trips: [...(before ? this.data.trips : []), ...page.trips.map(present)], nextBefore: page.nextBefore ?? '' });
       syncTitle('历史');
-    });
+    }, () => this.loadList(before));
   },
 
   loadMore() { if (this.data.nextBefore) return this.loadList(this.data.nextBefore); },
 
   openTrip(event: WechatMiniprogram.TouchEvent) {
+    if (this.data.busy) return;
     const id = String(event.currentTarget.dataset.id ?? '');
     const trip = this.data.trips.find(item => item.id === id);
     if (!trip) return;
@@ -144,15 +169,17 @@ Page({
       const formal = formalTripView(result);
       const selectedShop = formal.deliveryRows.find(row => row.id === this.data.selectedShopId) ?? null;
       this.setData({ formal, selectedShopId: selectedShop?.id ?? '', selectedShop });
-    });
-    if (this.data.formal?.id === id) syncTitle(this.data.selectedShop ? '门店送货单' : '趟次档案');
-    if (this.data.historyTab === 'turns' && this.data.formal?.id === id) await this.loadTurns(id);
+    }, () => this.loadTrip(id));
+    if (this.data.error || this.data.formal?.id !== id) return;
+    syncTitle(this.data.historyTab === 'delivery' && this.data.selectedShop ? '门店送货单' : '趟次档案');
+    if (this.data.historyTab === 'turns') await this.loadTurns(id);
   },
 
   switchHistoryTab(event: WechatMiniprogram.TouchEvent) {
     const tab = String(event.currentTarget.dataset.tab ?? '') as HistoryTab;
     if (tab !== 'delivery' && tab !== 'picking' && tab !== 'turns') return;
     this.setData({ historyTab: tab });
+    syncTitle(tab === 'delivery' && this.data.selectedShop ? '门店送货单' : '趟次档案');
     const id = this.data.formal?.id;
     if (tab === 'turns' && id && this.data.turnsLoadedId !== id) return this.loadTurns(id);
   },
@@ -164,7 +191,7 @@ Page({
         const result = await workspaceRequest('GET', `/trips/${tripId}/turns`, token);
         if (!current()) return;
         this.setData({ tripTurns: result.turns.map(historyTurnView), turnsLoadedId: tripId });
-      });
+      }, () => this.loadTurns(tripId));
     } finally { this.setData({ turnsLoading: false }); }
   },
 
@@ -184,6 +211,7 @@ Page({
 
   backToList() {
     if (this.data.busy) return;
+    this.retryRead = null;
     this.setData({ formal: null, selectedTime: '', historyTab: 'delivery', selectedShopId: '',
       selectedShop: null, tripTurns: [], turnsLoadedId: '', error: '' });
     syncTitle('历史');

@@ -69,22 +69,22 @@ export function formalTripView({ trip, picking, deliveryEdits, sheets = [] }: Fo
     const sheet = sheets.find(sheet => sheet.sheetId === customer.id);
     const reviewed = sheet?.reviewed;
     const due = reviewed ? deliveredBalance({ ...customer, items: lines }, trip.statuses, 0).due : totalCents;
-    const pendingPriceOnly = pendingPrices > 0 && due === 0;
+    const pendingPriceOnly = pendingPrices > 0 && pendingPrices === lines.length;
     const completed = Boolean(sheet?.deliveryCompleted);
     deliveryTotalCents += due;
     deliveryPendingCount += pendingPrices;
     return {
       id: customer.id, customer: customer.customer, lineCount: lines.length, pendingPrices, pendingPriceOnly,
-      amountTitle: reviewed ? '本次应收' : (pendingPrices > 0 && due > 0 ? '已算金额' : '预计应收'),
+      amountTitle: reviewed ? '本次应收' : (pendingPrices > 0 && !pendingPriceOnly ? '已算金额' : '预计应收'),
       dueLabel: pendingPriceOnly ? '待补价' : '¥' + money(due),
       lines: lines.map(line => ({ ...lineView({ ...line, quantity: String(line.receivedQuantity) }), originalQuantity: line.originalQuantity })),
       completed,
       actionHint: completed ? '已锁账' : '点进核对',
-      totalLabel: amountLabel(due, pendingPrices, reviewed ? '本次应收' : '预计应收') };
+      totalLabel: pendingPriceOnly ? '待补价' : amountLabel(due, pendingPrices, reviewed ? '本次应收' : '预计应收') };
   });
   if (!Number.isSafeInteger(deliveryTotalCents)) throw new Error('整趟送货金额超出可计算范围');
   const deliveredCount = deliveryRows.filter(row => row.completed).length;
-  const deliveryAllPending = deliveryPendingCount > 0 && deliveryTotalCents === 0;
+  const deliveryAllPending = deliveryPendingCount > 0 && deliveryRows.every(row => row.pendingPriceOnly);
   return { ...tripView(version), deliveryRows, deliveredCount,
     deliveryTotalCents, deliveryPendingCount, deliveryAllPending,
     deliveryTotalTitle: deliveryAllPending ? '待补价' : (deliveryPendingCount > 0 ? '已算金额' : '预计应收'),

@@ -474,9 +474,20 @@ test('customers and catalog pages deduplicate create buttons and comply with sta
   assert.match(catalogWxml, /待审核入库/);
   assert.match(catalogWxml, /标准挂牌价/);
   assert.match(catalogWxss, /\.inbox-actions\{display:grid;grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/);
-  assert.match(catalogWxss, /\.inbox-btn\{width:100%;height:84rpx;/);
-  assert.match(catalogWxss, /\.row-btn\{height:80rpx;/);
-  assert.match(catalogWxss, /\.modal-btn\{height:88rpx;/);
+  assert.match(catalogWxss, /\.inbox-btn\{width:100%;height:var\(--tap-card-btn\);/);
+  assert.match(catalogWxss, /\.row-btn\{height:var\(--tap-card-btn\);/);
+  const shared = fs.readFileSync(path.join(catalogDir, '../../app.wxss'), 'utf8');
+  assert.match(shared, /\.modal-btn \{ height: var\(--tap-min\);/);
+  for (const source of [catalogWxml, customersWxml]) {
+    assert.doesNotMatch(source, /page-title|page-head/);
+    assert.match(source, /class="page-sub num"/);
+    assert.match(source, /class="btn-secondary modal-close"/);
+    assert.match(source, /class="retry-banner error-row">\s*<text class="retry-text">\{\{listError\}\}<\/text>\s*<button class="btn-ghost retry-inline-btn" bindtap="retryLoad"/);
+    assert.match(source, /class="skeleton-card"/);
+  }
+  assert.match(catalogWxss, /\.form-price-input\{padding-right:156rpx/);
+  assert.match(catalogWxss, /\.badge-off\{background:var\(--danger-weak\);color:var\(--danger\)/);
+  assert.match(customersWxss, /\.warn-tag\s*\{[^}]*var\(--danger-weak\)[^}]*var\(--danger\)/);
 
   // 设计规范与静态守卫
   const stripCssComments = css => css.replace(/\/\*[\s\S]*?\*\//g, '');
@@ -487,9 +498,190 @@ test('customers and catalog pages deduplicate create buttons and comply with sta
   assert.match(catalogWxss, /safe-area-inset-bottom/);
   assert.equal(/cover-view|size="mini"/.test(catalogWxml), false, '禁用 cover-view 与 size=mini');
   assert.equal(/单据本|草稿/.test(catalogWxml), false, '配送员端禁用单据本与草稿字样');
-  assert.match(catalogWxml, /type="digit"[^>]*cursor-spacing="28"/);
+  assert.match(catalogWxml, /type="digit"[^>]*cursor-spacing="108"/);
+  assert.match(catalogWxml, /item.field === 'status' && preview.after.status === 'discontinued' \? 'badge-off'/);
+  assert.match(customersWxml, /cursor-spacing="180" bindinput="inputPriceUnit"/);
   assert.equal(/\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/.test(inboxTs), false, 'catalog-inbox.ts 禁空 catch');
   assert.equal(/\.normalize\s*\(/.test(inboxTs), false, 'catalog-inbox.ts 禁用 String.prototype.normalize');
   assert.ok(inboxTs.split('\n').length - 1 <= 180, 'catalog-inbox.ts 须控制在 180 行以内');
   assert.ok(catalogTs.split('\n').length - 1 < 500, 'catalog/index.ts 须保持 500 行以内');
+});
+
+test('货品库手填、点选和清除计价单位都不能带入旧价，换单位后须重新填价才可预览', async t => {
+  const { requests } = setupEnv(t, req => {
+    assert.equal(req.path, '/catalog/items');
+    req.ok(listPayload());
+  });
+  const page = loadPage('catalog');
+  await page.onShow();
+  page.openEdit(tap({ id: page.data.items[0].variantId }));
+  page.pickFormValue(tap({ field: 'unit', value: '箱' }));
+  assert.equal(page.data.form.price, '100.00');
+  page.pickFormValue(tap({ field: 'unit', value: '袋' }));
+  assert.equal(page.data.form.price, '');
+  page.onFormInput(input('9', { field: 'price' }));
+  page.onFormInput(input('斤', { field: 'unit' }));
+  assert.equal(page.data.form.price, '');
+  page.onFormInput(input('5', { field: 'price' }));
+  page.clearFormField(tap({ field: 'unit' }));
+  assert.equal(page.data.form.price, '');
+  page.onFormInput(input('袋', { field: 'unit' }));
+  await page.submitPreview();
+  assert.match(page.data.modalError, /标准挂牌价/);
+  assert.equal(requests.length, 1);
+});
+
+test('熟客价手动改单位、清空单位或切到另一单位的库内规格，均要求重新定价', t => {
+  setupEnv(t, () => assert.fail('本地编辑不应产生请求'));
+  const page = loadPage('customers');
+  const boxes = sampleItem({ variantId: 'boxes' });
+  const bags = sampleItem({ variantId: 'bags', unit: '袋' });
+  page.setData({ priceMode: 'external', priceUnit: '箱', priceValue: '100', priceResults: [boxes, bags] });
+  page.inputPriceUnit(input('箱'));
+  assert.equal(page.data.priceValue, '100');
+  page.inputPriceUnit(input('袋'));
+  assert.equal(page.data.priceValue, '');
+  page.inputPriceValue(input('12'));
+  page.clearPriceField(tap({ field: 'priceUnit' }));
+  assert.equal(page.data.priceValue, '');
+  page.inputPriceUnit(input('斤'));
+  page.inputPriceValue(input('6'));
+  page.switchPriceMode(tap({ mode: 'catalog' }));
+  assert.equal(page.data.priceValue, '');
+  page.selectPriceVariant(tap({ variant: 'boxes' }));
+  page.inputPriceValue(input('95'));
+  page.selectPriceVariant(tap({ variant: 'boxes' }));
+  assert.equal(page.data.priceValue, '95');
+  page.selectPriceVariant(tap({ variant: 'bags' }));
+  assert.equal(page.data.priceValue, '');
+  page.inputPriceValue(input('12'));
+  page.switchPriceMode(tap({ mode: 'external' }));
+  assert.equal(page.data.priceValue, '');
+});
+
+for (const kind of ['manual_price', 'customer_price']) {
+  test('审核入库不允许旧单位快捷填价，保留手填、风险与标准价二次确认 ' + kind, async t => {
+    const { requests } = setupEnv(t, req => {
+      if (req.method === 'GET') return req.ok(listPayload([]));
+      if (req.path.endsWith('/preview')) {
+        return req.ok({ mode: 'create', changes: [{ field: 'unit' }], warnings: [{ code: 'check' }],
+          after: req.data, previewToken: 'preview' });
+      }
+      req.ok({});
+    });
+    const { entry } = toggleCatalogInboxItem({ product: '鱼丸', unit: '袋', priceText: '6.50', kind });
+    const page = loadPage('catalog');
+    const apply = version => page.applyInboxRefPrice(tap({ price: '6.50', version }));
+    const posts = () => requests.filter(r => r.method === 'POST');
+    await page.onShow();
+    page.reviewInboxItem(tap({ key: entry.key }));
+    const original = page.data.refVersion;
+    assert.equal(page.data.form.price, '');
+    assert.equal(page.data.inboxRefs[0].unit, '袋');
+    page.applyInboxRefPrice(tap({ version: original, price: '1' }));
+    assert.equal(page.data.form.price, '', '拒绝非当前线索的数字');
+    apply(original);
+    page.onFormInput(input('500g', { field: 'specification' }));
+    page.pickFormValue(tap({ field: 'unit', value: '袋' }));
+    assert.equal(page.data.form.price, '6.50');
+    assert.equal(page.data.refVersion, original);
+
+    for (const change of [
+      () => page.pickFormValue(tap({ field: 'unit', value: '箱' })),
+      () => page.onFormInput(input('包', { field: 'unit' })),
+      () => page.clearFormField(tap({ field: 'unit' })),
+    ]) {
+      const version = page.data.refVersion;
+      change();
+      assert.equal(page.data.form.price, '');
+      assert.equal(page.data.refsEnabled, false);
+      apply(version);
+      apply(page.data.refVersion);
+      page.applyInboxRefPrice(tap({ price: '6.50' }));
+      assert.equal(page.data.form.price, '');
+      await page.submitPreview();
+      assert.equal(posts().length, 0);
+      page.pickFormValue(tap({ field: 'unit', value: '袋' }));
+      assert.equal(page.data.refsEnabled, true);
+      apply(version);
+      assert.equal(page.data.form.price, '', '单位切回后仍拒绝旧按钮事件');
+      apply(page.data.refVersion);
+      assert.equal(page.data.form.price, '6.50');
+    }
+
+    page.pickFormValue(tap({ field: 'unit', value: '箱' }));
+    const manual = kind === 'manual_price' ? '6.50' : '52.35';
+    const cents = kind === 'manual_price' ? 650 : 5235;
+    page.onFormInput(input(manual, { field: 'price' }));
+    apply(original);
+    assert.equal(page.data.form.price, manual, '明确手填的新单位价格可以与旧单位数值相同');
+    await page.submitPreview();
+    await page.submitConfirm();
+    assert.match(page.data.modalError, /风险/);
+    page.toggleWarningAck();
+    await page.submitConfirm();
+    assert.match(page.data.modalError, /标准挂牌价/);
+    assert.equal(posts().length, 1);
+    page.toggleStandardPriceAck();
+    await page.submitConfirm();
+    assert.deepEqual(posts().map(r => [r.path, r.data.unit, r.data.priceCents]), [
+      ['/catalog/items/preview', '箱', cents], ['/catalog/items/confirm', '箱', cents],
+    ]);
+    assert.equal(listCatalogInbox().length, 0);
+  });
+}
+
+test('审核价按原单位精确匹配全半角、空白和大小写，不接受同层异单位及无来源单位', async t => {
+  setupEnv(t, req => req.ok(listPayload([])));
+  const page = loadPage('catalog');
+  for (const unit of ['ＫＧ', '', '包']) {
+    const { entry } = toggleCatalogInboxItem({ product: '鱼丸', unit, priceText: '2.50' });
+    await page.onShow();
+    page.reviewInboxItem(tap({ key: entry.key }));
+    if (!unit) assert.equal(page.data.refsEnabled, false);
+    page.onFormInput(input(unit === 'ＫＧ' ? ' k g ' : '袋', { field: 'unit' }));
+    page.applyInboxRefPrice(tap({ price: '2.50', version: page.data.refVersion }));
+    assert.equal(page.data.form.price, unit === 'ＫＧ' ? '2.50' : '');
+    page.closeModal();
+  }
+});
+
+test('货品库重试保留已提交的搜索、筛选和分页偏移，不丢已有页或追加两次', async t => {
+  let fail = false;
+  const { requests } = setupEnv(t, req => {
+    if (fail) return req.ok({ message: '稍后重试' }, 503);
+    const offset = Number(req.query.get('offset'));
+    req.ok({ ...listPayload([sampleItem({ variantId: 'v' + offset })]), total: 3, hasMore: offset < 2 });
+  });
+  const page = loadPage('catalog');
+  await page.onShow();
+  page.onSearchInput(input('鱼 丸'));
+  await page.setStatusFilter(tap({ status: 'active' }));
+  await page.loadMore();
+  fail = true;
+  await page.loadMore();
+  assert.ok(page.data.listError);
+  assert.deepEqual(page.data.items.map(item => item.variantId), ['v0', 'v1']);
+  const failed = requests.at(-1).query;
+  assert.deepEqual(Object.fromEntries(failed), { q: '鱼 丸', status: 'active', limit: '50', offset: '2' });
+  page.onSearchInput(input('未提交的新关键词'));
+  fail = false;
+  const pending = page.retryLoad();
+  assert.equal(page.data.loadingMore, true);
+  await page.retryLoad();
+  await pending;
+  assert.equal(requests.at(-1).query.toString(), failed.toString());
+  assert.equal(page.data.listError, '');
+  assert.equal(page.data.loadingMore, false);
+  assert.deepEqual(page.data.items.map(item => item.variantId), ['v0', 'v1', 'v2']);
+  fail = true;
+  await page.setStatusFilter(tap({ status: 'discontinued' }));
+  assert.ok(page.data.listError);
+  assert.equal(page.data.items.length, 3);
+  fail = false;
+  await page.retryLoad();
+  assert.equal(requests.at(-1).query.get('offset'), '0');
+  assert.equal(requests.at(-1).query.get('status'), 'discontinued');
+  assert.equal(requests.at(-1).query.get('q'), '未提交的新关键词');
+  assert.deepEqual(page.data.items.map(item => item.variantId), ['v0']);
 });

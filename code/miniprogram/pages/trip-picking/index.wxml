@@ -1,5 +1,9 @@
 <view class="picking-page">
-  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{error && signedIn}}" class="retry-banner error-row">
+    <text class="retry-text">{{error}}</text>
+    <button class="btn-ghost retry-inline-btn" bindtap="reload" disabled="{{busy}}">重试</button>
+  </view>
+  <view wx:elif="{{error}}" class="error">{{error}}</view>
   <view wx:if="{{!signedIn}}" class="card">
     <view class="empty-title">微信登录后查看取货单</view>
     <view class="hint">登录后自动按本趟出单快照汇总整车应取货品。</view>
@@ -10,12 +14,12 @@
     <view class="skeleton-line skeleton-line-md"></view>
     <view class="skeleton-line skeleton-line-sm"></view>
   </view>
-  <view wx:elif="{{!formal}}" class="card">
+  <view wx:elif="{{!formal && !error}}" class="card">
     <view class="empty-title">本趟还没确认出单</view>
     <view class="hint">确认出单后，这里会自动汇总整车应取货品。</view>
     <button class="btn-primary" bindtap="goAssistant">去助手录单</button>
   </view>
-  <block wx:else>
+  <block wx:elif="{{formal}}">
     <view class="picking-top">
       <view class="picking-top-main">
         <view class="picking-title">冷库取货单</view>
@@ -24,18 +28,18 @@
       <view class="picking-count-pill num">{{formal.pickingKindCount}} 种 · {{formal.pickingTotalQty}} 件</view>
     </view>
     <view wx:if="{{formal.version > 1}}" class="card">
-      <view class="section-title">第 {{formal.version}} 版取货变化</view>
+      <view class="section-title num">第 {{formal.version}} 版取货变化</view>
       <view wx:if="{{!formal.changes.length}}" class="hint">本次取货数量无变化</view>
       <view wx:for="{{formal.changes}}" wx:key="id" class="line">
         <view>{{item.brand ? item.brand + ' ' : ''}}{{item.product}}{{item.specification ? ' · ' + item.specification : ''}}</view>
         <view class="num">{{item.before}} → {{item.after}} {{item.unit}}</view>
       </view>
     </view>
-    <view class="picking-card">
+    <view class="picking-card cold-list">
       <view wx:for="{{formal.pickingRows}}" wx:key="id" class="picking-row">
         <view class="picking-info">
           <view class="picking-name">{{item.title}}</view>
-          <view wx:if="{{item.specMeta}}" class="picking-spec">{{item.specMeta}}</view>
+          <view wx:if="{{item.specMeta}}" class="picking-spec num">{{item.specMeta}}</view>
         </view>
         <view class="picking-qty-badge {{item.isBox ? 'picking-qty-box' : 'picking-qty-other'}}">
           <text class="picking-qty-num num">{{item.quantity}}</text>

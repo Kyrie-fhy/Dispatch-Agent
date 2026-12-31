@@ -5,12 +5,12 @@
   <view wx:elif="{{deliveryMvp}}" class="hint">每张图片不超过 10 MB。上传后点「识别进订单本」，一次整理一张。</view>
   <view wx:else class="hint">每张图片不超过 10 MB。上传后可手动录入货品。</view>
   <view class="workspace-actions">
-    <button size="mini" bindtap="selectMaterial" disabled="{{busy || dirty || draftConfirmed}}">从聊天选图</button>
-    <button size="mini" bindtap="selectMaterial" data-album="yes" disabled="{{busy || dirty || draftConfirmed}}">从相册选图</button>
+    <button size="{{deliveryMvp ? 'default' : 'mini'}}" class="{{deliveryMvp ? 'btn-secondary' : ''}}" bindtap="selectMaterial" disabled="{{busy || dirty || draftConfirmed}}">从聊天选图</button>
+    <button size="{{deliveryMvp ? 'default' : 'mini'}}" class="{{deliveryMvp ? 'btn-secondary' : ''}}" bindtap="selectMaterial" data-album="yes" disabled="{{busy || dirty || draftConfirmed}}">从相册选图</button>
   </view>
   <view wx:if="{{uploading}}" class="line">
     <view>正在上传 {{uploading}}</view>
-    <button bindtap="pauseMaterial">暂停上传</button>
+    <button class="{{deliveryMvp ? 'btn-secondary' : ''}}" bindtap="pauseMaterial">暂停上传</button>
   </view>
   <view wx:if="{{organizingImage}}" class="hint" role="status">正在识别 {{organizingImage}}…</view>
   <view wx:if="{{materialNotice}}" class="hint" role="status">{{materialNotice}}</view>
@@ -22,24 +22,27 @@
 
 <view class="card">
   <view class="section-title">上传记录</view>
-  <view wx:if="{{busy && !materialLoaded && !uploading}}" class="hint">正在读取上传记录…</view>
+  <block wx:if="{{busy && !materialLoaded && !uploading}}">
+    <view wx:if="{{deliveryMvp}}" class="skeleton-line skeleton-line-md" aria-label="正在读取上传记录"></view>
+    <view wx:else class="hint">正在读取上传记录…</view>
+  </block>
   <view wx:elif="{{materialLoaded && !materialRows.length}}" class="hint">还没有上传记录。</view>
   <view class="line" wx:for="{{materialRows}}" wx:key="requestId">
     <view class="product">{{item.name}}</view>
-    <view>{{item.label}} · {{item.progress}}%</view>
-    <progress wx:if="{{!item.ready}}" percent="{{item.progress}}" stroke-width="4" activeColor="#245849" />
+    <view class="num">{{item.label}} · {{item.progress}}%</view>
+    <progress wx:if="{{!item.ready}}" percent="{{item.progress}}" stroke-width="4" activeColor="{{deliveryMvp ? '#0F6E52' : '#245849'}}" />
     <view wx:if="{{!item.draftCurrent}}" class="hint">关联原订单本 · 修订 {{item.revision}}</view>
-    <button wx:if="{{deliveryMvp && item.canOrganize}}" size="mini" data-id="{{item.id}}"
+    <button wx:if="{{deliveryMvp && item.canOrganize}}" class="btn-primary" data-id="{{item.id}}"
       bindtap="organizeImage" disabled="{{busy || dirty || conflict || preview}}">识别进订单本</button>
     <view wx:if="{{!item.ready}}" class="workspace-actions">
-      <button wx:if="{{item.local && (item.id || item.draftCurrent)}}" size="mini" data-key="{{item.requestId}}"
+      <button wx:if="{{item.local && (item.id || item.draftCurrent)}}" size="{{deliveryMvp ? 'default' : 'mini'}}" class="{{deliveryMvp ? 'btn-secondary' : ''}}" data-key="{{item.requestId}}"
         bindtap="resumeMaterial" disabled="{{busy}}">继续上传</button>
-      <button wx:if="{{item.id}}" size="mini" data-key="{{item.requestId}}" bindtap="selectMaterial" disabled="{{busy}}">从聊天选原文件</button>
-      <button wx:if="{{item.id}}" size="mini" data-key="{{item.requestId}}" data-album="yes"
+      <button wx:if="{{item.id}}" size="{{deliveryMvp ? 'default' : 'mini'}}" class="{{deliveryMvp ? 'btn-secondary' : ''}}" data-key="{{item.requestId}}" bindtap="selectMaterial" disabled="{{busy}}">从聊天选原文件</button>
+      <button wx:if="{{item.id}}" size="{{deliveryMvp ? 'default' : 'mini'}}" class="{{deliveryMvp ? 'btn-secondary' : ''}}" data-key="{{item.requestId}}" data-album="yes"
         bindtap="selectMaterial" disabled="{{busy}}">从相册选原图</button>
-      <button wx:if="{{!item.id}}" size="mini" data-key="{{item.requestId}}"
+      <button wx:if="{{!item.id}}" size="{{deliveryMvp ? 'default' : 'mini'}}" class="{{deliveryMvp ? 'btn-danger-ghost' : ''}}" data-key="{{item.requestId}}"
         bindtap="discardLocalMaterial" disabled="{{busy}}">移除本机文件</button>
     </view>
   </view>
-  <button bindtap="refreshMaterials" disabled="{{busy}}">刷新上传记录</button>
+  <button class="{{deliveryMvp ? 'btn-secondary' : ''}}" bindtap="refreshMaterials" disabled="{{busy}}">刷新上传记录</button>
 </view>

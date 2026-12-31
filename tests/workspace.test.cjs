@@ -918,3 +918,40 @@ test('配送 MVP 使用全局按钮、等宽数字、独立清空热区和令牌
   assert.match(styles, /\.order-text \{[^}]*var\(--hairline-strong\)[^}]*var\(--radius-sm\)/);
   assert.match(styles, /\.price-input-box > input \{[^}]*padding: 0 156rpx/);
 });
+
+test('送货与历史共享视图按实收明细区分全缺价、零元且部分缺价、真实零元', () => {
+  const { previewTrip, statusesFor, pickingList } = require('../code/dist/core/trips');
+  const { deliveryLines, deliverySummary } = require('../code/dist/core/delivery-execution');
+  const { formalTripView } = require('../code/dist/pages/workspace/trip-view');
+  const { sheetView } = require('../code/dist/pages/workspace/sheet-view');
+  const { draft } = data('王记');
+  const items = draft.customers[0].items;
+  items[0].price = null;
+  items.push({ ...items[0], id: 'other', product: '包子' });
+  const summary = previewTrip(draft, true);
+  const [shop] = summary.customers;
+  const trip = { id: tripId, versions: [{ ...summary, version: 1 }], statuses: statusesFor(summary.customers, 'pending') };
+  const deliveryEdits = {};
+  for (const missing of [2, 1, 0]) {
+    if (missing < 2) deliveryEdits[items[missing].id] = { receivedQuantity: 0, unitPriceCents: null };
+    const lines = deliveryLines(shop, deliveryEdits);
+    const sheet = sheetView({ lines, execution: deliverySummary(lines), reviewed: false, orderCents: 0,
+      amounts: { due: 0, paid: 0, remaining: 0, excess: 0 } });
+    const formal = formalTripView({ trip, deliveryEdits, picking: pickingList(summary.customers) });
+    const [row] = formal.deliveryRows;
+    for (const flag of [sheet.allPending, row.pendingPriceOnly, formal.deliveryAllPending]) assert.equal(flag, missing === 2);
+    for (const count of [sheet.pendingCount, row.pendingPrices, formal.deliveryPendingCount]) assert.equal(count, missing);
+    for (const amount of [sheet.dueDisplay, row.dueLabel, formal.deliveryTotalAmount]) {
+      assert.equal(amount, missing === 2 ? '待补价' : '¥0.00');
+    }
+    for (const label of [sheet.executionLabel, row.totalLabel]) {
+      assert.equal(label, ['预计应收 ¥0.00', '已算金额 ¥0.00 · 含 1 项待补价', '待补价'][missing]);
+    }
+    if (missing === 1) {
+      assert.equal(sheet.dueTitle, '已算金额');
+      assert.equal(row.amountTitle, '已算金额');
+      assert.equal(formal.deliveryTotalTitle, '已算金额');
+      assert.deepEqual(sheet.lines.map(line => line.amountLabel), ['待补价', '¥0.00']);
+    }
+  }
+});

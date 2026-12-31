@@ -34,6 +34,10 @@ cursor-spacing="28" confirm-type="search" bindinput="onSearchInput" disabled="{{
 <text class="retry-text">{{listError}}</text>
 <button class="btn-ghost retry-inline-btn" bindtap="retryLoad" disabled="{{busy}}">重试</button>
 </view>
+<view wx:if="{{detailError && failedDetailId}}" class="retry-banner error-row">
+<text class="retry-text">熟客详情读取失败，{{detailError}}</text>
+<button class="btn-ghost retry-inline-btn" bindtap="retryDetail" disabled="{{busy}}">重试</button>
+</view>
 <view wx:if="{{customersLoaded && !customers.length && !listError}}" class="card">
 <view class="empty-title">还没有熟客档案</view>
 <view class="hint">建档后可以记住微信群名与叫法，下次报单直接带出熟客价。</view>

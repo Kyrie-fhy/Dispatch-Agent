@@ -97,9 +97,10 @@
 </block>
 <text class="field-label">标准挂牌价（元，新客默认价，必填）</text>
 <view wx:if="{{inboxNotice}}" class="inbox-price-note">
-<view class="inbox-price-text">{{inboxNotice}}</view>
-<view wx:if="{{inboxRefs.length}}" class="chip-row">
-<view wx:for="{{inboxRefs}}" wx:key="label" class="pick-chip num" data-price="{{item.priceText}}" bindtap="applyInboxRefPrice">{{item.label}}</view>
+<view wx:if="{{inboxRefs.length && !refsEnabled}}" class="inbox-price-text">{{inboxRefs[0].unit ? '原单按「' + inboxRefs[0].unit + '」计价，当前单位不一致' : '原单未标计价单位'}}，请手填当前单位的标准挂牌价。</view>
+<view wx:else class="inbox-price-text num">{{inboxNotice}}</view>
+<view wx:if="{{refsEnabled && inboxRefs.length}}" class="chip-row">
+<view wx:for="{{inboxRefs}}" wx:key="label" class="pick-chip num" data-version="{{refVersion}}" data-price="{{item.priceText}}" bindtap="applyInboxRefPrice">{{item.label}} / {{item.unit}}</view>
 </view>
 </view>
 <view class="price-input-box">

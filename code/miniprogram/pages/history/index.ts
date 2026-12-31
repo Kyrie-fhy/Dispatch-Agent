@@ -22,20 +22,30 @@ type HistoryTurnView = {
 
 function present(row: TripHistoryRow) {
   const date = new Date(row.issuedAt);
-  const allPending = row.pendingPrices > 0 && row.totalCents === 0;
+  const allPending = row.pendingPrices > 0 && row.pendingPrices >= row.lines && row.totalCents === 0;
   const deliveredAll = row.customers > 0 && row.delivered >= row.customers;
   return { ...row, time: localDay(date) + ' ' +
     [date.getHours(), date.getMinutes()].map(value => String(value).padStart(2, '0')).join(':'),
     total: allPending ? '待补价' : amountLabel(row.totalCents, row.pendingPrices, '送货金额'),
     allPending,
     amountDisplay: allPending ? '待补价' : '¥' + money(row.totalCents),
-    pendingNote: row.pendingPrices > 0 && row.totalCents > 0 ? `另有 ${row.pendingPrices} 样待补价` : '',
+    pendingNote: row.pendingPrices > 0 && !allPending ? `另有 ${row.pendingPrices} 样待补价` : '',
     statusLabel: row.current ? '进行中' : (deliveredAll ? '已全部送达' : '未送完'),
     statusTone: row.current ? 'current' : (deliveredAll ? 'done' : 'pending') };
 }
 
 function syncTitle(title: string) {
   wx.setNavigationBarTitle?.({ title });
+}
+
+function proposalAmount(proposal: DeliveryProposal) {
+  const pending = proposal.pendingPriceNames?.length ?? 0;
+  if (!pending) return '¥' + money(proposal.totalCents);
+  // 提案仅记录改动行，没有完整行数。零额时有实收 0 的证据才展示已算零元。
+  if (proposal.totalCents || proposal.edits.some(edit => edit.receivedQuantity === 0)) {
+    return amountLabel(proposal.totalCents, pending, '预计应收');
+  }
+  return `${pending} 项待补价`;
 }
 
 function historyTurnView(turn: AgentTurn): HistoryTurnView {
@@ -65,9 +75,7 @@ function historyTurnView(turn: AgentTurn): HistoryTurnView {
   return {
     id: turn.id, text: turn.text, pictures: turn.materialIds.length, changes, undone, questions, previewLabel,
     deliverySummary: proposal ? { customer: proposal.customer, edits: proposal.edits,
-      totalLabel: proposal.pendingPriceNames?.length
-        ? (proposal.totalCents ? amountLabel(proposal.totalCents, proposal.pendingPriceNames.length, '预计应收') : '待补价')
-        : '¥' + money(proposal.totalCents), outcome } : null,
+      totalLabel: proposalAmount(proposal), outcome } : null,
     reply: changes.length && (reply === '订单本已更新。' || reply === '草稿已更新。') ? '' : reply,
   };
 }

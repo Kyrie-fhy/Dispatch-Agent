@@ -33,13 +33,13 @@ export function sheetView(sheet: ServerSheet, ledger: ServerLedger = { debts: []
   const labels = new Map(ledger.debts.map(debt => [debt.id, debt.label]));
   const execution = sheet.execution ?? deliverySummary(sheet.lines);
   const balance = balanceView(sheet.amounts);
-  const allPending = !sheet.reviewed && execution.pendingPrices > 0 && execution.totalCents === 0;
+  const allPending = sheet.lines.length > 0 && sheet.lines.every(line => line.amountCents === null);
   return {
-    ...sheet, executionLabel: amountLabel(execution.totalCents, execution.pendingPrices, '预计应收'),
+    ...sheet, executionLabel: allPending ? '待补价' : amountLabel(execution.totalCents, execution.pendingPrices, '预计应收'),
     pendingCount: execution.pendingPrices, allPending,
     dueTitle: sheet.reviewed ? '本次实收锁定金额'
-      : (execution.pendingPrices > 0 && execution.totalCents > 0 ? '已算金额' : '预计本次应收'),
-    dueDisplay: sheet.reviewed ? '¥' + balance.due : (allPending ? '待补价' : '¥' + money(execution.totalCents)),
+      : (execution.pendingPrices > 0 && !allPending ? '已算金额' : '预计本次应收'),
+    dueDisplay: allPending ? '待补价' : '¥' + (sheet.reviewed ? balance.due : money(execution.totalCents)),
     balance, total: money(sheet.orderCents),
     lines: sheet.lines.map(line => ({ ...line, ...lineView(line), statusLabel: deliveryLabel[line.status],
       quantityChanged: String(line.receivedQuantity) !== String(line.originalQuantity),

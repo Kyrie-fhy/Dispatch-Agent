@@ -331,7 +331,7 @@ page {height:100%;background:var(--canvas);color:var(--ink);font-size:30rpx}
 .preview-pending {color:var(--warning);font-size:28rpx;line-height:1.45}
 .preview-clear {color:var(--primary);font-size:30rpx;font-weight:600;line-height:1.45}
 .sheet-shop-head {justify-content:space-between;gap:var(--space-2);min-height:var(--row-min)}
-.sheet-shop-head .sheet-shop-name {flex:none;min-width:0}
+.sheet-shop-head .sheet-shop-name {flex:none;min-width:0;overflow-wrap:anywhere}
 .sheet-shop-amount {display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;max-width:60%;gap:var(--space-1)}
 .sheet-shop-due-label {flex:none;color: var(--danger);font-size: 28rpx;font-weight:700;}
 .sheet-shop-total {max-width:100%;overflow-wrap:anywhere;color:var(--danger);font-size:36rpx;font-weight:800;}

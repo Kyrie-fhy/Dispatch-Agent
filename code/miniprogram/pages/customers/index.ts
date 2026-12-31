@@ -40,7 +40,7 @@ function priceRow(price: RegularPrice): PriceRow {
   return {
     id: price.id, catalogVariantId: price.catalogVariantId, product: price.product, brand: price.brand,
     specification: price.specification, unit: price.unit, priceCents: price.priceCents,
-    priceText: `¥${money(price.priceCents)}`, priceValue: (price.priceCents / 100).toFixed(2),
+    priceText: `¥${money(price.priceCents)}`, priceValue: money(price.priceCents),
     metaLabel: metaLabel ? `${metaLabel} · ${price.unit}` : price.unit,
     catalogPriceText: price.catalogPriceCents === null ? '' : `原价 ¥${money(price.catalogPriceCents)}`,
     warn: price.catalogStatus === 'discontinued',
@@ -87,6 +87,7 @@ Page({
     detailPrices: [] as PriceRow[],
     detailHistory: [] as HistoryRow[],
     detailLoaded: false,
+    failedDetailId: '',
     detailError: '',
     newAlias: '',
     aliasError: '',
@@ -112,7 +113,7 @@ Page({
     if (!agentSession.token) {
       const disabledMessage = agentSession.disabledMessage;
       this.generation += 1;
-      this.setData({ signedIn: false, busy: false, authGate: disabledMessage ? 'disabled' : '',
+      this.setData({ signedIn: false, busy: false, failedDetailId: '', detailError: '', authGate: disabledMessage ? 'disabled' : '',
         disabledMessage });
       return;
     }
@@ -135,7 +136,7 @@ Page({
       clearAgentSession(disabledMessage);
       this.generation += 1;
       this.setData({ signedIn: false, busy: false, authGate: 'disabled', disabledMessage,
-        selectedCustomer: null, detailLoaded: false, createOpen: false, priceModalOpen: false,
+        selectedCustomer: null, detailLoaded: false, failedDetailId: '', detailError: '', createOpen: false, priceModalOpen: false,
         error: '' });
       if (typeof wx.switchTab === 'function') wx.switchTab({ url: '/pages/agent/index' });
       return;
@@ -143,7 +144,7 @@ Page({
     if (error instanceof WorkspaceError && error.status === 401) {
       clearAgentSession();
       this.generation += 1;
-      this.setData({ signedIn: false, busy: false, selectedCustomer: null, detailLoaded: false,
+      this.setData({ signedIn: false, busy: false, selectedCustomer: null, detailLoaded: false, failedDetailId: '', detailError: '',
         createOpen: false, priceModalOpen: false, error: '登录已失效，请重新登录。' });
       return;
     }
@@ -283,20 +284,20 @@ Page({
         detailAliases: (detail.aliases ?? []).map(alias => ({ ...alias })),
         detailPrices: (detail.regularPrices ?? []).map(priceRow),
         detailHistory: (detail.recentHistory ?? []).map(historyRow),
-        detailLoaded: true, detailError: '', newAlias: '', aliasError: '',
+        detailLoaded: true, failedDetailId: '', detailError: '', newAlias: '', aliasError: '',
       });
     } catch (error) {
       if (generation !== this.generation || token !== agentSession.token) return;
       if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
         throw error;
       }
-      this.setData({ detailError: errorMessage(error) });
+      this.setData({ failedDetailId: id, detailError: errorMessage(error) });
     }
   },
 
   backToList(): void {
     if (this.data.busy) return;
-    this.setData({ selectedCustomer: null, detailLoaded: false, detailError: '', newAlias: '', aliasError: '',
+    this.setData({ selectedCustomer: null, detailLoaded: false, failedDetailId: '', detailError: '', newAlias: '', aliasError: '',
       detailAliases: [], detailPrices: [], detailHistory: [], priceModalOpen: false, priceError: '',
       priceValueFocus: false });
   },
@@ -310,9 +311,9 @@ Page({
   },
 
   retryDetail(): Promise<void> | undefined {
-    const customer = this.data.selectedCustomer;
-    if (!customer || this.data.busy) return;
-    return this.run(() => this.readDetail(customer.id));
+    const id = this.data.failedDetailId || this.data.selectedCustomer?.id;
+    if (!id || this.data.busy || !agentSession.token) return;
+    return this.run(() => this.readDetail(id));
   },
 
   inputNewAlias(event: WechatMiniprogram.Input) {

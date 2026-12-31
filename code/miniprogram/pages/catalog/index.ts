@@ -2,7 +2,7 @@ import type { CatalogItemPreviewResponse, CatalogManageItem, CatalogSummaryRespo
 import { money, validTextPrice, yuanToCents } from '../../core/orders';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import {
-  classifyInboxPricePolicy, listCatalogInbox, removeCatalogInboxItem,
+  classifyInboxPricePolicy, inboxKey, listCatalogInbox, removeCatalogInboxItem,
   type CatalogInboxEntry, type ObservedPriceKind,
 } from '../../services/catalog-inbox';
 import { newId } from '../../services/ids';
@@ -10,12 +10,13 @@ import { WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage } from '../order-view';
 
 type StatusFilter = 'all' | 'active' | 'discontinued' | 'missing_unit';
+type ListRequest = { status: StatusFilter; search: string; offset: number };
 type FormState = {
   variantId: string; product: string; brand: string; specification: string; unit: string;
   price: string; status: 'active' | 'discontinued'; category: string; aliasesText: string;
 };
 type ItemView = CatalogManageItem & { title: string; metaText: string; aliasText: string; priceText: string };
-type InboxRef = { label: string; priceText: string; kind: ObservedPriceKind };
+type InboxRef = { label: string; priceText: string; kind: ObservedPriceKind; unit: string };
 type InboxView = { key: string; title: string; specUnit: string; summaryText: string; hasCustomerPrice: boolean };
 
 const commonUnits = ['箱', '件', '袋', '包', '盒', '个', '斤', '板'];
@@ -27,6 +28,9 @@ const formFields = [
   { field: 'category', label: '分类（选填）', placeholder: '例如 调理肉类、面点', max: 40, clearLabel: '清空分类' },
 ];
 const pageSize = 50;
+// 与待审核清单使用同一个单位键。箱和件等同层单位也不能互用价格。
+const sameUnit = (a: string, b: string) => inboxKey({ unit: a }) === inboxKey({ unit: b });
+const canUseRef = (unit: string, ref: InboxRef) => !!unit.trim() && sameUnit(unit, ref.unit);
 
 const emptyForm = (): FormState => ({
   variantId: '', product: '', brand: '', specification: '', unit: '',
@@ -88,7 +92,7 @@ const baseState = (error = '') => ({
   search: '', total: 0, hasMore: false, items: [] as ItemView[], inbox: [] as InboxView[],
   modalOpen: false, modalStep: 'form' as 'form' | 'preview', modalTitle: '新增货品',
   modalError: '', quickToggle: false, form: emptyForm(),
-  reviewingInboxKey: '', inboxNotice: '', inboxRefs: [] as InboxRef[],
+  reviewingInboxKey: '', inboxNotice: '', inboxRefs: [] as InboxRef[], refVersion: 0, refsEnabled: false,
   preview: null as CatalogItemPreviewResponse | null, previewPriceText: '',
   warningAcked: false, standardPriceAcked: false,
 });
@@ -96,6 +100,8 @@ const baseState = (error = '') => ({
 Page({
   data: { ...baseState(), commonUnits, formFields },
   generation: 0,
+  refSequence: 0,
+  listRequest: null as ListRequest | null,
   inboxEntries: [] as CatalogInboxEntry[],
   pendingPrefill: null as Partial<FormState> | null,
   pendingPayload: null as Record<string, unknown> | null,
@@ -124,25 +130,26 @@ Page({
     }
     this.setData({ signedIn: true, authGate: '', disabledMessage: '' });
     this.refreshInbox();
-    if (!this.data.busy) return this.run(() => this.loadList(false));
+    if (!this.data.busy) return this.run(() => this.loadList());
   },
 
   clear(error = '') {
     this.generation += 1;
+    this.listRequest = null;
     this.inboxEntries = [];
     this.pendingPayload = null;
     this.confirmRequestId = '';
     this.setData(baseState(error));
   },
 
-  run(action: () => Promise<void>): Promise<void> {
+  run(action: () => Promise<void>, loadingMore = false): Promise<void> {
     if (this.data.busy) return Promise.resolve();
     const generation = this.generation;
-    this.setData({ busy: true, error: '' });
+    this.setData({ busy: true, loadingMore, error: '' });
     return Promise.resolve().then(action).catch((error: unknown) => {
       if (generation === this.generation) this.handleError(error);
     }).finally(() => {
-      if (generation === this.generation) this.setData({ busy: false });
+      if (generation === this.generation) this.setData({ busy: false, loadingMore: false });
     });
   },
 
@@ -162,14 +169,16 @@ Page({
     this.setData({ error: errorMessage(error) });
   },
 
-  loadList(append: boolean): Promise<void> {
+  loadList(request?: ListRequest | null): Promise<void> {
     const token = agentSession.token;
     if (!token) return Promise.resolve();
     const generation = this.generation;
+    // 翻页和重试沿用已提交的查询，搜索框可能有尚未提交的文字。
+    this.listRequest = request ?? { status: this.data.statusFilter, search: this.data.search.trim(), offset: 0 };
+    const { status, search, offset } = this.listRequest;
     const query = [
-      `status=${encodeURIComponent(this.data.statusFilter)}`, `limit=${pageSize}`,
-      `offset=${append ? this.data.items.length : 0}`,
-      ...(this.data.search.trim() ? [`q=${encodeURIComponent(this.data.search.trim())}`] : []),
+      `status=${encodeURIComponent(status)}`, `limit=${pageSize}`, `offset=${offset}`,
+      ...(search ? [`q=${encodeURIComponent(search)}`] : []),
     ].join('&');
     return workspaceRequest('GET', `/catalog/items?${query}`, token).then(result => {
       if (generation !== this.generation || token !== agentSession.token) return;
@@ -178,7 +187,7 @@ Page({
         loaded: true, listError: '', catalogRevision: result.catalogRevision,
         summaryText: formatSummary(result.summary), statusTabs: statusTabsFor(result.summary),
         categories: result.categories, total: result.total, hasMore: result.hasMore,
-        items: append ? [...this.data.items, ...mapped] : mapped,
+        items: offset ? [...this.data.items, ...mapped] : mapped,
       });
       if (this.pendingPrefill && !this.data.modalOpen) {
         const prefill = this.pendingPrefill;
@@ -186,32 +195,34 @@ Page({
         this.openModalForm({ ...emptyForm(), ...prefill }, '新增货品');
       }
     }, (error: unknown) => {
-      if (generation !== this.generation) return;
+      if (generation !== this.generation || token !== agentSession.token) return;
       if (isAuthError(error)) throw error;
       this.setData({ listError: errorMessage(error) });
     });
   },
 
-  retryLoad() { if (agentSession.token && !this.data.busy) return this.run(() => this.loadList(false)); },
+  retryLoad() {
+    if (!agentSession.token || this.data.busy) return;
+    const request = this.data.listError ? this.listRequest : null;
+    return this.run(() => this.loadList(request), !!request?.offset);
+  },
 
   loadMore() {
-    if (!agentSession.token || this.data.busy || this.data.loadingMore || !this.data.hasMore) return;
-    const generation = this.generation;
-    this.setData({ loadingMore: true, error: '' });
-    return this.loadList(true)
-      .catch((error: unknown) => { if (generation === this.generation) this.handleError(error); })
-      .finally(() => { if (generation === this.generation) this.setData({ loadingMore: false }); });
+    if (!agentSession.token || this.data.busy || !this.data.hasMore || !this.listRequest) return;
+    if (this.data.listError) return this.retryLoad();
+    const request = { ...this.listRequest, offset: this.data.items.length };
+    return this.run(() => this.loadList(request), true);
   },
 
   onSearchInput(event: WechatMiniprogram.Input) { this.setData({ search: event.detail.value }); },
-  clearSearch() { if (!this.data.busy) { this.setData({ search: '' }); return this.run(() => this.loadList(false)); } },
-  runSearch() { if (!this.data.busy && agentSession.token) return this.run(() => this.loadList(false)); },
+  clearSearch() { if (!this.data.busy) { this.setData({ search: '' }); return this.run(() => this.loadList()); } },
+  runSearch() { if (!this.data.busy && agentSession.token) return this.run(() => this.loadList()); },
 
   setStatusFilter(event: WechatMiniprogram.TouchEvent) {
     const next = String(event.currentTarget.dataset.status ?? 'all') as StatusFilter;
     if (this.data.busy || next === this.data.statusFilter) return;
     this.setData({ statusFilter: next });
-    return this.run(() => this.loadList(false));
+    return this.run(() => this.loadList());
   },
 
   openModalForm(form: FormState, title: string, inbox?: { key: string; notice: string; refs: InboxRef[] }) {
@@ -224,6 +235,7 @@ Page({
       reviewingInboxKey: inbox?.key ?? '',
       inboxNotice: inbox?.notice ?? '',
       inboxRefs: inbox?.refs ?? [],
+      refVersion: ++this.refSequence, refsEnabled: !!inbox?.refs.length && canUseRef(form.unit, inbox.refs[0]),
     });
   },
 
@@ -242,7 +254,8 @@ Page({
       specification: entry.specification,
       unit: entry.unit,
       price: policy.allowPrefill ? policy.prefillPrice : '',
-    }, '审核入库', { key: entry.key, notice: policy.noticeText, refs: policy.refHints });
+    }, '审核入库', { key: entry.key, notice: policy.noticeText,
+      refs: policy.refHints.map(ref => ({ ...ref, unit: entry.unit })) });
   },
 
   ignoreInboxItem(event: WechatMiniprogram.TouchEvent) {
@@ -255,10 +268,11 @@ Page({
   },
 
   applyInboxRefPrice(event: WechatMiniprogram.TouchEvent) {
-    const value = String(event.currentTarget.dataset.price ?? '').trim();
-    if (!this.data.busy && value) {
-      this.setData({ form: { ...this.data.form, price: value }, modalError: '' });
-    }
+    const { busy, modalOpen, modalStep, reviewingInboxKey, form, inboxRefs, refVersion } = this.data;
+    const { price, version } = event.currentTarget.dataset;
+    if (busy || !modalOpen || modalStep !== 'form' || !reviewingInboxKey || version !== refVersion) return;
+    const ref = inboxRefs.find(item => item.priceText === price);
+    if (ref && canUseRef(form.unit, ref)) this.editFormField('price', ref.priceText);
   },
 
   openEdit(event: WechatMiniprogram.TouchEvent) {
@@ -301,7 +315,7 @@ Page({
     this.pendingPayload = null;
     this.confirmRequestId = '';
     this.setData({
-      modalStep: 'form', modalError: '', preview: null, previewPriceText: '',
+      modalStep: 'form', modalError: '', preview: null, previewPriceText: '', refVersion: ++this.refSequence,
       warningAcked: false, standardPriceAcked: false,
       modalTitle: this.data.form.variantId ? '编辑货品' : (this.data.reviewingInboxKey ? '审核入库' : '新增货品'),
     });
@@ -310,7 +324,12 @@ Page({
   editFormField(field: keyof FormState, value: string) {
     if (this.data.busy || !field) return;
     const form = { ...this.data.form, [field]: value };
-    if (field === 'unit' && this.data.form.unit !== value) form.price = '';
+    if (field === 'unit' && !sameUnit(this.data.form.unit, value)) {
+      const [ref] = this.data.inboxRefs;
+      this.setData({ form: { ...form, price: '' }, modalError: '', refVersion: ++this.refSequence,
+        refsEnabled: !!ref && canUseRef(value, ref) });
+      return;
+    }
     this.setData({ form, modalError: '' });
   },
 
@@ -367,7 +386,7 @@ Page({
       });
     }, (error: unknown) => {
       if (isAuthError(error)) throw error;
-      const refresh = error instanceof WorkspaceError && error.status === 409 ? this.loadList(false) : Promise.resolve();
+      const refresh = error instanceof WorkspaceError && error.status === 409 ? this.loadList() : Promise.resolve();
       return refresh.then(() => { this.setData({ modalError: errorMessage(error) }); });
     }));
   },
@@ -394,12 +413,12 @@ Page({
         reviewingInboxKey: '', inboxNotice: '', inboxRefs: [],
       });
       this.refreshInbox();
-      return this.loadList(false).then(() => { wx.showToast?.({ title: '已保存到货品库', icon: 'success' }); });
+      return this.loadList().then(() => { wx.showToast?.({ title: '已保存到货品库', icon: 'success' }); });
     }, (error: unknown) => {
       if (isAuthError(error)) throw error;
       if (error instanceof WorkspaceError && error.status === 409) {
         this.confirmRequestId = '';
-        return this.loadList(false).then(() => { this.setData({ modalError: errorMessage(error) }); });
+        return this.loadList().then(() => { this.setData({ modalError: errorMessage(error) }); });
       }
       this.setData({ modalError: errorMessage(error) });
     }));

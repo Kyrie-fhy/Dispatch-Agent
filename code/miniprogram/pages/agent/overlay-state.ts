@@ -131,7 +131,7 @@ export interface AgentOverlayController {
   switchOrderSheetTab(patch: Record<string, unknown>): void;
   closeOrderSheet(patchWhenMounted: Record<string, unknown>, patchWhenUnmounted: Record<string, unknown>): void;
   openTop(key: TopOverlayKey, sheet: unknown, extraPatch?: Record<string, unknown>): void;
-  closeTop(key: TopOverlayKey): void;
+  closeTop(key: TopOverlayKey, immediate?: boolean): void;
   settleClosingOnHide(): void;
   resetImmediatePatch(): Record<string, unknown>;
   snapshot(): OverlaySnapshot;
@@ -320,11 +320,11 @@ export function createOverlayController(host: OverlayHost, timers: TimerRegistry
       }
     },
 
-    closeTop(key) {
+    closeTop(key, immediate = false) {
       clearTopTimers(key);
       const hasRender = isTopRenderPresentInData(host.getOverlayData(), key);
-      host.applyPatch(topClearPatch(key, false));
-      if (!hasRender) {
+      host.applyPatch(topClearPatch(key, immediate));
+      if (immediate || !hasRender) {
         topPhases[key] = 'closed';
         return;
       }
@@ -382,7 +382,6 @@ export function createOverlayController(host: OverlayHost, timers: TimerRegistry
         priceDrawerError: '',
         priceDrawerFocusId: '',
         priceDrawerFilledCount: 0,
-        quickPriceActionLabel: '下一项',
       };
       for (const key of TOP_OVERLAY_KEYS) {
         topPhases[key] = 'closed';

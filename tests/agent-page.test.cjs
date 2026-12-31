@@ -58,7 +58,10 @@ function setup(t, initialDraft) {
   agentSession.unsaved = null;
   agentSession.deliveryCustomer = null;
   agentSession.deliveryTarget = null;
+  const storage = new Map();
   global.wx = {
+    getStorageSync: key => storage.get(key),
+    setStorageSync: (key, value) => storage.set(key, structuredClone(value)),
     login: ({ success }) => success({ code: `example-login-${++loginCount}` }),
     request: request => {
       const url = new URL(request.url);
@@ -338,7 +341,7 @@ test('A1 restores failed messages, renders revision-safe undo and only confirms 
   assert.ok(requests.filter(r => r.path === '/trips/confirm').every(r => r.data.requestId));
 });
 
-test('Agent composer routes image picks, toggles voice input, and stays quiet after confirmation', async t => {
+test('Agent composer routes image picks, starts voice from the right dock, and stays quiet after confirmation', async t => {
   const draft = order();
   const { page, requests, handle, setConfirmed } = setup(t, draft);
   const menuCalls = [];
@@ -390,16 +393,10 @@ test('Agent composer routes image picks, toggles voice input, and stays quiet af
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(picked, ['chat', 'album']);
 
-  page.toggleInputMode();
-  assert.equal(page.data.inputMode, 'voice');
-  page.toggleInputMode();
-  assert.equal(page.data.inputMode, 'text');
-  page.toggleInputMode();
-  const recording = page.record();
+  const recording = page.voiceTap();
   assert.equal(page.data.voicePhase, '录音中');
   page.stopRecording();
   await recording;
-  assert.equal(page.data.inputMode, 'text');
   assert.equal(page.data.voicePhase, '');
   assert.match(page.data.text, /明天加两箱水饺/);
 
@@ -808,8 +805,7 @@ test('Agent starts the next trip from delivery cards with a guard for unfinished
   await page.onShow();
   await page.login();
   assert.equal(page.data.deliverySummary.allDelivered, false);
-  assert.equal(page.data.turns.at(-1).showDeliveryFooter, true);
-  assert.equal(page.data.turns.at(-1).allDelivered, false);
+  assert.equal(page.data.deliverySummary.unfinished.length, 1);
 
   let modal;
   global.wx.showModal = spec => { modal = spec; };
@@ -824,8 +820,7 @@ test('Agent starts the next trip from delivery cards with a guard for unfinished
   setDelivery({ tripId: draft.id, version: 1, statusRevision: 1, shops: shops(true) });
   await page.onShow();
   assert.equal(page.data.deliverySummary.allDelivered, true);
-  assert.equal(page.data.turns.at(-1).allDelivered, true);
-  assert.equal(page.data.turns.at(-1).showDeliveryFooter, true);
+  assert.equal(page.data.deliverySummary.unfinished.length, 0);
   assert.equal(page.data.navTitle, '送货助手');
 
   global.wx.showModal = () => assert.fail('全部送达时无需弹窗，直接开始下一趟');
@@ -1831,10 +1826,9 @@ test('6.5-8 copies a user bubble back into the composer and asks before replacin
   await page.onShow();
   await page.login();
 
-  page.setData({ text: '', inputMode: 'voice' });
+  page.setData({ text: '' });
   page.copyTurnText(tap({ turn: 'turn-copy' }));
   assert.equal(page.data.text, '老王两箱水饺');
-  assert.equal(page.data.inputMode, 'text');
   assert.equal(page.data.focusInput, true);
   assert.equal(page.data.voiceCorrectionHint, '');
   assert.deepEqual(writes, ['老王两箱水饺']);
@@ -1879,7 +1873,7 @@ test('6.5-10 extracts only catalog reference prices as one-tap buttons', () => {
   assert.deepEqual(catalogReferencePrices(null), []);
 });
 
-test('6.5-10 fills a missing customer name inline and drops the stale prompt', async t => {
+test('6.5-10 fills a missing customer name via the sheet entry and drops the stale prompt', async t => {
   const { page, event, handle, setDraft, setTurns } = setup(t, order());
   const draft = order();
   Object.assign(draft.customers[0], { customer: '', partyId: null });
@@ -1918,9 +1912,11 @@ test('6.5-10 fills a missing customer name inline and drops the stale prompt', a
   assert.equal(page.data.turns[0].showNameCard, true, '未命名客户由结构化待填店名卡承接');
   assert.deepEqual(page.data.memoryCustomers, [{ id: 'p-strong', name: '强记面馆' }]);
 
-  page.editInlineCustomerName({ ...tap({ customer: customerId }), detail: { value: '新发商店' } });
+  page.openCustomerSheet(tap({ customer: customerId }));
+  assert.equal(page.data.customerSheet.id, customerId);
+  page.editSheetCustomerName({ detail: { value: '新发商店' } });
   assert.equal(page.data.inlineCustomerDrafts[customerId], '新发商店');
-  await page.saveInlineCustomerName(tap({ customer: customerId }));
+  await page.saveCustomerSheet();
   assert.equal(writes.length, 1);
   assert.equal(writes[0].revision, draft.revision);
   assert.ok(writes[0].requestId);
@@ -2022,7 +2018,7 @@ test('6.5-10 fills only pending prices in the drawer and keeps typed input on fa
   handle(request => {
     if (request.path === `/drafts/${draft.id}`) {
       puts.push(request.data);
-      if (failOnce) {
+      if (failOnce && request.data.customers[0].items[1].price !== null) {
         failOnce = false;
         request.ok({ error: 'server_error', message: '服务暂时不可用，请重试' }, 500);
         return true;
@@ -2050,6 +2046,12 @@ test('6.5-10 fills only pending prices in the drawer and keeps typed input on fa
   assert.equal(page.data.priceDrawerOpen, true);
   assert.equal(page.data.priceDrawerFocusId, '');
 
+  assert.equal(page.data.draftSummary.queue.primary.stage, 1);
+  const measure = page.data.draftSummary.pendingItems.find(item => item.lineId === 'line-ref' && item.kind === 'measure');
+  assert.match(measure.reviewLabel, /确认按/);
+  page.reviewPending(tap({ key: measure.key }));
+  assert.equal(page.data.draftSummary.queue.primary.stage, 2);
+  assert.equal(page.findDraftLine('line-ref').line.price, null, '核实原单位不套用库内价');
   page.closePriceDrawer();
   page.openPriceDrawer(tap({ line: 'line-ref' }));
   assert.equal(page.data.priceDrawerFocusId, 'pf-line-ref');
@@ -2067,13 +2069,6 @@ test('6.5-10 fills only pending prices in the drawer and keeps typed input on fa
   assert.equal(page.data.priceDrawerRows[0].price, '3.5');
   assert.equal(requests.length, before, '点参考价只填本地输入框，绝不自动提交');
 
-  page.toggleDrawerSpec(tap({ line: 'line-ref' }));
-  assert.equal(page.data.priceDrawerRows[0].showSpec, true);
-  page.editPriceDrawerField({ ...tap({ line: 'line-ref', field: 'unit' }), detail: { value: '袋' } });
-  page.editPriceDrawerField({ ...tap({ line: 'line-ref', field: 'specification' }), detail: { value: '1kg' } });
-  assert.equal(page.data.priceDrawerRows[0].inputUnit, '袋');
-  assert.equal(page.data.priceDrawerRows[0].inputSpecification, '1kg');
-
   page.editPriceDrawerPrice({ ...tap({ line: 'line-ref' }), detail: { value: '0' } });
   await page.savePriceDrawer();
   assert.equal(puts.length, 0);
@@ -2087,6 +2082,13 @@ test('6.5-10 fills only pending prices in the drawer and keeps typed input on fa
   assert.equal(puts.length, 0);
   assert.match(page.data.priceDrawerError, /蛋挞皮/);
 
+  page.toggleDrawerSpec(tap({ line: 'line-ref' }));
+  assert.equal(page.data.priceDrawerRows[0].showSpec, true);
+  page.editPriceDrawerField({ ...tap({ line: 'line-ref', field: 'unit' }), detail: { value: '袋' } });
+  page.editPriceDrawerField({ ...tap({ line: 'line-ref', field: 'specification' }), detail: { value: '1kg' } });
+  assert.equal(page.data.priceDrawerRows[0].inputUnit, '袋');
+  assert.equal(page.data.priceDrawerRows[0].inputSpecification, '1kg');
+
   page.editPriceDrawerField({ ...tap({ line: 'line-ref', field: 'unit' }), detail: { value: '' } });
   page.editPriceDrawerPrice({ ...tap({ line: 'line-ref' }), detail: { value: '8' } });
   await page.savePriceDrawer();
@@ -2094,24 +2096,32 @@ test('6.5-10 fills only pending prices in the drawer and keeps typed input on fa
   assert.match(page.data.priceDrawerError, /单位不能为空/);
   page.editPriceDrawerField({ ...tap({ line: 'line-ref', field: 'unit' }), detail: { value: '袋' } });
 
+  await page.savePriceDrawer();
+  assert.equal(puts.length, 1);
+  const changed = puts[0].customers[0].items[1];
+  assert.deepEqual([changed.price, changed.unit, changed.specification], [null, '袋', '1kg']);
+  const again = page.data.draftSummary.pendingItems.find(item => item.lineId === 'line-ref' && item.kind === 'measure');
+  assert.ok(again, '新单位须重新核对');
+  page.reviewPending(tap({ key: again.key }));
+  page.selectPriceDrawerRow(tap({ line: 'line-ref' }));
+  assert.equal(page.data.activePriceRow.rememberRegular, false);
   page.editPriceDrawerPrice({ ...tap({ line: 'line-ref' }), detail: { value: '8' } });
   page.selectPriceDrawerRow(tap({ line: 'line-plain' }));
   page.editPriceDrawerPrice({ ...tap({ line: 'line-plain' }), detail: { value: '12' } });
-  // 7.4-3 起有店名待填价默认勾选建档记住；本用例验证纯保存草稿单价，先手动取消勾选。
-  assert.equal(page.data.activePriceRow.rememberRegular, true);
-  page.toggleQuickPriceRemember();
+  assert.equal(page.data.activePriceRow.rememberRegular, false);
   assert.equal(page.data.activePriceRow.rememberRegular, false);
   await page.savePriceDrawer();
-  assert.equal(puts.length, 1);
-  assert.ok(puts[0].requestId);
-  assert.equal(puts[0].revision, draft.revision);
+  assert.equal(puts.length, 2);
+  assert.ok(puts[1].requestId);
+  assert.equal(puts[1].revision, draft.revision + 1);
   assert.equal(page.data.priceDrawerOpen, true, '5xx 失败不关闭抽屉');
   assert.equal(page.data.priceDrawerRows[0].price, '8', '5xx 失败保留用户输入');
   assert.match(page.data.priceDrawerError, /服务暂时不可用/);
-
+  assert.equal(page.data.refreshFailed, true);
+  await page.reloadMemory();
   await page.savePriceDrawer();
-  assert.equal(puts.length, 2);
-  assert.equal(puts[1].requestId, puts[0].requestId, '同一份输入复用幂等请求号');
+  assert.equal(puts.length, 3);
+  assert.equal(puts[2].requestId, puts[1].requestId, '同一份输入复用幂等请求号');
   assert.equal(page.data.orderSheetOpen, true, '保存后平滑留在本趟订单本');
   assert.equal(page.data.orderSheetStep, 'list');
   assert.equal(page.data.priceDrawerOpen, true, '仍停留在只看待填价页签');
@@ -2119,11 +2129,11 @@ test('6.5-10 fills only pending prices in the drawer and keeps typed input on fa
   assert.equal(page.data.priceDrawerDirty, false);
   assert.equal(page.data.draftSummary.pendingCount, 0);
   assert.deepEqual(toasts.at(-1), { title: '已保存修改', icon: 'success' });
-  const refLine = puts[1].customers[0].items.find(line => line.id === 'line-ref');
-  const plainLine = puts[1].customers[0].items.find(line => line.id === 'line-plain');
+  const refLine = puts[2].customers[0].items.find(line => line.id === 'line-ref');
+  const plainLine = puts[2].customers[0].items.find(line => line.id === 'line-plain');
   assert.deepEqual([refLine.price, refLine.unit, refLine.specification], ['8', '袋', '1kg']);
   assert.deepEqual([plainLine.price, plainLine.unit], ['12', '箱']);
-  assert.equal(puts[1].customers[0].items[0].price, '82', '已定价的行保持原价');
+  assert.equal(puts[2].customers[0].items[0].price, '82', '已定价的行保持原价');
 
   await page.previewInSheet();
   assert.equal(previews.length, 1);
@@ -2223,15 +2233,13 @@ test('6.5-10 keeps the new sheets native, equal-width and reachable', () => {
     assert.equal(emoji.test(source), false, `${name} 不得出现 Emoji`);
     assert.equal(source.includes('safe-area-inset-top'), false, `${name} 不得叠加顶部安全区`);
   }
-  for (const token of ['openOrderSheet', 'savePriceDrawer', 'applyRefPrice', 'saveInlineCustomerName',
-    'pickQuickCustomer', 'openCustomerSheet', 'saveCustomerSheet', '改单位/规格',
-    '看着下面货品名，点底部语音条可一次报多行单价', '只看待填价', 'scroll-into-view="{{priceDrawerFocusId}}"',
+  for (const token of ['openOrderSheet', 'savePriceDrawer', 'applyRefPrice', 'openCustomerSheet',
+    'pickQuickCustomer', 'saveCustomerSheet', '改单位/规格',
+    '语音连报', '开始处理第 1 步', 'scroll-into-view="{{priceDrawerFocusId}}"',
     'id="pf-{{row.lineId}}"', '保存价格', '本趟订单本', '预览并出单', '确认出单', '保存店名',
-    'drawer-price-input num', '/pages/agent/icons/check.svg', 'class="inline-customer-save"']) {
+    'drawer-price-input num', 'focus-task', 'memoryFailed']) {
     assert.ok(agentWxml.includes(token), `缺少速填抽屉结构 ${token}`);
   }
-  assert.equal(agentWxml.includes('card-btn-primary inline-customer-save'), false,
-    '就地填店名保存图标按钮不得继承全宽 card-btn-primary');
   for (const token of ['z-index: 100', 'env(safe-area-inset-bottom)', 'height: 88rpx', 'height: 80rpx',
     '.drawer-price-input', '.sheet-mask']) {
     assert.ok(agentWxss.includes(token), `缺少抽屉样式 ${token}`);
@@ -2250,7 +2258,7 @@ test('in-place agent actions keep current scroll position instead of jumping to 
   let draft = {
     id: 'draft-scroll', revision: 1,
     customers: [{
-      id: customerId, customer: '占位店',
+      id: customerId, customer: '占位店', partyId: null,
       items: [{
         id: lineId, product: '蛋挞皮', brand: '鲁亿嘉腾', specification: '', unit: '袋', quantity: '5',
         price: null, catalogStatus: 'unit_mismatch', priceHint: '库内仅记 ¥8.00（未标袋价）',
@@ -2291,10 +2299,18 @@ test('in-place agent actions keep current scroll position instead of jumping to 
   await page.login();
   assert.equal(page.data.scrollTo, 'latest', '首次进入滚动到最新位置');
 
-  page.editInlineCustomerName({ ...tap({ customer: customerId }), detail: { value: '张记火锅' } });
-  await page.saveInlineCustomerName(tap({ customer: customerId }));
+  page.openCustomerSheet(tap({ customer: customerId }));
+  page.editSheetCustomerName({ detail: { value: '张记火锅' } });
+  await page.saveCustomerSheet();
   assert.equal(page.data.scrollTo, '', '保存客户名称后不跳到底部');
 
+  assert.equal(page.data.draftSummary.queue.primary.stage, 1);
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  const measure = page.data.draftSummary.pendingItems.find(item => item.lineId === lineId && item.kind === 'measure');
+  assert.match(measure.reviewLabel, /确认按/);
+  page.reviewPending(tap({ key: measure.key }));
+  assert.equal(page.data.draftSummary.queue.primary.stage, 2);
+  assert.equal(page.findDraftLine(lineId).line.price, null, '核实原单位不套用库内价');
   page.openPriceDrawer(tap({ line: lineId }));
   assert.equal(page.data.priceDrawerFocusId, `pf-${lineId}`);
   page.applyRefPrice(tap({ line: lineId, value: '8' }));
@@ -2375,7 +2391,7 @@ test('6.6-2 runs the Plan A loop from the trip pill through the order book to co
   assert.equal(page.data.orderSheetStep, 'list');
   assert.equal(page.data.scrollTo, '', '打开订单本不跳底');
 
-  page.switchOrderSheetTab(tap({ tab: 'pending' }));
+  page.openOrderSheet(tap({ tab: 'pending' }));
   assert.equal(page.data.orderSheetTab, 'pending');
   assert.equal(page.data.priceDrawerOpen, true);
   assert.deepEqual(page.data.priceDrawerRows.map(row => row.lineId), ['line-missing']);
@@ -2491,10 +2507,10 @@ test('6.6-2 shows honest all-pending totals inside the order book preview', asyn
   assert.equal(first.page.data.sheetPreview.total, '0.00', '预览接口原始金额仍是 0');
   assert.equal(first.page.data.sheetPreview.pendingPrices, 1);
   assert.equal(first.page.data.sheetPreview.allPending, true);
-  assert.equal(first.page.data.sheetPreview.displayTotal, '待补价', '全单缺价不得显示 ¥0.00');
+  assert.equal(first.page.data.sheetPreview.displayTotal, '待填价', '全单缺价不得显示 ¥0.00');
   assert.equal(first.page.data.sheetPreview.customers[0].pendingPrices, 1);
   assert.equal(first.page.data.sheetPreview.customers[0].allPending, true);
-  assert.equal(first.page.data.sheetPreview.customers[0].displayTotal, '待补价');
+  assert.equal(first.page.data.sheetPreview.customers[0].displayTotal, '待填价');
 
   const mixed = order();
   const base = mixed.customers[0].items[0];
@@ -2514,9 +2530,10 @@ test('6.6-2 shows honest all-pending totals inside the order book preview', asyn
   await second.page.previewInSheet();
   assert.equal(second.page.data.sheetPreview.allPending, false);
   assert.equal(second.page.data.sheetPreview.displayTotal, '¥30.00');
+  assert.equal(second.page.data.sheetPreview.totalTitle, '已算金额');
   assert.equal(second.page.data.sheetPreview.pendingPrices, 1);
   assert.equal(second.page.data.sheetPreview.customers[0].allPending, true);
-  assert.equal(second.page.data.sheetPreview.customers[0].displayTotal, '待补价', '单店全缺价不得显示 ¥0.00');
+  assert.equal(second.page.data.sheetPreview.customers[0].displayTotal, '待填价', '单店全缺价不得显示 ¥0.00');
   assert.equal(second.page.data.sheetPreview.customers[1].allPending, false);
   assert.equal(second.page.data.sheetPreview.customers[1].displayTotal, '¥30.00');
   assert.equal(second.page.data.sheetPreview.customers[1].pendingPrices, 0);
@@ -2526,7 +2543,11 @@ test('6.6-2 shows honest all-pending totals inside the order book preview', asyn
   assert.equal(wxml.includes('¥{{customer.total}}'), false, '门店小计不得写死 ¥ 加原始金额');
   assert.ok(wxml.includes('sheetPreview.displayTotal'));
   assert.ok(wxml.includes('customer.displayTotal'));
-  assert.ok(wxml.includes('trip-pill-todo num {{draftSummary.hasTodo'));
+  const top = wxml.slice(wxml.indexOf('class="trip-pill"'), wxml.indexOf('class="trip-pill-main"'));
+  assert.ok(top.includes('trip-pill-top') && top.includes('draftSummary.customerCount'));
+  assert.ok(top.includes('data-tab="all"') && top.includes('bindtap="openOrderSheet"'));
+  assert.ok(top.includes('订单本 ›') && !top.includes('<button'), '顶栏保留数量和订单本轻入口');
+  assert.doesNotMatch(top, /hasTodo|primary|stageText|reportAmount|待填价/);
 });
 
 test('6.6-1 ships v2.0 global visual tokens and native bar palette', async () => {
@@ -2777,11 +2798,7 @@ test('6.6-4 completes customer naming inside the pending drawer without closing 
   assert.equal(page.data.orderSheetOpen, true);
   assert.equal(page.data.orderSheetTab, 'pending');
   assert.deepEqual(page.data.priceDrawerRows.map(row => row.lineId), ['line-pending']);
-
-  page.editPriceDrawerPrice({ ...tap({ line: 'line-pending' }), detail: { value: '8' } });
-  await page.savePriceDrawer();
-  assert.equal(page.data.orderSheetOpen, true);
-  assert.deepEqual(page.data.priceDrawerRows, []);
+  assert.equal(page.data.draftSummary.queue.blockerCount, 1, '待填店名阻断价格区');
 
   await page.previewInSheet();
   assert.equal(previews.length, 0, '未填店名时不得直接发预览请求');
@@ -2793,7 +2810,7 @@ test('6.6-4 completes customer naming inside the pending drawer without closing 
 
   page.editSheetCustomerName({ detail: { value: '老白餐饮' } });
   await page.saveCustomerSheet();
-  assert.equal(puts.length, 2);
+  assert.equal(puts.length, 1);
   assert.equal(puts.at(-1).customers[0].customer, '老白餐饮');
   assert.equal(puts.at(-1).customers[0].partyId, null, '零熟客账号保存店名即按新建客户处理');
   assert.equal(page.data.customerSheet, null);
@@ -2801,8 +2818,13 @@ test('6.6-4 completes customer naming inside the pending drawer without closing 
   assert.equal(page.data.choices.length, 0);
   assert.equal(page.data.priceDrawerError, '');
 
+  page.editPriceDrawerPrice({ ...tap({ line: 'line-pending' }), detail: { value: '8' } });
+  await page.savePriceDrawer();
+  assert.equal(puts.length, 2);
+  assert.deepEqual(page.data.priceDrawerRows, []);
+
   await page.previewInSheet();
-  assert.equal(previews.length, 1, '补好店名后一次通过预览');
+  assert.equal(previews.length, 1, '补好店名和价格后一次通过预览');
   assert.equal(page.data.orderSheetOpen, true);
   assert.equal(page.data.orderSheetStep, 'preview');
   assert.equal(page.data.priceDrawerError, '');
@@ -2877,7 +2899,7 @@ test('6.6-4 keeps choice and catalog cards, drawer scroll and pill todos in sync
   const beforeTop = page.data.orderSheetScrollTop;
   await page.previewInSheet();
   assert.equal(previews.length, 0, '待确认客户时不得发预览请求');
-  assert.match(page.data.priceDrawerError, /请先在上方确认「老白餐饮」是已有熟客还是新建客户/);
+  assert.match(page.data.priceDrawerError, /请先在待处理确认「老白餐饮」是已有熟客还是新建客户/);
   assert.notEqual(page.data.orderSheetScrollTop, beforeTop, '提示同时把订单本滚回顶部露出选店卡');
   assert.equal(page.data.orderSheetOpen, true);
 
@@ -2904,7 +2926,7 @@ test('6.6-4 keeps choice and catalog cards, drawer scroll and pill todos in sync
 
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   const emoji = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{26FF}\u{FE0F}]/u;
-  assert.ok(wxml.includes('sheet-pending-actions'));
+  assert.ok(wxml.includes('focus-task'));
   assert.ok(wxml.includes('scroll-top="{{orderSheetScrollTop}}"'));
   assert.ok(wxml.includes('id="pf-{{row.lineId}}"'), '待填价定位锚点保持');
   assert.equal(wxml.includes('size="mini"'), false);
@@ -3218,8 +3240,8 @@ test('UX & Motion: order sheet guards unsaved prices, voice pad explains tap flo
   const appWxssNoComments = appWxss.replace(/\/\*[\s\S]*?\*\//g, '');
   assert.equal(/\*/.test(appWxssNoComments), false, 'WXSS 不支持通配符 * 选择器，会导致微信开发者工具编译报错');
   const agentWxml = read('pages/agent/index.wxml');
-  for (const token of ['scroll-with-animation="{{true}}"', 'confirm-type="done"', 'voice-pad-text',
-    'orderSheetMounted', 'customerSheetRender', 'requestCloseOrderSheet', '点一下开始说', '点一下结束']) {
+  for (const token of ['scroll-with-animation="{{true}}"', 'confirm-type="done"', 'composer-dock',
+    'orderSheetMounted', 'customerSheetRender', 'requestCloseOrderSheet', 'aria-label="语音输入"', 'aria-label="发送"']) {
     assert.ok(agentWxml.includes(token), `助手页缺少体验/动效结构 ${token}`);
   }
   const deliveryWxml = read('pages/trip-delivery/index.wxml');
@@ -3336,12 +3358,15 @@ test('7.1-3 removes manual form shortcuts, personalizes the welcome and keeps th
   }
   assert.ok(profileWxml.includes('bindtap="openWorkspace"') && profileWxml.includes('打开表单手动改订单'),
     '「我的」页保留唯一应急手动表单入口');
-  for (const token of ['点一下开始说', '点一下结束', '嗨！老白，直接传截图，剩下交给我',
-    '批量传订单截图（一次最多 9 张）', '直接说话报单', '继续跟助手说', 'fillSamplePrompt', 'previewThumb',
-    'thumb-strip', 'model-fallback-hint', '模型暂不可用，可去「我的」页用应急表单']) {
+  for (const token of ['直接传截图，剩下交给我', '上传截图（最多 9 张）', '继续跟助手说', 'previewThumb',
+    'thumb-strip', 'model-fallback-hint', '模型暂不可用，可去「我的」页用应急表单',
+    'aria-label="语音输入"', 'aria-label="发送"']) {
     assert.ok(agentWxml.includes(token), `缺少 7.1-3 结构 ${token}`);
   }
-  assert.equal(/点一下开始说[（(]/.test(agentWxml), false, '语音按钮文案不得带括号补充');
+  for (const banned of ['嗨！老白', '发微信订单截图、直接说话或打字', '直接说话报单', '批量传订单截图',
+    'sample-chips', 'samplePrompts', 'fillSamplePrompt', 'startVoiceFromWelcome']) {
+    assert.equal(agentWxml.includes(banned), false, `旧欢迎页元素应移除 ${banned}`);
+  }
   assert.equal(agentWxml.includes('size="mini"'), false, '不得使用 mini 按钮');
   assert.equal(agentWxml.includes('cover-view'), false, '不得使用 cover-view');
   assert.equal(emoji.test(agentWxml) || emoji.test(agentWxss), false, '助手页零 Emoji');
@@ -3351,7 +3376,7 @@ test('7.1-3 removes manual form shortcuts, personalizes the welcome and keeps th
   assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 * 选择器');
 });
 
-test('7.1-3 greets by remark name, fills sample prompts and hands the order book back to the agent', async t => {
+test('7.1-3 keeps the welcome copy static, hands the order book to the composer, and starts voice from the dock', async t => {
   const draft = order();
   const { page, handle, event } = setup(t, draft);
   handle(request => {
@@ -3366,20 +3391,15 @@ test('7.1-3 greets by remark name, fills sample prompts and hands the order book
   });
   await page.onShow();
   assert.equal(page.data.greetingName, undefined, '欢迎语不再依赖登录态或备注名');
+  assert.equal(page.data.samplePrompts, undefined, '示例语料数据已移除');
   await page.login();
   assert.equal(page.data.greetingName, undefined, '登录后也不再动态拼欢迎语');
-
-  page.fillSamplePrompt(tap({ sample: '“看看还差什么没填”' }));
-  assert.equal(page.data.text, '看看还差什么没填', '示范语料点按后填入输入框');
-  assert.equal(page.data.inputMode, 'text');
-  assert.equal(page.data.focusInput, true);
 
   page.openOrderSheet(tap({ tab: 'all' }));
   assert.equal(page.data.orderSheetOpen, true);
   page.continueWithAgent();
   assert.equal(page.data.orderSheetOpen, false, '「继续跟助手说」关闭订单本');
   assert.equal(page.data.focusInput, true, '并把焦点交回助手输入框');
-  assert.equal(page.data.inputMode, 'text');
 
   const recorder = {};
   Object.assign(global.wx, {
@@ -3392,9 +3412,8 @@ test('7.1-3 greets by remark name, fills sample prompts and hands the order book
     getFileSystemManager: () => ({ readFile: ({ success }) => success({ data: new ArrayBuffer(32000) }) }),
     arrayBufferToBase64: bytes => Buffer.from(bytes).toString('base64'),
   });
-  const recording = page.startVoiceFromWelcome();
-  assert.equal(page.data.inputMode, 'voice', '欢迎页「直接说话报单」切到语音态');
-  assert.equal(page.data.voicePhase, '录音中', '并直接开始录音');
+  const recording = page.voiceTap();
+  assert.equal(page.data.voicePhase, '录音中', '右侧话筒按钮直接开始录音');
   page.stopRecording();
   await recording;
   assert.match(page.data.text, /老王两箱水饺/);
@@ -3643,11 +3662,10 @@ function todoDraft() {
   return draft;
 }
 
-test('7.1-4 builds a structured latest-turn todo checklist and clears each group after a real fix', async t => {
+test('7.1-4 builds the settled pending queue and clears structural questions before prices', async t => {
   const draft = todoDraft();
   const { page, event, handle, setDraft, setTurns } = setup(t, draft);
-  // 先给 setup 一张能算预览的草稿，再制造缺单位、缺数量，避免测试夹具本身不合法。
-  draft.customers[0].items.forEach(item => { if (item.id.startsWith('line-u')) item.unit = ''; });
+  for (const item of draft.customers[0].items) if (item.id.startsWith('line-u')) Object.assign(item, { unit: '', price: null, priceSource: null });
   draft.customers[0].items.find(item => item.id === 'line-qty').quantity = '';
   const toasts = [];
   const puts = [];
@@ -3659,7 +3677,7 @@ test('7.1-4 builds a structured latest-turn todo checklist and clears each group
     { customer: '老王', text: '开花肠是改成 2 袋，还是加上 2 袋？', options: ['改成 2 袋', '加上 2 袋'] },
     { customer: '老王', text: '开花肠：请补齐单位、有效数量（正整数）', options: [] },
   ] });
-  let turn = baseTurn(draft.revision, [questions,
+  const turn = baseTurn(draft.revision, [questions,
     event('end', { status: 'completed', text: '还有缺项', revision: draft.revision })]);
   setTurns([turn]);
   handle(request => {
@@ -3675,35 +3693,44 @@ test('7.1-4 builds a structured latest-turn todo checklist and clears each group
   await page.onShow();
   await page.login();
 
-  assert.deepEqual(page.data.todoChecklist.map(group => group.key), ['missingUnit', 'missingQuantity', 'pendingPrice']);
-  assert.deepEqual(page.data.todoChecklist.map(group => group.count), [4, 1, 2]);
-  assert.equal(page.data.todoChecklist[0].visible.length, 3, '默认只展示前 3 样');
-  assert.equal(page.data.todoChecklist[0].moreCount, 1);
-  assert.equal(page.data.todoTurnId, 'todo-turn');
-  assert.equal(page.data.todoTotalCount, 7);
-  assert.equal(page.data.turns[0].questions.length, 1, '纯字段缺项长文本由清单卡承接，不再重复渲染');
+  const q = page.data.draftSummary.queue;
+  assert.equal(q.blockerCount, 6);
+  assert.equal(q.priceCount, 6);
+  assert.equal(q.blockerText, '1 组追问 · 5 样核对数量与单位');
+  assert.equal(page.data.draftSummary.pendingTabCount, 6);
+  assert.deepEqual(q.primary, { stage: 1, action: 'openPending', tab: 'pending', label: '开始处理（6 项）' });
+  assert.equal(page.data.draftSummary.hasMeasure, true);
+  assert.equal(page.data.draftSummary.hasMissingUnit, true);
+  assert.equal(page.data.draftSummary.nextStageText, '填单价 · 处理后重算');
+  assert.deepEqual(page.data.draftSummary.pendingItems.map(item => item.lineId),
+    ['line-u1', 'line-u2', 'line-u3', 'line-u4', 'line-qty']);
+  assert.equal(page.data.turns[0].questions.length, 1, '纯字段缺项长文本由待办区承接，不再重复渲染');
   assert.deepEqual(page.data.turns[0].questions[0].options, ['改成 2 袋', '加上 2 袋']);
-  assert.equal(page.data.turns[0].questions[0].text.includes('草稿里已有同款'), false);
+  assert.equal(page.data.pendingQuestions.length, 1);
+  assert.equal(page.data.pendingQuestions[0].turnId, 'todo-turn');
+  assert.equal(page.data.pendingQuestions[0].canAnswer, true);
 
-  page.toggleTodoGroup(tap({ key: 'missingUnit' }));
-  assert.equal(page.data.todoChecklist[0].expanded, true);
-  assert.equal(page.data.todoChecklist[0].visible.length, 4, '展开后显示全部 4 样');
-  page.toggleTodoGroup(tap({ key: 'missingUnit' }));
-  assert.equal(page.data.todoChecklist[0].expanded, false);
-  assert.equal(page.data.todoChecklist[0].visible.length, 3, '收起后回到前 3 样');
-
-  await page.batchSetMissingUnit(tap({ unit: '袋' }));
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  assert.equal(page.data.flow.task.kind, 'question');
+  await page.batchSetMissingUnit(tap({ key: page.data.flow.key, unit: '袋', batch: 1 }));
+  assert.equal(puts.length, 0, '不能跳过当前追问执行批量修改');
+  setTurns([baseTurn(1, [event('end', { revision: 1, text: '原追问已答', status: 'completed' })])]);
+  await page.reload();
+  await page.batchSetMissingUnit(tap({ key: page.data.flow.key, unit: '袋', batch: 1 }));
   assert.equal(puts.length, 1);
   assert.ok(puts[0].requestId);
   assert.equal(puts[0].revision, draft.revision);
   assert.deepEqual(puts[0].customers[0].items.filter(item => item.id.startsWith('line-u'))
     .map(item => item.unit), ['袋', '袋', '袋', '袋'], '只补齐缺单位行');
   assert.equal(puts[0].customers[0].items.find(item => item.id === 'line-qty').unit, '箱');
-  assert.deepEqual(page.data.todoChecklist.map(group => group.key), ['missingQuantity', 'pendingPrice']);
-  assert.equal(page.data.todoTurnId, 'todo-turn', '修完一项后清单仍留在本轮继续处理剩余项');
-  assert.deepEqual(toasts.at(-1), { title: '已将 4 样按「袋」补齐', icon: 'none' });
+  assert.equal(page.data.draftSummary.queue.blockerCount, 1);
+  assert.equal(page.data.draftSummary.queue.primary.label, '开始处理（1 项）');
+  assert.equal(page.data.draftSummary.hasMissingUnit, false);
+  assert.equal(page.data.flow.task.lineId, 'line-qty');
+  assert.ok(puts[0].customers[0].items.slice(0, 4).every(l => l.price === null && l.priceSource === null));
 
-  page.openOrderSheetToLine(tap({ line: 'line-qty', tab: 'all' }));
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openLineEditor(tap({ line: 'line-qty' }));
   assert.equal(page.data.orderSheetOpen, true);
   assert.equal(page.data.orderSheetTab, 'all');
   assert.equal(page.data.editingLineId, 'line-qty');
@@ -3713,8 +3740,11 @@ test('7.1-4 builds a structured latest-turn todo checklist and clears each group
   assert.equal(puts.length, 2);
   assert.equal(puts[1].customers[0].items.find(item => item.id === 'line-qty').quantity, '3');
   assert.equal(page.data.editingLineId, '');
-  assert.deepEqual(page.data.todoChecklist.map(group => group.key), ['pendingPrice']);
-  assert.equal(page.data.todoTotalCount, 2);
+  assert.equal(page.data.draftSummary.queue.blockerCount, 0);
+  assert.equal(page.data.draftSummary.queue.priceCount, 6);
+  assert.equal(page.data.draftSummary.pendingTabCount, 6);
+  assert.deepEqual(page.data.draftSummary.queue.primary,
+    { stage: 2, action: 'openPrices', tab: 'pending', label: '填单价（6 样）' });
   assert.equal(toasts.at(-1).title, '已保存这一行');
 });
 
@@ -3856,7 +3886,6 @@ test('7.1 P0 locks the price sheet to the revision it was opened on', async t =>
   await page.login();
   page.openPriceEditSheet(tap({ line: lineId, customer: customer.id }));
   assert.equal(page.data.priceEditSheet.openedRevision, 2);
-  page.togglePriceModalCreateAndRemember();
   page.editPriceModalInput({ detail: { value: '175' } });
 
   setDraft({ ...structuredClone(draft), revision: 3 });
@@ -3878,13 +3907,13 @@ test('7.1-4 keeps the cold-chain v2.0 baseline and removes the old long todo tex
   assert.equal(emoji.test(agentWxml) || emoji.test(agentWxss), false);
   const wxssNoComments = agentWxss.replace(/\/\*[\s\S]*?\*\//g, '');
   assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 *');
-  for (const token of ['todoChecklist', 'batchSetMissingUnit', 'openOrderSheetToLine', 'openPriceEditSheet',
+  for (const token of ['draftSummary.currentItem', 'batchSetMissingUnit', 'openLineEditor', 'openPriceEditSheet',
     'price-tag-manual', '点任意单价可改熟客价并记住，下次自动带出', '货品库挂牌原价',
     '记住为「{{priceEditSheetRender.customerName}}」的熟客价', '保存单价', '保存这一行',
-    '点一下开始说', '点一下结束']) {
+    'aria-label="语音输入"', 'aria-label="发送"']) {
     assert.ok(agentWxml.includes(token), `缺少 7.1-4 结构 ${token}`);
   }
-  for (const token of ['.todo-card', '.price-guide', '.line-edit', '.price-edit-panel', '.price-edit-input']) {
+  for (const token of ['.battle-report', '.pending-stage', '.price-guide', '.line-edit', '.price-edit-panel', '.price-edit-input']) {
     assert.ok(agentWxss.includes(token), `缺少 7.1-4 样式 ${token}`);
   }
   for (const banned of ['手动填表', '手动改单', '库内价']) {
@@ -3979,7 +4008,7 @@ test('7.1-5 drawer voice fills local inputs only and still waits for save', asyn
 
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   assert.equal(wxml.includes('也可关掉窗口'), false, '旧关窗提示已移除');
-  assert.ok(wxml.includes('看着下面货品名，点底部语音条可一次报多行单价'));
+  assert.ok(wxml.includes('语音连报'));
 
   page.openPriceDrawer(tap({}));
   const lineIds = page.data.priceDrawerRows.map(row => row.lineId);
@@ -4014,6 +4043,13 @@ test('7.1-5 drawer voice fills local inputs only and still waits for save', asyn
   assert.equal(page.data.priceDrawerDirty, true);
   assert.equal(puts.length, 0, '连报后仍未提交');
   assert.equal(toasts.at(-1).title, '已填入 2 样单价，核对后点「保存价格」');
+  // 未听清时提示原文并鼓励重说数字
+  speech = ['今天天气不错'];
+  page.toggleBatchVoicePrice();
+  page.toggleBatchVoicePrice();
+  await settle();
+  assert.match(toasts.at(-1).title, /今天天气不错/);
+
 
   await page.savePriceDrawer();
   assert.equal(puts.length, 1, '只有点保存价格才写草稿');
@@ -4021,13 +4057,6 @@ test('7.1-5 drawer voice fills local inputs only and still waits for save', asyn
   assert.deepEqual(saved.map(item => item.price), ['185', '9.8']);
   assert.equal(page.data.priceFlash[lineIds[0]], undefined, '保存后清掉高亮状态');
 
-  // 未听清时提示原文并鼓励重说数字
-  page.setData({ priceDrawerDirty: false });
-  speech = ['今天天气不错'];
-  page.toggleBatchVoicePrice();
-  page.toggleBatchVoicePrice();
-  await settle();
-  assert.match(toasts.at(-1).title, /今天天气不错/);
 
   page.onHide();
   assert.equal(page.data.drawerVoiceTarget, '');
@@ -4221,8 +4250,8 @@ test('7.1-5 keeps the cold-chain v2.0 baseline for drawer voice and swipe delete
   assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 *');
   for (const token of ['confirmClearDraft', 'deleteDraftLine', 'undoDeleteLine', 'toggleRowVoicePrice',
     'toggleBatchVoicePrice', 'onLineTouchStart', 'onLineTouchMove', 'onLineTouchEnd', 'swipedLineId',
-    '看着下面货品名，点底部语音条可一次报多行单价', '看着清单直接说单价', '连报单价', '说完填框',
-    '撤销', '点一下开始说', '点一下结束']) {
+    '语音连报', 'drawerVoicePhase', '正在填价', '保存并下一条',
+    '撤销', 'aria-label="语音输入"', 'aria-label="发送"']) {
     assert.ok(agentWxml.includes(token), `缺少 7.1-5 结构 ${token}`);
   }
   for (const token of ['.sheet-clear-btn', '.drawer-mic-btn', '.batch-voice-bar', '.swipe-row',
@@ -4242,7 +4271,7 @@ test('7.1 P0 saves only the fields changed inside the price drawer after another
   const { page, handle, setDraft } = setup(t, draft);
   global.wx.showToast = () => {};
   const working = structuredClone(draft);
-  working.customers[0].items[1].unit = '';
+  working.customers[0].items[1].unit = '袋';
   setDraft(working);
   let current = working;
   const puts = [];
@@ -4267,7 +4296,7 @@ test('7.1 P0 saves only the fields changed inside the price drawer after another
   assert.deepEqual(page.data.priceDrawerRows.map(row => [row.lineId, row.price]),
     [['line-a', '88'], ['line-b', '']]);
 
-  page.switchOrderSheetTab(tap({ tab: 'all' }));
+  page.openOrderSheet(tap({ tab: 'all' }));
   page.setData({ editingLineId: 'line-b', lineEdit: { quantity: '1', unit: '箱' } });
   await page.saveLineEdit();
   assert.equal(puts.length, 1);
@@ -4275,7 +4304,7 @@ test('7.1 P0 saves only the fields changed inside the price drawer after another
     [['line-a', '88', '箱']], '已补齐定价且抽屉没改过的虾丸自然移出待填价列表，水饺手输价保留');
   assert.equal(page.data.priceDrawerDirty, true);
 
-  page.switchOrderSheetTab(tap({ tab: 'pending' }));
+  page.openOrderSheet(tap({ tab: 'pending' }));
   await page.savePriceDrawer();
   assert.equal(puts.length, 2, '保存价格只提交一次');
   const savedItems = puts[1].customers[0].items;
@@ -4571,7 +4600,10 @@ test('7.1-fix-2 hardcodes the welcome copy without runtime greeting state', () =
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const agentWxml = read('pages/agent/index.wxml');
   const agentJs = read('pages/agent/index.js');
-  assert.ok(agentWxml.includes('嗨！老白，直接传截图，剩下交给我'));
+  assert.ok(agentWxml.includes('<text class="welcome-title">直接传截图，剩下交给我</text>'));
+  assert.equal(agentWxml.includes('嗨！老白'), false, '不得保留昵称问候前缀');
+  assert.equal(agentWxml.includes('发微信订单截图、直接说话或打字'), false, '不得保留旧灰字说明');
+  assert.equal(agentWxml.includes('直接说话报单'), false, '不得保留重复语音次按钮');
   assert.equal(agentWxml.includes('greetingName'), false);
   assert.equal(agentJs.includes('greetingName'), false);
   assert.equal(agentJs.includes('syncGreeting'), false);
@@ -4869,8 +4901,6 @@ test('7.1-fix-4B creates the customer before remembering a price from the single
   await page.login();
   page.openPriceEditSheet(tap({ line: 'line-new', customer: customer.id }));
   assert.equal(page.data.priceEditSheet.partyId, null);
-  assert.equal(page.data.priceEditSheet.createAndRemember, true, '7.4-3 有店名未建档熟客默认勾选先建为熟客并记住');
-  page.togglePriceModalCreateAndRemember();
   assert.equal(page.data.priceEditSheet.createAndRemember, false);
   page.togglePriceModalCreateAndRemember();
   assert.equal(page.data.priceEditSheet.createAndRemember, true);
@@ -5354,9 +5384,9 @@ test('7.1-polish-1 jumps between shops and keeps the new order-book frame in the
   page.jumpToSheetCustomer(tap({}));
   assert.equal(page.data.activeJumpCustomerId, 'shop-b', '空 customer 不改动定位');
 
-  page.switchOrderSheetTab(tap({ tab: 'pending' }));
+  page.openOrderSheet(tap({ tab: 'pending' }));
   assert.equal(page.data.activeJumpCustomerId, '');
-  page.switchOrderSheetTab(tap({ tab: 'all' }));
+  page.openOrderSheet(tap({ tab: 'all' }));
   page.jumpToSheetCustomer(tap({ customer: 'shop-a' }));
   page.closeOrderSheet();
   assert.equal(page.data.activeJumpCustomerId, '');
@@ -5400,7 +5430,7 @@ test('7.1-polish-2A centers the three buttons, adds keyboard spacing and hides t
     const end = agentWxss.indexOf('}', start);
     return agentWxss.slice(start, end);
   };
-  for (const selector of ['.price-guide-btn', '.price-edit-restore', '.quick-price-close']) {
+  for (const selector of ['.price-guide-btn', '.price-edit-restore']) {
     const block = rule(selector);
     assert.match(block, /display: flex;/, `${selector} 需 flex 垂直居中`);
     assert.match(block, /align-items: center;/, `${selector} 需垂直居中`);
@@ -5409,15 +5439,14 @@ test('7.1-polish-2A centers the three buttons, adds keyboard spacing and hides t
   assert.match(rule('.quick-price-bar'), /padding: 16rpx 16rpx 22rpx;/, '速填条预留键盘呼吸区');
   assert.match(rule('.dock-input'), /padding: 16rpx 8rpx;/);
 
-  assert.ok(agentWxml.includes("priceDrawerRows.length && !activePriceRow}}\" class=\"batch-voice-bar\""),
-    '速填条激活时收起连报语音条');
+  assert.ok(agentWxml.includes("priceDrawerRows.length && !activePriceRow && flow.phase === 'prices'}}\" class=\"batch-voice-bar\""),
+    '速填条收起时仅在第二步展示连报语音条');
   assert.match(agentWxml, /<input[^>]*class="drawer-price-input num quick-price-input"[^>]*cursor-spacing="32"/,
     '速填条价格输入框设置 cursor-spacing=32');
   for (const pattern of [
     /<input[^>]*class="price-edit-input num"[^>]*type="digit"[^>]*placeholder="输入单价（元）"[^>]*cursor-spacing="28"/,
     /<input[^>]*class="line-edit-input line-edit-qty-input num"[^>]*type="number"[^>]*placeholder="数量"[^>]*cursor-spacing="28"/,
-    /<input[^>]*class="drawer-field-input"[^>]*value="\{\{row\.inputUnit\}\}"[^>]*placeholder="单位（如 箱）"[^>]*cursor-spacing="28"/,
-    /<input[^>]*class="inline-customer-input"[^>]*value="\{\{inlineCustomerDrafts\[unnamed\.id\]\}\}"[^>]*placeholder="输入客户店名"[^>]*confirm-type="done"[^>]*cursor-spacing="28"/,
+    /<input[^>]*class="drawer-field-input"[^>]*value="\{\{index \? row\.inputSpecification : row\.inputUnit\}\}"[^>]*placeholder="[^"]*单位（如 箱）[^"]*"[^>]*cursor-spacing="28"/,
     /<input[^>]*class="drawer-price-input sheet-name-input"[^>]*cursor-spacing="28"/,
     /<input[^>]*class="gate-input num"[^>]*value="\{\{activationCode\}\}"[^>]*maxlength="40"[^>]*placeholder="输入开通码"[^>]*cursor-spacing="28"/,
   ]) {
@@ -5452,7 +5481,6 @@ test('7.1-polish-2A clears the price edit input, keeps the keyboard focus, and s
   await new Promise(resolve => setTimeout(resolve, 330));
   assert.equal(page.data.priceEditFocus, true, '300ms 后自动聚焦');
 
-  page.togglePriceModalCreateAndRemember();
   page.clearPriceEditInput();
   assert.equal(page.data.priceEditSheet.price, '');
   assert.equal(page.data.priceEditFocus, true, '一键清除后保持键盘焦点');
@@ -5501,7 +5529,7 @@ test('7.1-polish-2A clears one quick-fill row by field path and saves when the l
   page.selectPriceDrawerRow(tap({ line: 'line-a' }));
   page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'line-a' } }, detail: { value: '8.5' } });
   assert.equal(page.data.priceDrawerFilledCount, 1);
-  assert.equal(page.data.quickPriceActionLabel, '下一项', '还有其它未填行时保持「下一项」');
+  assert.equal(page.nextUnpriced(page.data.priceDrawerRows, 1, 0), 1, '下一项应落到第二行');
 
   const patches = [];
   const originalSetData = page.setData.bind(page);
@@ -5521,7 +5549,7 @@ test('7.1-polish-2A clears one quick-fill row by field path and saves when the l
   page.confirmAndNextPriceRow();
   assert.equal(page.data.activePriceLineId, 'line-b');
   page.editPriceDrawerPrice({ currentTarget: { dataset: { line: 'line-b' } }, detail: { value: '9.9' } });
-  assert.equal(page.data.quickPriceActionLabel, '完成并保存', '最后一项填完立即提示保存');
+  assert.equal(page.nextUnpriced(page.data.priceDrawerRows, 0, 1), -1, '已填完所有行，下一次键盘确认应保存');
   await page.confirmAndNextPriceRow();
   assert.equal(puts.length, 1, '最后一项直接触发 PUT 保存单价');
   assert.equal(puts[0].customers[0].items[0].price, '8.5');
@@ -5530,7 +5558,7 @@ test('7.1-polish-2A clears one quick-fill row by field path and saves when the l
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   assert.ok(wxml.includes('catchtap="clearQuickPriceInput"'));
   assert.ok(wxml.includes('bindblur="onQuickPriceBlur"'));
-  assert.ok(wxml.includes('{{quickPriceActionLabel}}'));
+  assert.ok(wxml.includes('bindtap="saveNextPrice">保存并下一条'));
   assert.ok(wxml.includes("保存已填价格（' + priceDrawerFilledCount + ' 项）"));
 });
 
@@ -5575,8 +5603,7 @@ test('7.1-polish-2A clears the delivery price, promotes the delivery buttons and
     '全部送达后开始下一趟升主色');
   assert.ok(agentWxml.includes("deliverySummary && deliverySummary.allDelivered ? 'card-btn-secondary' : 'card-btn-primary'}}\" bindtap=\"openDelivery\""),
     '空对话送货引导卡未全部送达时去送货单为主色');
-  assert.ok(agentWxml.includes('class="card-btn-primary" bindtap="openDelivery" disabled="{{busy}}">去送货单</button>'),
-    '对话流送货动作卡去送货单为主色');
+  assert.ok(agentWxml.includes('class="card-btn-secondary ir" bindtap="openDelivery"'), '出单回执直达送货单');
   assert.ok(agentWxml.includes('整理过程明细（共 {{turn.changes.length}} 条）'));
   assert.ok(agentWxml.includes('展开 ▾'));
   assert.ok(agentWxml.includes('收起 ▴'));
@@ -5711,16 +5738,13 @@ function wxssRule(wxss, selector) {
   return wxss.slice(start, wxss.indexOf('}', start));
 }
 
-test('7.1-r3-2 guards an explicit single-picture width and a zero-gap three-column grid', () => {
+test('7.1-r3-2 folds even a single photo and keeps a fixed three-column grid on expand', () => {
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const wxss = read('pages/agent/index.wxss');
   const wxml = read('pages/agent/index.wxml');
-  const single = wxssRule(wxss, '.pics-single');
-  assert.match(single, /width:\s*280rpx/, '单图气泡必须有固定宽度，不能塌成 0');
-  assert.equal(/width:\s*100%/.test(single), false, '单图不再依赖无文字父容器的 100% 宽');
-  const singlePic = wxssRule(wxss, '.pics-single .bubble-pic');
-  assert.match(singlePic, /width:\s*280rpx/);
-  assert.match(singlePic, /height:\s*280rpx/);
+  assert.ok(wxml.includes('wx:if="{{turn.pictureItems.length}}"'));
+  assert.ok(wxml.includes('wx:if="{{expandedPictureTurns[turn.id]}}" class="bubble-pics pics-grid"'));
+  assert.equal(wxml.includes('pics-single'), false, '单图也默认折起，避免挤走战报');
   assert.match(wxssRule(wxss, '.bubble-pic'), /box-sizing:\s*border-box/, '图片边框计入 3 列宽度');
   const grid = wxssRule(wxss, '.pics-grid');
   const gridPic = wxssRule(wxss, '.pics-grid .bubble-pic');
@@ -5919,9 +5943,9 @@ test('7.1-r3-3 marks due totals in red, keeps pending amber and splits source ta
   assert.match(wxssRule(wxss, '.sheet-shop-total'), /color:\s*var\(--danger\)/);
   assert.match(wxssRule(wxss, '.sheet-shop-total'), /font-size:\s*36rpx/);
   assert.match(wxssRule(wxss, '.sheet-shop-total.pending-price'), /color:\s*var\(--warning\)/);
-  assert.ok(wxml.includes('<view wx:if="{{!confirmed && canClearTrip}}" class="trip-clear-bar">'),
-    '清除本趟移出顶部白卡，改为白卡下方独立轻条且空白态隐藏');
-  assert.match(wxssRule(wxss, '.trip-clear-btn'), /background:\s*transparent/, '清除本趟轻条采用无红底框样式防误触');
+  assert.ok(wxml.includes("orderSheetTab === 'all' && canClearTrip"), '仅在订单本全览允许清除本趟');
+  assert.equal((wxml.match(/bindtap="confirmClearDraft"/g) || []).length, 1);
+  assert.ok(wxml.indexOf('bindtap="confirmClearDraft"') > wxml.indexOf('order-sheet-mask'));
 
   const history = wxssRule(wxss, '.price-tag-history');
   assert.match(history, /background:\s*#EFF6FF/, '熟客价标签用浅靛蓝底');
@@ -6080,7 +6104,7 @@ test('7.3-2 renders sourceTextExcerpt in unnamed customer card, customer modal, 
   assert.equal(page.data.draftSummary.unnamedCustomers[1].sourceTextExcerpt, excerpt);
 
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
-  assert.ok(wxml.includes('原文：{{unnamed.sourceTextExcerpt}}'));
+  assert.ok(wxml.includes('bindtap="openCustomerSheet"'));
   assert.ok(wxml.includes('原文：{{customerSheetRender.sourceTextExcerpt}}'));
 });
 
@@ -6658,7 +6682,7 @@ test('7.3-5 static guard verifies global clear styles in app.wxss, 5 wide price 
 
   // 全站高频输入框清除按钮绑定齐备
   const agentWxml = read('pages/agent/index.wxml');
-  for (const handler of ['clearComposerText', 'clearInlineCustomerName', 'clearSheetCustomerName',
+  for (const handler of ['clearComposerText', 'clearSheetCustomerName',
     'clearLineField', 'clearPriceDrawerField', 'clearActivationCode']) {
     assert.ok(agentWxml.includes(`catchtap="${handler}"`), `agent/index.wxml 缺少清除绑定 ${handler}`);
   }
@@ -6705,9 +6729,8 @@ test('7.3-5 agent clear handlers clear fields cleanly, keep focus, and block whe
   assert.equal(page.data.activationCode, '');
   assert.equal(page.data.error, '');
 
-  // 3. 补店名（行内 & 弹窗）、改货品弹窗、待填价单位/规格、改单价/速填条 busy 拦截
+  // 3. 补店名（弹窗）、改货品弹窗、待填价单位/规格、改单价/速填条 busy 拦截
   const rich = order();
-  rich.customers[0].customer = '';
   rich.customers[0].items[0].price = null;
   rich.customers[0].items[0].unit = '箱';
   rich.customers[0].items[0].specification = '1kg';
@@ -6715,16 +6738,6 @@ test('7.3-5 agent clear handlers clear fields cleanly, keep focus, and block whe
   const lineId = rich.customers[0].items[0].id;
   setDraft(rich);
   await page.reload();
-
-  // 对话内补店名
-  page.editInlineCustomerName({ ...tap({ customer: customerId }), detail: { value: '临时店名' } });
-  assert.equal(page.data.inlineCustomerDrafts[customerId], '临时店名');
-  page.setData({ busy: true });
-  page.clearInlineCustomerName(tap({ customer: customerId }));
-  assert.equal(page.data.inlineCustomerDrafts[customerId], '临时店名', 'busy 态不清除行内补店名');
-  page.setData({ busy: false });
-  page.clearInlineCustomerName(tap({ customer: customerId }));
-  assert.equal(page.data.inlineCustomerDrafts[customerId], '');
 
   // 补店名弹窗：清零保持聚焦且不关弹窗
   page.openCustomerSheet(tap({ customer: customerId }));
@@ -7278,13 +7291,17 @@ test('7.4-3 defaults price edit remember checkboxes to true, skips noop catalog 
   assert.equal(page.data.priceEditSheet, null);
   assert.equal(toasts.at(-1).title, '单价未变化');
 
-  // 2. 待填价速填条对有店名未建档客户默认勾选建档记住，两行同店仅建档并关联一次，随后写入两项熟客价
+  // 未建档客户逐行主动选择后才建档，同店只关联一次。
   page.openPriceDrawer(tap({ line: 'l-p1' }));
   page.selectPriceDrawerRow(tap({ line: 'l-p1' }));
+  assert.equal(page.data.activePriceRow.rememberRegular, false);
+  page.toggleQuickPriceRemember();
   assert.equal(page.data.activePriceRow.rememberRegular, true);
   assert.equal(page.data.activePriceRow.partyId, null);
   page.editPriceDrawerPrice({ ...tap({ line: 'l-p1' }), detail: { value: '168' } });
   page.selectPriceDrawerRow(tap({ line: 'l-p2' }));
+  assert.equal(page.data.activePriceRow.rememberRegular, false);
+  page.toggleQuickPriceRemember();
   assert.equal(page.data.activePriceRow.rememberRegular, true);
   page.editPriceDrawerPrice({ ...tap({ line: 'l-p2' }), detail: { value: '22' } });
   await page.savePriceDrawer();
@@ -7333,7 +7350,7 @@ test('7.4-4 removes user-visible draft and receipt-book jargon across courier pa
 
   const distAgentWxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   const distProfileWxml = fs.readFileSync(require.resolve('../code/dist/pages/profile/index.wxml'), 'utf8');
-  for (const token of ['订单本 ›', '打开订单本', '已汇总进顶部「订单本」 ›', '去订单本定位 ›']) {
+  for (const token of ['订单本 ›', '打开订单本', '本趟订单本 ›', '本趟订单 · 已整理']) {
     assert.ok(distAgentWxml.includes(token), `助手页缺少统一术语：${token}`);
   }
   assert.ok(distProfileWxml.includes('打开表单手动改订单'), '「我的」页应急入口应使用「打开表单手动改订单」');
@@ -7508,6 +7525,7 @@ test('7.4-fix R1-P1 refuses to blindly pick first duplicate same-name party on c
 
   // 1a. 存在 2 个同名熟客时，改单价弹窗绝不盲选第一条，展示手动关联提示
   page.openPriceEditSheet(tap({ line: 'l-edit', customer: 'c-dup' }));
+  page.togglePriceModalCreateAndRemember();
   page.editPriceModalInput({ detail: { value: '175' } });
   await page.savePriceEditSheet();
   assert.deepEqual(choiceCalls, [], '存在多个同名熟客时改单价弹窗不得盲绑第一条');
@@ -7518,6 +7536,7 @@ test('7.4-fix R1-P1 refuses to blindly pick first duplicate same-name party on c
   // 1b. 存在 2 个同名熟客时，待填价速填条同样不盲选第一条，保持未绑定并提示手动关联
   page.openPriceDrawer(tap({ line: 'l-pending' }));
   page.selectPriceDrawerRow(tap({ line: 'l-pending' }));
+  if (!page.data.activePriceRow.rememberRegular) page.toggleQuickPriceRemember();
   page.editPriceDrawerPrice({ ...tap({ line: 'l-pending' }), detail: { value: '168' } });
   await page.savePriceDrawer();
   assert.deepEqual(choiceCalls, [], '存在多个同名熟客时速填条不得盲绑第一条');
@@ -7528,6 +7547,7 @@ test('7.4-fix R1-P1 refuses to blindly pick first duplicate same-name party on c
   // 2. 仅有 1 个同名熟客时，改单价弹窗与速填条均正常自动绑定
   serverCustomers = [{ id: 'p-hw-only', name: '宏伟' }];
   page.openPriceEditSheet(tap({ line: 'l-edit', customer: 'c-dup' }));
+  page.togglePriceModalCreateAndRemember();
   page.editPriceModalInput({ detail: { value: '172' } });
   await page.savePriceEditSheet();
   assert.equal(choiceCalls.length, 1);
@@ -7541,6 +7561,7 @@ test('7.4-fix R1-P1 refuses to blindly pick first duplicate same-name party on c
   await page.onShow();
   page.openPriceDrawer(tap({ line: 'l-pending' }));
   page.selectPriceDrawerRow(tap({ line: 'l-pending' }));
+  if (!page.data.activePriceRow.rememberRegular) page.toggleQuickPriceRemember();
   page.editPriceDrawerPrice({ ...tap({ line: 'l-pending' }), detail: { value: '166' } });
   await page.savePriceDrawer();
   assert.equal(choiceCalls.length, 2);
@@ -7771,10 +7792,11 @@ test('7.4-fix-3 renders structured roundReceipt header and per-store list with l
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   const wxss = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxss'), 'utf8');
   const wxssNoComments = wxss.replace(/\/\*[\s\S]*?\*\//g, '');
-  assert.ok(wxml.includes('class="round-receipt"'));
+  assert.ok(wxml.includes('class="receipt-row"'));
   assert.ok(wxml.includes('本轮共整理 {{turn.roundReceipt.customerCount}} 家'));
-  assert.ok(wxml.includes('class="receipt-source-pill num"'));
+  assert.ok(wxml.includes('class="muted num">{{turn.roundReceipt.sourceHeader}}'));
   assert.ok(wxml.includes('class="receipt-fail-pill num"'));
+  assert.equal((wxml.match(/bindtap="toggleTurnReceipt"/g) || []).length, 1, '新旧回执共用单一分店展开入口');
   assert.ok(wxml.includes('class="receipt-unnamed-badge">待补店名</text>'));
   assert.ok(wxml.includes('class="receipt-meta num">{{shop.metaText}}</text>'));
   assert.ok(wxss.includes('.receipt-shop-name') && wxss.includes('overflow-wrap: anywhere;'));
@@ -8148,8 +8170,9 @@ test('G8-A lock: orderSheet stacks with lineEditSheet and customerSheet without 
   await page.onShow();
   await page.login();
 
-  // openOrderSheetToLine 同时打开 orderSheet 与 lineEditSheet
-  page.openOrderSheetToLine(tap({ line: lineId, tab: 'all' }));
+  // 从全览点明细，订单本与行编辑弹层同时打开
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openLineEditor(tap({ line: lineId }));
   assert.equal(page.data.orderSheetOpen, true);
   assert.equal(page.data.orderSheetMounted, true);
   assert.equal(page.data.lineEditSheet?.lineId, lineId);
@@ -8174,7 +8197,6 @@ test('G8-A lock: orderSheet stacks with lineEditSheet and customerSheet without 
 test('G8-A lock: onHide, clear, onUnload, reload mode/trip change, and clearCurrentTrip leave zero dangling timers', async t => {
   const timers = installFakeTimers(t);
   const draft = order();
-  draft.customers[0].partyId = undefined;
   draft.customers[0].items.push({
     ...draft.customers[0].items[0],
     id: 'line-pending',
@@ -8445,7 +8467,7 @@ test('G8-A invariant: orderSheet open/tab-switch/close collapses attached top sh
   timers.tick(320);
   page.openPriceEditSheet(tap({ line: pricedLineId }));
   assert.equal(page.timers().has('priceEditFocus'), true);
-  page.switchOrderSheetTab(tap({ tab: 'pending' }));
+  page.openOrderSheet(tap({ tab: 'pending' }));
   assert.equal(page.data.orderSheetTab, 'pending');
   assert.equal(page.data.priceEditSheet, null);
   assert.equal(page.data.priceEditSheetRender, null);
@@ -8859,4 +8881,3414 @@ test('Agent undo ignores non-undoable states without opening modal or sending re
 
   assert.equal(modals.length, 0, '非可撤回态不得弹窗');
   assert.equal(requests.length, reqCountBefore, '非可撤回态不得发任何请求或埋点');
+});
+
+test('P0: current queue routes through the order book, rejects stale taps and previews without confirming', async t => {
+  const initial = order();
+  const { page, setDraft, setConfirmed, handle, requests } = setup(t, initial);
+  const edited = structuredClone(initial);
+  const item = edited.customers[0].items[0];
+  Object.assign(item, { quantity: '', unit: '', price: null });
+  setDraft(edited);
+  const action = () => {
+    const { draftId, revision, primary } = page.data.draftSummary.queue;
+    return tap({ draftId, revision, action: primary.action });
+  };
+  handle(req => {
+    if (req.path !== '/trips/preview') return false;
+    req.ok({ preview: { ...previewTrip(edited, true), previewId: 'only-preview', draftId: edited.id,
+      revision: edited.revision, choices: [null] } });
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.turns.length, 0);
+  const first = action();
+  await page.openOrderSheet(first);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.orderSheetStep, 'list');
+  assert.deepEqual(page.data.priceDrawerRows.map(r => r.lineId), [item.id]);
+  page.closeOrderSheet();
+
+  Object.assign(item, { quantity: '1', unit: '袋' });
+  edited.revision++;
+  await page.onShow();
+  await page.openOrderSheet(first);
+  assert.equal(page.data.orderSheetOpen, false);
+  await page.openOrderSheet(action());
+  assert.equal(page.data.draftSummary.queue.primary.stage, 2);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.priceDrawerRows[0].price, '');
+  page.editPriceDrawerPrice({ ...tap({ line: item.id }), detail: { value: '9.50' } });
+  await page.openOrderSheet(action());
+  assert.equal(page.data.priceDrawerRows[0].price, '9.50');
+  assert.equal(page.data.priceDrawerDirty, true);
+  page.closeOrderSheet();
+
+  item.price = '8.25';
+  edited.revision++;
+  await page.onShow();
+  const preview = action();
+  const data = preview.currentTarget.dataset;
+  for (const stale of [{ draftId: 'previous' }, { revision: edited.revision - 1 }, { action: 'openPending' }]) {
+    await page.openOrderSheet(tap({ ...data, ...stale }));
+  }
+  assert.equal(requests.some(r => r.path === '/trips/preview'), false);
+  await page.openOrderSheet(preview);
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(page.data.sheetPreview.id, 'only-preview');
+  assert.equal(page.data.sheetPreview.displayTotal, '¥8.25');
+  setConfirmed(true, 'only-preview');
+  await page.onShow();
+  assert.equal(page.data.draftSummary, null);
+  await page.openOrderSheet(preview);
+  assert.equal(page.data.orderSheetOpen, false);
+  assert.equal(requests.filter(r => r.path === '/trips/preview').length, 1);
+  assert.equal(requests.some(r => r.path === '/trips/confirm'), false);
+});
+
+function sixStoreDraft() {
+  const counts = [5, 3, 3, 2];
+  let seq = 0;
+  const items = counts.map((count, shopIndex) => Array.from({ length: count }, (_, lineIndex) => ({
+    id: `six-l${++seq}`, product: `货品${seq}`, brand: '', specification: '', unit: '箱', quantity: '2',
+    price: shopIndex === 0 && lineIndex >= 2 ? '64' : null,
+    catalogStatus: shopIndex === 0 && lineIndex < 2 ? 'ambiguous' : null,
+    priceSource: null, priceHint: null,
+  })));
+  const customers = counts.map((count, index) => ({
+    id: `six-s${index + 1}`, customer: `门店${index + 1}`,
+    ...(index === 0 ? { partyId: undefined } : { partyId: null }),
+    items: items[index],
+  }));
+  return {
+    draft: { id: 'trip-six', revision: 3, customers },
+    receipt: {
+      customerCount: 4, sourceHeader: '图 6 张', failedImageCount: 0,
+      items: customers.map((customer, index) => ({
+        customerId: customer.id, customer: customer.customer, unnamed: false,
+        sourceText: `图${index + 1}`, added: counts[index],
+      })),
+    },
+  };
+}
+
+function sixMemory(request, draft) {
+  return request.ok({
+    draftId: draft.id, revision: draft.revision, confirmed: false,
+    customers: [], mentions: [{ draftCustomerId: 'six-s1', resolution: { status: 'ambiguous',
+      candidates: [{ customerId: 'p-six-a', canonicalName: '门店1东街' }, { customerId: 'p-six-b', canonicalName: '门店1河西' }] } }],
+    prices: [], catalogPrices: [],
+    catalogChoices: ['six-l1', 'six-l2'].map(lineId => ({
+      draftCustomerId: 'six-s1', lineId, status: 'ambiguous', priceHint: '选规格',
+      candidates: [{ productId: 'p-duck', variantId: `v-${lineId}`, product: '货品', brand: '甲牌',
+        specification: '500g', unit: '箱', priceCents: 7000, status: 'active' }],
+    })),
+  });
+}
+
+test('P0-1: six-photo report keeps one primary action, folds pictures/receipt/process and resets expansions', async t => {
+  const { draft, receipt } = sixStoreDraft();
+  const { page, event, handle, setTurns, setDraft, setConfirmed } = setup(t, draft);
+  const oldTurn = {
+    id: 'turn-old', text: '上一轮', materialIds: ['old-m'], revision: 1, status: 'completed',
+    events: [
+      event('change', { lines: ['新增 1 样'] }),
+      event('end', { status: 'completed', text: '上一轮记好了', revision: 2, roundReceipt: {
+        customerCount: 1, sourceHeader: '图 1 张', failedImageCount: 1,
+        items: [{ customerId: 'old-shop', customer: '旧店', unnamed: false, sourceText: '图1', added: 1 }],
+      } }),
+    ],
+  };
+  const latestTurn = {
+    id: 'turn-six', text: '六张截图', materialIds: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'], revision: 0, status: 'completed',
+    events: [
+      event('change', { lines: ['图 1 新增 2 样', '图 2 新增 3 样', '图 3 新增 3 样', '图 4 新增 1 样', '图 5 新增 2 样', '图 6 新增 2 样'] }),
+      event('end', { status: 'completed', text: '本轮整理完成', revision: draft.revision, elapsedMs: 9000, roundReceipt: receipt }),
+    ],
+  };
+  setTurns([oldTurn, latestTurn]);
+  handle(request => request.path === '/agent/memory' ? sixMemory(request, draft) : false);
+  await page.onShow();
+  await page.login();
+
+  const before = page.data.draftSummary.queue;
+  assert.equal(before.failedImageCount, 1, '六张新图不消除旧回合的未知漏图');
+  assert.equal(before.blockerCount, 4);
+  const oldImage = before.blockers[0];
+  assert.deepEqual([oldImage.kind, oldImage.turnId, oldImage.materialId], ['image', oldTurn.id, '']);
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  let modal;
+  global.wx.showModal = spec => { modal = spec; };
+  page.reviewPending(tap({ key: oldImage.key }));
+  modal.success({ confirm: false });
+  assert.equal(page.data.draftSummary.queue.failedImageCount, 1);
+  page.reviewPending(tap({ key: oldImage.key }));
+  modal.success({ confirm: true });
+  await page.reload();
+  const q = page.data.draftSummary.queue;
+  assert.deepEqual(q.round, { turnId: 'turn-six', imageCount: 6, customerCount: 4, lineCount: 13 });
+  assert.deepEqual([q.customerCount, q.lineCount, q.knownTotalCents, q.knownTotalLabel], [4, 13, 38400, '¥384.00']);
+  assert.deepEqual(q.blockers.map(item => item.kind), ['customer', 'variant', 'variant']);
+  assert.equal(q.blockerCount, 3);
+  assert.equal(q.blockerText, '1 家待确认客户 · 2 样待选款');
+  assert.equal(q.priceCount, 10);
+  assert.deepEqual(q.primary, { stage: 1, action: 'openPending', tab: 'pending', label: '开始处理（3 项）' });
+  assert.equal(q.failedImageCount, 0);
+  const summary = page.data.draftSummary;
+  assert.equal(summary.reportTurnId, 'turn-six');
+  assert.equal(summary.reportTitle, '已读 6 张图 · 4 家 13 样');
+  assert.equal(summary.reportAmount, '已算 ¥384.00');
+  assert.equal(summary.stageText, '1 家待确认客户 · 2 样待选款');
+  assert.equal(summary.nextStageText, '填单价 · 处理后重算');
+  assert.equal(summary.pendingTabCount, 3);
+  assert.equal(page.data.turns[0].roundReceipt.failedImageCount, 1, '旧轮保留自己的回执与失败数');
+  assert.equal(page.data.turns[0].id === summary.reportTurnId, false, '旧轮不得套用当前动作');
+  assert.equal(page.data.turns[1].id, summary.reportTurnId);
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const entries = wxml.match(/data-draft-id="\{\{draftSummary\.queue\.draftId\}\}"/g) ?? [];
+  assert.equal(entries.length, 2, '战报与订单本全览共用主动作，顶栏只进全览');
+  const firstEntry = wxml.indexOf('data-draft-id="{{draftSummary.queue.draftId}}"');
+  const secondEntry = wxml.indexOf('data-draft-id="{{draftSummary.queue.draftId}}"', firstEntry + 1);
+  for (const at of [firstEntry, secondEntry]) {
+    const block = wxml.slice(at, at + 260);
+    assert.ok(block.includes('data-revision="{{draftSummary.queue.revision}}"'));
+    assert.ok(block.includes('data-action="{{draftSummary.queue.primary.action}}"'));
+    assert.ok(block.includes('bindtap="openOrderSheet"'));
+  }
+  const battleAt = wxml.indexOf('turn.id === draftSummary.reportTurnId');
+  assert.ok(battleAt > 0);
+  assert.ok(wxml.indexOf('data-draft-id="{{draftSummary.queue.draftId}}"', battleAt) === firstEntry,
+    '当前轮战报挂主动作，旧轮无独立动作');
+  assert.ok(wxml.includes('{{turn.pictureItems.length}} 张订单截图'));
+  assert.ok(wxml.includes('wx:if="{{turn.pictureItems.length}}"'));
+  assert.ok(wxml.includes('expandedPictureTurns[turn.id]'));
+  assert.ok(wxml.includes('expandedReceiptTurns[turn.id]'));
+  assert.ok(wxml.includes('bindtap="toggleTurnPictures"'));
+  assert.ok(wxml.includes('bindtap="toggleTurnReceipt"'));
+  assert.ok(wxml.includes('本轮共整理 {{turn.roundReceipt.customerCount}} 家'));
+
+  assert.equal(page.data.expandedPictureTurns['turn-six'], undefined, '多图默认收起');
+  assert.equal(page.data.expandedReceiptTurns['turn-six'], undefined, '分店回执默认收起');
+  assert.equal(page.data.expandedChangeTurns['turn-six'], undefined, '整理过程默认收起');
+  page.toggleTurnPictures(tap({ turn: 'turn-six' }));
+  assert.equal(page.data.expandedPictureTurns['turn-six'], true);
+  page.toggleTurnPictures(tap({ turn: 'turn-six' }));
+  assert.equal(page.data.expandedPictureTurns['turn-six'], false);
+  page.toggleTurnReceipt(tap({ turn: 'turn-six' }));
+  assert.equal(page.data.expandedReceiptTurns['turn-six'], true);
+  page.toggleTurnChanges(tap({ turn: 'turn-six' }));
+  assert.equal(page.data.expandedChangeTurns['turn-six'], true);
+
+  setConfirmed(true, 'pre-x');
+  await page.onShow();
+  assert.deepEqual(page.data.expandedPictureTurns, {}, '切送货态重置图片展开');
+  assert.deepEqual(page.data.expandedReceiptTurns, {}, '切送货态重置回执展开');
+  assert.deepEqual(page.data.expandedChangeTurns, {}, '切送货态重置过程展开');
+  assert.equal(page.data.draftSummary, null);
+
+  setConfirmed(false, null);
+  setDraft({ id: 'trip-next', revision: 0, customers: [{ id: 'next-c', customer: '', items: [] }] });
+  setTurns([]);
+  await page.onShow();
+  assert.deepEqual(page.data.expandedPictureTurns, {}, '换趟重置展开态');
+  await page.onShow();
+  page.toggleTurnPictures(tap({ turn: 'turn-six' }));
+  page.clear();
+  assert.deepEqual(page.data.expandedPictureTurns, {}, '清除会话清空自适应展开态');
+});
+
+test('P0-1: failed photos stay visible, can preview/resend and survive same-trip delivery switch', async t => {
+  const { draft, receipt } = sixStoreDraft();
+  const failedReceipt = { ...receipt, failedImageCount: 2 };
+  const { page, event, handle, setTurns, setConfirmed } = setup(t, draft);
+  const oldTurn = {
+    id: 'turn-six-old', text: '旧轮', materialIds: [], revision: 1, status: 'completed',
+    events: [event('end', { status: 'completed', text: '旧轮回执', revision: 2, roundReceipt: {
+      customerCount: 1, sourceHeader: '图 1 张', failedImageCount: 1,
+      items: [{ customerId: 'old', customer: '旧店', unnamed: false, sourceText: '图1', added: 1 }],
+    } })],
+  };
+  const latestTurn = {
+    id: 'turn-six', text: '混合漏图', materialIds: ['m1', 'm2', 'm3', 'm4', 'm5', 'm6'], revision: 0, status: 'completed',
+    events: [
+      event('step', { id: 'image-0', state: 'done' }),
+      event('step', { id: 'image-5', state: 'failed' }),
+      event('change', { lines: ['图 1 新增 2 样', '图 2 新增 3 样'] }),
+      event('end', { status: 'completed', text: '仍有漏图', revision: draft.revision, roundReceipt: failedReceipt }),
+    ],
+  };
+  setTurns([oldTurn, latestTurn]);
+  const downloads = [];
+  const previews = [];
+  Object.assign(global.wx, {
+    downloadFile: request => {
+      const id = /materials\/([^/]+)\/content/.exec(request.url)?.[1] ?? 'x';
+      downloads.push(id);
+      setTimeout(() => request.success({ statusCode: 200, tempFilePath: `/tmp/${id}.jpg` }), 1);
+    },
+    previewImage: spec => previews.push(spec),
+  });
+  handle(request => {
+    if (request.path !== '/agent/memory') return false;
+    request.ok({ draftId: draft.id, revision: draft.revision, confirmed: false,
+      customers: [], mentions: [], prices: [], catalogChoices: [] });
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+
+  const q = page.data.draftSummary.queue;
+  assert.equal(q.failedImageCount, 3, '原回合一张未知图、本回合一张已知一张未知');
+  assert.deepEqual(page.data.draftSummary.pendingItems.filter(item => item.kind === 'image')
+    .map(item => item.materialId), ['m6', '', '']);
+  assert.equal(page.data.turns[0].roundReceipt.failedImageCount, 1, '历史回执保留自己的失败数');
+  assert.equal(page.data.turns[1].roundReceipt.failedImageCount, 2);
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const metaAt = wxml.indexOf('class="battle-meta"');
+  const failAt = wxml.indexOf('draftSummary.queue.failedImageCount > 0', metaAt);
+  const toggleAt = wxml.indexOf('bindtap="toggleTurnReceipt"', metaAt);
+  assert.ok(metaAt > 0 && failAt > metaAt && failAt < toggleAt, '漏图数位于折叠分支之外');
+  assert.ok(wxml.includes("item.kind === 'image' && item.materialId"));
+
+  await until(() => page.data.materialThumbs['m6']);
+  await page.previewThumb(tap({ group: '', id: 'm6' }));
+  assert.equal(previews.at(-1).current, '/tmp/m6.jpg', '待办区点原图打开漏图');
+  assert.equal(page.data.draftSummary.lineCount, 13, '漏图不清掉已成功行');
+
+  page.setData({ readyImages: [{ id: 'm-ready', name: '重发.png' }],
+    materialThumbs: { ...page.data.materialThumbs, 'm-ready': '/tmp/m-ready.jpg' } });
+  page.attachReady(tap({ id: 'm-ready' }));
+  assert.ok(page.data.attachments.some(item => item.id === 'm-ready'), '底部附上原图后留给人工发送');
+  assert.deepEqual(page.data.readyImages, []);
+  assert.equal(page.data.draftSummary.lineCount, 13);
+
+  page.toggleTurnPictures(tap({ turn: 'turn-six' }));
+  const thumbs = { ...page.data.materialThumbs };
+  setConfirmed(true, 'pre-mix');
+  await page.onShow();
+  assert.deepEqual(page.data.materialThumbs, thumbs, '同趟切送货保留已下载缩略图');
+  assert.deepEqual(page.data.expandedPictureTurns, {});
+});
+
+test('P0-2/P0-3: one focused question area with two shared action entries', () => {
+  const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
+  const wxml = read('pages/agent/index.wxml');
+  const wxss = read('pages/agent/index.wxss');
+  const count = (source, token) => source.split(token).length - 1;
+  assert.equal(count(wxml, '<template is="focus-task"'), 1, '唯一待办区只挂载一次');
+  assert.equal(count(wxml, 'is="pending-conflicts"'), 1);
+  assert.equal(count(wxml, 'is="customer-choices"'), 1);
+  assert.equal(count(wxml, 'is="catalog-choices"'), 1);
+  assert.equal(wxml.includes('todoChecklist'), false);
+  assert.equal(wxml.includes('class="focus-card todo-card"'), false);
+  assert.equal(wxml.includes('inline-customer'), false);
+  assert.equal(wxml.includes('只看待填价'), false);
+  assert.equal(wxml.includes('order-sheet-tabs'), false);
+  assert.ok(wxml.includes('sheet-pending-entry'));
+  assert.ok(wxss.includes('.todo-tag'));
+  assert.ok(wxss.includes('.flow-progress'));
+  assert.ok(wxss.includes('.unnamed-thumb'));
+  assert.ok(wxss.includes('.focus-card'));
+  assert.equal(wxss.includes('.todo-card'), false);
+  assert.equal(wxss.includes('.inline-customer'), false);
+  const conversationStart = wxml.indexOf('class="conversation"');
+  const sheetStart = wxml.indexOf('order-sheet-mask');
+  const chatRegion = wxml.slice(conversationStart, sheetStart);
+  assert.equal(count(chatRegion, '<template is="focus-task"'), 0, '欢迎与聊天不再重复待办卡');
+  assert.equal(count(chatRegion, 'data-draft-id="{{draftSummary.queue.draftId}}"'), 1, '聊天里只有当前轮战报挂主按钮');
+  const pendingScroll = wxml.indexOf('orderSheetScrollTop}}" scroll-into-view="{{priceDrawerFocusId}}"');
+  assert.ok(pendingScroll > sheetStart);
+  assert.ok(wxml.slice(pendingScroll, pendingScroll + 700).includes('<template is="focus-task"'));
+  assert.ok(wxml.includes('question:pendingQuestions[0],item:draftSummary.currentItem,conflict:draftSummary.pendingConflicts[0]'));
+  assert.ok(wxml.includes('draftSummary.queue.primary.stage !== 3'), '第三步全览仅保留底部预览按钮');
+  assert.ok(wxml.includes('draftSummary.queue.primary.label'));
+  assert.ok(wxml.includes("draftSummary.queue.blockerCount"));
+  assert.ok(wxml.includes("draftSummary.pendingCount"));
+  assert.ok(wxml.includes('name="focus-task"'));
+});
+
+test('P0-3: naming, choosing, variant, conflict and unit fixes all work from the single pending area', async t => {
+  const base = { brand: '', specification: '', priceSource: null, catalogStatus: null, priceHint: null };
+  let current = {
+    id: 'trip-pend', revision: 1,
+    customers: [
+      { id: 'c-name', customer: '', partyId: null, sourceMaterialIds: ['m-src'], sourceTextExcerpt: '酸菜5件、鱼卷2袋',
+        items: [{ ...base, id: 'l-name', product: '酸菜', quantity: '5', unit: '件', price: '10' }] },
+      { id: 'c-choice', customer: '老白餐饮', partyId: undefined,
+        items: [{ ...base, id: 'l-choice', product: '水饺', quantity: '2', unit: '箱', price: '10' }] },
+      { id: 'c-cat', customer: '丽湾', partyId: 'p-li',
+        items: [{ ...base, id: 'l-cat', product: '鸭血', quantity: '2', unit: '盒', price: null, catalogStatus: 'ambiguous' }] },
+      { id: 'c-conf', customer: '金润', partyId: 'p-jin',
+        items: [{ ...base, id: 'l-conf', product: '鱼饼', quantity: '1', unit: '袋', price: '5' }],
+        pendingConflicts: [{ id: 'cf-1', lineId: 'l-conf', product: '鱼饼', brand: '', specification: '',
+          unit: '袋', quantity: '3', existingQuantity: '1', existingUnit: '袋' }] },
+      { id: 'c-unit', customer: '称重店', partyId: 'p-unit',
+        items: [{ ...base, id: 'l-unit', product: '开花肠', quantity: '2', unit: '', price: null, catalogStatus: 'unit_mismatch' }] },
+    ],
+  };
+  const { page, requests, handle, setDraft } = setup(t, order());
+  setDraft(current);
+  const puts = [];
+  const choicePosts = [];
+  const catalogPosts = [];
+  const conflictPosts = [];
+  const update = next => { current = next; setDraft(current); };
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      const state = current.customers;
+      const choice = state.find(customer => customer.id === 'c-choice');
+      const cat = state.find(customer => customer.id === 'c-cat');
+      request.ok({
+        draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [{ id: 'p-src', name: '强记面馆' }, { id: 'p-choice', name: '老白餐饮' }],
+        mentions: choice.partyId === undefined ? [{ draftCustomerId: 'c-choice', resolution: { status: 'ambiguous',
+          candidates: [{ customerId: 'p-choice', canonicalName: '老白餐饮' }] } }] : [],
+        prices: [], catalogPrices: [],
+        catalogChoices: cat.items[0].catalogStatus === 'ambiguous' ? [{ draftCustomerId: 'c-cat', lineId: 'l-cat',
+          status: 'ambiguous', priceHint: '多款可选', candidates: [{ productId: 'p-duck', variantId: 'v-l-cat',
+            product: '鸭血', brand: '甲牌', specification: '300g', unit: '盒', priceCents: 700, status: 'active' }] }] : [],
+      });
+      return true;
+    }
+    if (request.method === 'PUT' && request.path === `/drafts/${current.id}`) {
+      puts.push(request.data);
+      const customers = request.data.customers.map(customer => ({
+        ...customer,
+        items: customer.items.map(item => item.id === 'l-unit' && item.unit.trim()
+          ? { ...item, catalogStatus: null } : item),
+      }));
+      update({ ...current, revision: current.revision + 1, customers });
+      request.ok({ draft: current });
+      return true;
+    }
+    if (request.path === '/agent/customer-choice') {
+      choicePosts.push(request.data);
+      const next = structuredClone(current);
+      next.revision += 1;
+      const shop = next.customers.find(customer => customer.id === request.data.draftCustomerId);
+      if (request.data.choice === 'new') shop.partyId = null;
+      else { shop.partyId = request.data.customerId; shop.customer = request.data.customerId === 'p-choice' ? '老白餐饮' : shop.customer; }
+      update(next);
+      request.ok({ revision: current.revision, remembered: null });
+      return true;
+    }
+    if (request.path === '/agent/catalog-choice') {
+      catalogPosts.push(request.data);
+      const next = structuredClone(current);
+      next.revision += 1;
+      const line = next.customers.flatMap(customer => customer.items).find(item => item.id === request.data.lineId);
+      Object.assign(line, { price: '7.00', priceSource: 'catalog', catalogStatus: null });
+      update(next);
+      request.ok({ revision: current.revision, item: line,
+        priceUpdates: [{ draftCustomerId: 'c-cat', lineId: line.id, product: '鸭血', beforePrice: null,
+          beforeSource: null, price: '7.00', priceSource: 'catalog', text: '鸭血：待补价 → 库内价 ¥7.00' }] });
+      return true;
+    }
+    if (request.path === `/drafts/${current.id}/conflicts/cf-1/resolve`) {
+      conflictPosts.push(request.data);
+      const next = structuredClone(current);
+      next.revision += 1;
+      const customer = next.customers.find(entry => entry.id === 'c-conf');
+      customer.items[0].quantity = '3';
+      delete customer.pendingConflicts;
+      update(next);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+
+  const action = () => {
+    const q = page.data.draftSummary.queue;
+    return tap({ draftId: q.draftId, revision: q.revision, action: q.primary.action });
+  };
+  assert.equal(page.data.draftSummary.queue.blockerCount, 5);
+  assert.deepEqual(page.data.draftSummary.pendingItems.map(item => item.kind), ['measure']);
+  assert.equal(page.data.draftSummary.pendingItems[0].lineId, 'l-unit');
+  page.openOrderSheet(action());
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.orderSheetMounted, true);
+
+  page.openCustomerSheet(tap({ customer: 'c-name' }));
+  assert.deepEqual(page.data.customerSheet.materialIds, ['m-src']);
+  assert.match(page.data.customerSheet.sourceTextExcerpt, /酸菜5件/);
+  assert.equal(page.data.customerSheet.itemsSummary, '酸菜 5件 共 1 样');
+  assert.ok(page.data.quickCustomers.some(customer => customer.name === '强记面馆'));
+  assert.ok(page.data.memoryNames.includes('老白餐饮'));
+  page.editSheetCustomerName({ detail: { value: '新发商店' } });
+  await page.saveCustomerSheet();
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].customers.find(customer => customer.id === 'c-name').customer, '新发商店');
+  assert.equal(page.data.draftSummary.unnamedCustomers.length, 0);
+  assert.equal(page.data.orderSheetOpen, true, '保存店名后停留在唯一待办区');
+
+  await page.newCustomer(tap({ customer: 'c-choice' }));
+  assert.equal(choicePosts.length, 1);
+  assert.equal(choicePosts[0].choice, 'new');
+  assert.equal(page.data.choices.length, 0);
+
+  await page.chooseCatalogVariant(tap({ line: 'l-cat', variant: 'v-l-cat' }));
+  assert.equal(catalogPosts.length, 1);
+  assert.equal(page.data.catalogChoices.length, 0);
+  assert.deepEqual(page.data.priceDrawerRows.map(row => row.lineId), ['l-unit']);
+
+  await page.resolvePendingConflict(tap({ id: 'cf-1', action: 'replace' }));
+  assert.equal(conflictPosts.length, 1);
+  assert.equal(page.data.draftSummary.pendingConflicts.length, 0);
+  assert.equal(page.data.draftSummary.customers.find(customer => customer.id === 'c-conf').lines[0].quantity, '3');
+
+  page.openLineEditor(tap({ line: 'l-unit' }));
+  assert.equal(page.data.lineEditSheet.lineId, 'l-unit');
+  page.pickCommonUnit(tap({ unit: '袋' }));
+  await page.saveLineEdit();
+  assert.equal(puts.length, 2);
+  assert.equal(puts[1].customers.find(customer => customer.id === 'c-unit').items[0].unit, '袋');
+  assert.equal(page.data.draftSummary.queue.blockerCount, 0);
+  assert.equal(page.data.draftSummary.queue.priceCount, 1);
+  assert.equal(page.data.draftSummary.hasMeasure, false);
+  assert.deepEqual(page.data.draftSummary.pendingItems, []);
+  assert.deepEqual(page.data.draftSummary.queue.primary,
+    { stage: 2, action: 'openPrices', tab: 'pending', label: '填单价（1 样）' });
+  assert.ok(requests.some(request => request.path === '/agent/catalog-choice'));
+});
+
+test('P0-3: empty draft with failed memory still keeps the reload path from the top entry', async t => {
+  const blank = emptyTrip(() => 'trip-empty');
+  const { page, requests, handle, setDraft } = setup(t, order());
+  setDraft(blank);
+  let fail = true;
+  handle(request => {
+    if (request.path !== '/agent/memory') return false;
+    if (fail) request.fail();
+    else request.ok({ draftId: blank.id, revision: blank.revision, confirmed: false,
+      customers: [{ id: 'p-1', name: '强记面馆' }], mentions: [], prices: [], catalogChoices: [] });
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.memoryFailed, true);
+  assert.ok(page.data.draftSummary);
+  assert.equal(page.data.draftSummary.hasLines, false);
+  assert.equal(page.data.draftSummary.queue.primary, null);
+  assert.equal(page.data.draftSummary.pendingTabCount, 0);
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.indexOf('memoryFailed && !choices.length') > wxml.indexOf('order-sheet-mask'), '空订单从全览重试');
+  assert.ok(wxml.includes('memoryFailed && !choices.length'));
+  assert.ok(wxml.includes('bindtap="reloadMemory"'));
+  assert.ok(wxml.includes('本趟还没记货'));
+  assert.ok(wxml.includes('!priceDrawerRows.length && !(draftSummary && draftSummary.queue.blockerCount)'));
+
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  fail = false;
+  await page.reloadMemory();
+  assert.equal(page.data.memoryFailed, false);
+  assert.equal(requests.filter(request => request.path === '/agent/memory').length, 2);
+  assert.equal(page.data.error, '');
+});
+
+test('P0-3: async reload removes handled items 10 -> 8 while unmatched suggestions stay 10', async t => {
+  const draft = order();
+  const base = { ...draft.customers[0].items[0], brand: '', specification: '', catalogStatus: null, priceHint: null };
+  draft.customers[0].items = Array.from({ length: 10 }, (_, index) => ({
+    ...base, id: `p-${index + 1}`, product: `货品${index + 1}`, quantity: '2', unit: '箱', price: null }));
+  let current = draft;
+  const { page, requests, handle, setDraft } = setup(t, draft);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      request.ok({ draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [], mentions: [],
+        prices: [{ draftCustomerId: current.customers[0].id, lineId: 'missing-line', status: 'exact_match',
+          unitPriceCents: 500, issuedAt: '2026-12-01T00:00:00.000Z' }],
+        catalogPrices: [], catalogChoices: [] });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.draftSummary.queue.priceCount, 10);
+  assert.equal(page.data.draftSummary.pendingTabCount, 10);
+  assert.equal(page.data.adoptableCount, 1, '候选价只作参考，不自动改用草稿');
+  assert.deepEqual(page.data.draftSummary.queue.primary,
+    { stage: 2, action: 'openPrices', tab: 'pending', label: '填单价（10 样）' });
+  const staleAction = (() => {
+    const q = page.data.draftSummary.queue;
+    return tap({ draftId: q.draftId, revision: q.revision, action: q.primary.action });
+  })();
+  await page.reload();
+  assert.equal(page.data.draftSummary.queue.priceCount, 10, '未匹配未写入草稿时仍为 10 样待填价');
+
+  const next = structuredClone(current);
+  next.revision += 1;
+  next.customers[0].items[0].price = '10';
+  next.customers[0].items[1].price = '12';
+  current = next;
+  setDraft(current);
+  await page.reload();
+  const q = page.data.draftSummary.queue;
+  assert.equal(q.priceCount, 8, '异步重载后已办价行消失');
+  assert.equal(page.data.draftSummary.pendingTabCount, 8);
+  assert.deepEqual(q.prices.map(row => row.lineId).slice(0, 2), ['p-3', 'p-4']);
+  assert.deepEqual(q.primary, { stage: 2, action: 'openPrices', tab: 'pending', label: '填单价（8 样）' });
+
+  const before = requests.length;
+  await page.openOrderSheet(staleAction);
+  assert.equal(requests.length, before, '旧版本入口点击零写入');
+  assert.equal(page.data.orderSheetOpen, false);
+  await page.openOrderSheet(tap({ draftId: q.draftId, revision: q.revision, action: q.primary.action }));
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.priceDrawerRows.length, 8);
+
+  const oldVersion = { ...tap({ draftId: q.draftId, revision: q.revision - 1, action: q.primary.action }) };
+  page.editPriceDrawerPrice({ ...tap({ line: 'p-3' }), detail: { value: '9' } });
+  const dirtyState = page.data.priceDrawerRows.find(row => row.lineId === 'p-3').price;
+  const countBefore = requests.length;
+  await page.openOrderSheet(oldVersion);
+  assert.equal(requests.length, countBefore);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.priceDrawerRows.find(row => row.lineId === 'p-3').price, dirtyState);
+});
+
+test('P0-2: one line short of quantity and unit shows one measure question, then price, then preview only', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  const line = customer.items[0];
+  Object.assign(line, { quantity: '', unit: '', price: null });
+  let current = draft;
+  const { page, requests, handle, setDraft, setTurns } = setup(t, order());
+  setDraft(draft);
+  setTurns([]);
+  const puts = [];
+  const previews = [];
+  handle(request => {
+    if (request.method === 'PUT' && request.path === `/drafts/${current.id}`) {
+      puts.push(request.data);
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    if (request.path === '/trips/preview') {
+      previews.push(request.data);
+      request.ok({ preview: { ...previewTrip(current, true), previewId: 'pre-three', draftId: current.id,
+        revision: current.revision, choices: [null] } });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+
+  let q = page.data.draftSummary.queue;
+  assert.deepEqual(q.blockers.map(item => item.kind), ['measure']);
+  assert.equal(q.blockerCount, 1);
+  assert.equal(q.blockerText, '1 样核对数量与单位');
+  assert.equal(q.priceCount, 1);
+  assert.equal(q.primary.label, '开始处理（1 项）');
+  assert.equal(page.data.draftSummary.pendingTabCount, 1);
+  assert.equal(page.data.draftSummary.hasMeasure, true);
+  assert.equal(page.data.draftSummary.hasMissingUnit, true);
+  assert.equal(page.data.draftSummary.nextStageText, '填单价 · 处理后重算');
+  assert.equal(page.data.draftSummary.pendingItems.length, 1);
+  assert.equal(page.data.draftSummary.pendingItems[0].kind, 'measure');
+  assert.equal(page.data.draftSummary.pendingItems[0].lineId, line.id);
+
+  const action = () => {
+    const queue = page.data.draftSummary.queue;
+    return tap({ draftId: queue.draftId, revision: queue.revision, action: queue.primary.action });
+  };
+  page.openOrderSheet(action());
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.activePriceRow, null, '结构题优先，不自动聚焦价格行');
+
+  page.openLineEditor(tap({ line: line.id }));
+  page.editLineField({ ...tap({ field: 'quantity' }), detail: { value: '2' } });
+  page.pickCommonUnit(tap({ unit: '袋' }));
+  await page.saveLineEdit();
+  assert.equal(puts.length, 1);
+  const saved = puts[0].customers[0].items[0];
+  assert.deepEqual([saved.quantity, saved.unit], ['2', '袋']);
+  q = page.data.draftSummary.queue;
+  assert.equal(q.blockerCount, 0);
+  assert.equal(q.priceCount, 1);
+  assert.equal(page.data.draftSummary.hasMeasure, false);
+  assert.equal(page.data.draftSummary.nextStageText, '');
+  assert.equal(page.data.draftSummary.pendingTabCount, 1);
+  assert.deepEqual(page.data.draftSummary.pendingItems, []);
+  assert.deepEqual(q.primary, { stage: 2, action: 'openPrices', tab: 'pending', label: '填单价（1 样）' });
+
+  page.selectPriceDrawerRow(tap({ line: line.id }));
+  page.editPriceDrawerPrice({ ...tap({ line: line.id }), detail: { value: '18' } });
+  await page.savePriceDrawer();
+  q = page.data.draftSummary.queue;
+  assert.equal(q.blockerCount, 0);
+  assert.equal(q.priceCount, 0);
+  assert.equal(page.data.draftSummary.pendingTabCount, 0);
+  assert.deepEqual(q.primary, { stage: 3, action: 'previewInSheet', tab: 'pending', label: '预览出单' });
+
+  page.openOrderSheet(action());
+  await settle();
+  assert.equal(previews.length, 1, '主按钮只请求一次预览');
+  assert.deepEqual([previews[0].draftId, previews[0].revision], [current.id, current.revision]);
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(page.data.sheetPreview.id, 'pre-three');
+  assert.equal(page.data.sheetPreview.displayTotal, '¥36.00');
+  assert.equal(requests.some(request => request.path === '/trips/confirm'), false, '预览绝不自动确认');
+});
+
+test('P0-2: re-entry keeps dirty prices and undo bar while stale or wrong actions write nothing', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  const base = { ...customer.items[0], brand: '', specification: '', priceSource: null, catalogStatus: null, priceHint: null };
+  customer.items = [
+    { ...base, id: 'line-a', product: '水饺', quantity: '2', unit: '箱', price: null },
+    { ...base, id: 'line-b', product: '烧卖', quantity: '1', unit: '箱', price: '5' },
+  ];
+  let current = draft;
+  const { page, requests, handle, setDraft } = setup(t, order());
+  setDraft(draft);
+  const puts = [];
+  handle(request => {
+    if (request.method === 'PUT' && request.path === `/drafts/${current.id}`) {
+      puts.push(request.data);
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  const action = () => {
+    const queue = page.data.draftSummary.queue;
+    return tap({ draftId: queue.draftId, revision: queue.revision, action: queue.primary.action });
+  };
+  page.openOrderSheet(action());
+  assert.equal(page.data.orderSheetTab, 'pending');
+  page.editPriceDrawerPrice({ ...tap({ line: 'line-a' }), detail: { value: '9' } });
+  assert.equal(page.data.priceDrawerDirty, true);
+
+  await page.deleteDraftLine(tap({ customer: customer.id, line: 'line-b' }));
+  assert.equal(page.data.undoDeleteBar.lineId, 'line-b');
+  assert.equal(page.data.priceDrawerRows.find(row => row.lineId === 'line-a').price, '9');
+
+  const countBefore = requests.length;
+  const scrollBefore = page.data.orderSheetScrollTop;
+  const frozen = {
+    draftId: action().currentTarget.dataset.draftId,
+    revision: action().currentTarget.dataset.revision,
+    action: action().currentTarget.dataset.action,
+  };
+  await page.openOrderSheet(tap(frozen));
+  assert.equal(requests.length, countBefore, '订单本内重入不触发网络写入');
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.priceDrawerDirty, true);
+  assert.equal(page.data.priceDrawerRows.find(row => row.lineId === 'line-a').price, '9');
+  assert.equal(page.data.undoDeleteBar.lineId, 'line-b');
+  assert.notEqual(page.data.orderSheetScrollTop, scrollBefore, '重入露出顶部');
+
+  const wroteBefore = puts.length;
+  const currentQueue = page.data.draftSummary.queue;
+  for (const stale of [
+    { draftId: 'previous-trip', revision: currentQueue.revision, action: currentQueue.primary.action },
+    { draftId: currentQueue.draftId, revision: currentQueue.revision - 1, action: currentQueue.primary.action },
+    { draftId: currentQueue.draftId, revision: currentQueue.revision, action: 'openPending' },
+  ]) {
+    const reqBefore = requests.length;
+    await page.openOrderSheet(tap({ ...stale }));
+    assert.equal(requests.length, reqBefore);
+    assert.equal(puts.length, wroteBefore, '旧趟旧版本旧动作零写入');
+    assert.equal(page.data.priceDrawerRows.find(row => row.lineId === 'line-a').price, '9');
+    assert.equal(page.data.undoDeleteBar.lineId, 'line-b');
+  }
+});
+
+test('P0-1: text changes get a report while undone, failed, running, preview and delivery turns never fake one', async t => {
+  const draft = order();
+  const { page, event, setTurns, handle } = setup(t, draft);
+  const receipt = { customerCount: 1, sourceHeader: '图 1 张', failedImageCount: 0,
+    items: [{ customerId: draft.customers[0].id, customer: '老王', unnamed: false, sourceText: '图1', added: 1 }] };
+  const receiptTurn = {
+    id: 'turn-receipt', text: '老王两箱水饺', materialIds: ['m1'], revision: draft.revision, status: 'completed',
+    events: [event('change', { lines: ['新增 1 样'] }),
+      event('end', { status: 'completed', text: '整理好了', revision: draft.revision, roundReceipt: receipt })],
+  };
+  setTurns([receiptTurn]);
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.draftSummary.reportTurnId, 'turn-receipt');
+  assert.match(page.data.draftSummary.reportTitle, /^已读 1 张图 · 1 家 1 样$/);
+
+  const sentence = {
+    id: 'turn-sentence', text: '改成三箱', materialIds: [], revision: draft.revision, status: 'completed',
+    events: [event('change', { lines: ['老王 水饺 2 → 3 箱'] }),
+      event('end', { status: 'completed', text: '已更新老王的水饺数量。', revision: draft.revision })],
+  };
+  setTurns([sentence]);
+  await page.onShow();
+  assert.equal(page.data.draftSummary.reportTurnId, sentence.id);
+  assert.equal(page.data.draftSummary.reportTitle, '1 家 1 样');
+  assert.equal(page.data.turns[0].summaryText, '已更新老王的水饺数量。');
+  assert.equal(page.data.turns[0].roundReceipt, null);
+
+  const undone = { ...receiptTurn, id: 'turn-undone',
+    events: [...receiptTurn.events, event('undo', { revision: draft.revision + 1 })] };
+  const failed = { id: 'turn-failed', text: '生成送货单', materialIds: [], revision: draft.revision, status: 'failed',
+    events: [event('end', { status: 'failed', text: '处理失败。草稿没有变化。', revision: draft.revision })] };
+  const running = { id: 'turn-running', text: '老王两箱水饺', materialIds: [], revision: draft.revision, status: 'running',
+    events: [event('plan', { steps: [{ id: 'intent', text: '看懂你的意思' }] })] };
+  const previewTurn = { id: 'turn-preview', text: '生成送货单', materialIds: [], revision: draft.revision, status: 'completed',
+    events: [event('preview', { preview: { ...previewTrip(draft, true), previewId: 'pre-x', draftId: draft.id,
+      revision: draft.revision, choices: [null] } }),
+      event('end', { status: 'completed', text: '请确认', revision: draft.revision })] };
+  const deliveryTurn = { id: 'turn-delivery', text: '老王只收一箱', materialIds: [], revision: draft.revision, status: 'completed',
+    events: [event('delivery_proposal', { tripId: 'trip-d', sheetId: 'sheet-d', customer: '老王', version: 1,
+      statusRevision: 0, totalCents: 8200, canComplete: true, pendingPriceNames: [], edits: [] }),
+      event('end', { status: 'completed', text: '请核对送货卡', revision: draft.revision })] };
+  for (const turn of [undone, failed, running, previewTurn, deliveryTurn]) {
+    setTurns([turn]);
+    await page.onShow();
+    assert.equal(page.data.draftSummary.reportTurnId, '', `${turn.id} 不得伪造战报`);
+    assert.equal(page.data.draftSummary.reportTitle, '');
+  }
+  setTurns([failed]);
+  await page.onShow();
+  assert.equal(page.data.turns[0].canRetry, true);
+  page.retry(tap({ id: 'turn-failed' }));
+  assert.equal(page.data.text, '生成送货单');
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('wx:if="{{confirmed}}"'));
+  assert.ok(wxml.includes('pendingQuestions'));
+  assert.ok(wxml.includes('question.canAnswer && question.options.length'));
+  assert.equal(wxml.includes('turn.canAnswer && question.options.length'), true, '送货核对流保留原追问选项');
+  assert.equal(page.data.draftSummary.reportTurnId, '');
+});
+
+test('P0-1/P0-2: structural questions coexist with original follow-ups and stale options are not actionable', async t => {
+  const draft = order();
+  Object.assign(draft.customers[0].items[0], { unit: '', price: '10' });
+  const { page, requests, event, handle, setDraft, setTurns } = setup(t, order());
+  setDraft(draft);
+  const turn = {
+    id: 'turn-ask', text: '老王开花肠', materialIds: [], revision: draft.revision, status: 'completed',
+    events: [
+      event('questions', { questions: [{ customer: '老王', text: '开花肠是改成 2 袋，还是加上 2 袋？', options: ['改成 2 袋', '加上 2 袋'] }] }),
+      event('end', { status: 'completed', text: '请确认', revision: draft.revision }),
+    ],
+  };
+  setTurns([turn]);
+  await page.onShow();
+  await page.login();
+  assert.deepEqual(page.data.draftSummary.queue.blockers.map(item => item.kind), ['question', 'measure']);
+  assert.equal(page.data.draftSummary.queue.blockerCount, 2, '独立追问先于会改变草稿版本的结构题');
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  assert.equal(page.data.flow.task.kind, 'question');
+  assert.equal(page.data.pendingQuestions.length, 1, '与原追问并存时仍保留追问与选项');
+  assert.deepEqual(page.data.pendingQuestions[0].options, ['改成 2 袋', '加上 2 袋']);
+  assert.equal(page.data.pendingQuestions[0].turnId, 'turn-ask');
+  assert.equal(page.data.pendingQuestions[0].canAnswer, true);
+
+  const next = { ...draft, revision: draft.revision + 1 };
+  setDraft(next);
+  await page.onShow();
+  assert.deepEqual(page.data.draftSummary.queue.blockers.map(item => item.kind), ['question', 'measure']);
+  assert.equal(page.data.pendingQuestions[0].canAnswer, false, '过期题只可人工核对');
+  const before = requests.length;
+  assert.equal(page.answer(tap({ option: '改成 2 袋', turn: 'turn-ask' })), undefined);
+  assert.equal(requests.length, before, '过期题点击零写入');
+});
+
+test('P0-2: preview blockers switch to the pending area and keep preview explicit without confirming', async t => {
+  const draft = order();
+  draft.customers[0].pendingConflicts = [{
+    id: 'cf-preview', lineId: draft.customers[0].items[0].id, product: '水饺', brand: '', specification: '',
+    unit: '箱', quantity: '3', existingQuantity: '2', existingUnit: '箱',
+  }];
+  const { page, requests, handle, setDraft } = setup(t, order());
+  setDraft(draft);
+  let current = draft;
+  const previews = [];
+  handle(request => {
+    if (request.path === `/drafts/${current.id}/conflicts/cf-preview/resolve`) {
+      const next = structuredClone(current);
+      next.revision += 1;
+      next.customers[0].items[0].quantity = '3';
+      delete next.customers[0].pendingConflicts;
+      current = next;
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    if (request.path === '/trips/preview') {
+      previews.push(request.data);
+      request.ok({ preview: { ...previewTrip(current, true), previewId: 'pre-ok', draftId: current.id,
+        revision: current.revision, choices: [null] } });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'all' }));
+  const scrollBefore = page.data.orderSheetScrollTop;
+  await page.previewInSheet();
+  assert.equal(page.data.orderSheetTab, 'pending', '预览阻断先切到唯一待办区');
+  assert.notEqual(page.data.orderSheetScrollTop, scrollBefore);
+  assert.match(page.data.priceDrawerError, /图片数量冲突未确认/);
+  assert.equal(page.data.priceDrawerError.includes('上方'), false);
+  assert.equal(previews.length, 0);
+
+  await page.resolvePendingConflict(tap({ id: 'cf-preview', action: 'replace' }));
+  assert.equal(page.data.draftSummary.pendingConflicts.length, 0);
+  await page.previewInSheet();
+  assert.equal(previews.length, 1);
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(page.data.sheetPreview.id, 'pre-ok');
+  assert.equal(requests.some(request => request.path === '/trips/confirm'), false);
+  const source = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.js'), 'utf8');
+  assert.equal(source.includes('请先在上方'), false);
+});
+
+test('P0-2: preview with a missing price remains explicit for store supplement and never confirms', async t => {
+  const draft = order();
+  const base = { ...draft.customers[0].items[0], brand: '', specification: '', priceSource: null,
+    catalogStatus: null, priceHint: null };
+  draft.customers[0].items[0].price = null;
+  draft.customers[0].items.push({ ...base, id: 'line-paid', product: '鸭血', quantity: '1', unit: '盒', price: '30' });
+  const { page, requests, handle } = setup(t, draft);
+  handle(request => {
+    if (request.path !== '/trips/preview') return false;
+    request.ok({ preview: { ...previewTrip(draft, true), previewId: 'pre-store', draftId: draft.id,
+      revision: draft.revision, choices: [null] } });
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'all' }));
+  await page.previewInSheet();
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(page.data.sheetPreview.pendingPrices, 1);
+  assert.equal(page.data.sheetPreview.customers[0].pendingPrices, 1);
+  assert.equal(page.data.sheetPreview.displayTotal, '¥30.00');
+  assert.equal(requests.some(request => request.path === '/trips/confirm'), false);
+  assert.equal(page.data.confirmed, false);
+});
+
+test('P0-3: customer sheet keeps typed name after a failed save and closes only after real success', async t => {
+  const draft = order();
+  Object.assign(draft.customers[0], { customer: '', partyId: undefined });
+  const customerId = draft.customers[0].id;
+  let current = draft;
+  let fail = true;
+  const puts = [];
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(draft);
+  handle(request => {
+    if (request.method !== 'PUT' || request.path !== `/drafts/${current.id}`) return false;
+    puts.push(request.data);
+    if (fail) {
+      fail = false;
+      request.ok({ error: 'server_error', message: '服务暂时不可用，请重试' }, 500);
+      return true;
+    }
+    current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+    setDraft(current);
+    request.ok({ draft: current });
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  page.openCustomerSheet(tap({ customer: customerId }));
+  page.editSheetCustomerName({ detail: { value: '新发商店' } });
+  await page.saveCustomerSheet();
+  assert.equal(puts.length, 1);
+  assert.ok(page.data.customerSheet, '保存失败保留补店名弹层');
+  assert.equal(page.data.customerSheet.value, '新发商店');
+  assert.equal(page.data.inlineCustomerDrafts[customerId], '新发商店');
+  assert.match(page.data.error, /服务暂时不可用/);
+  assert.equal(page.data.draftSummary.unnamedCustomers.length, 1);
+
+  await page.saveCustomerSheet();
+  assert.equal(puts.length, 2);
+  assert.equal(page.data.customerSheet, null);
+  assert.equal(page.data.draftSummary.unnamedCustomers.length, 0);
+  assert.equal(page.data.error, '');
+});
+
+test('P0-3: notHim refreshes and opens the pending choice area directly', async t => {
+  const draft = order();
+  Object.assign(draft.customers[0], { customer: '王记餐饮', partyId: 'p-1' });
+  const customerId = draft.customers[0].id;
+  let current = draft;
+  const { page, event, handle, setDraft, setTurns } = setup(t, order());
+  setDraft(draft);
+  const turn = {
+    id: 'turn-link', text: '老王两箱水饺', materialIds: [], revision: draft.revision, status: 'completed',
+    events: [
+      event('change', { lines: ['老王 → 王记餐饮'] }),
+      event('customer_links', { links: [{ draftCustomerId: customerId, spoken: '老王', customerId: 'p-1',
+        canonicalName: '王记餐饮', matchedBy: 'alias', merged: false }] }),
+      event('end', { status: 'completed', text: '已记上', revision: draft.revision }),
+    ],
+  };
+  setTurns([turn]);
+  handle(request => {
+    if (request.path === '/agent/memory') {
+      const partyId = current.customers[0].partyId;
+      request.ok({ draftId: current.id, revision: current.revision, confirmed: false,
+        customers: [], prices: [], catalogPrices: [],
+        mentions: partyId === undefined ? [{ draftCustomerId: customerId,
+          resolution: { status: 'candidate_only', candidates: [{ customerId: 'p-2', canonicalName: '王记餐饮新店' }] } }] : [],
+        catalogChoices: [] });
+      return true;
+    }
+    if (request.path === '/agent/customer-choice') {
+      assert.equal(request.data.choice, 'unlink');
+      current = { ...current, revision: current.revision + 1,
+        customers: current.customers.map(customer => customer.id === customerId ? { ...customer, partyId: undefined } : customer) };
+      setDraft(current);
+      request.ok({ revision: current.revision, remembered: null });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.turns[0].links.length, 1);
+  await page.notHim(tap({ turn: turn.id, customer: customerId }));
+  assert.equal(page.data.turns[0].links.length, 0);
+  assert.equal(page.data.choices.length, 1);
+  assert.equal(page.data.orderSheetOpen, true, '解绑刷新后直达选店');
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.scrollTo, 'latest');
+});
+
+test('P0-1/P0-2: manual edits keep source photos and refresh totals, and tab switches never preview', async t => {
+  const draft = order();
+  draft.revision = 1;
+  const edited = structuredClone(draft);
+  edited.revision = 2;
+  edited.customers[0].items[0].price = '90';
+  const { page, event, requests, setTurns, setDraft } = setup(t, draft);
+  setTurns([{
+    id: 'turn-manual', text: '老王两箱水饺', materialIds: ['m1'], revision: 0, status: 'completed',
+    events: [
+      event('change', { lines: ['新增 1 样'] }),
+      event('end', { status: 'completed', text: '整理好了', revision: 1, roundReceipt: {
+        customerCount: 1, sourceHeader: '图 1 张', failedImageCount: 0,
+        items: [{ customerId: draft.customers[0].id, customer: '老王', unnamed: false, sourceText: '图1', added: 1 }],
+      } }),
+    ],
+  }]);
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.draftSummary.reportTitle, '已读 1 张图 · 1 家 1 样');
+  assert.equal(page.data.draftSummary.reportAmount, '已算 ¥164.00');
+
+  setDraft(edited);
+  await page.onShow();
+  assert.equal(page.data.draftSummary.queue.round, null, '手改后本轮快照失效');
+  assert.equal(page.data.draftSummary.reportTurnId, 'turn-manual');
+  assert.equal(page.data.draftSummary.reportTitle, '已读 1 张图 · 1 家 1 样');
+  assert.equal(page.data.draftSummary.reportAmount, '已算 ¥180.00');
+  assert.deepEqual(page.data.draftSummary.queue.primary,
+    { stage: 3, action: 'previewInSheet', tab: 'pending', label: '预览出单' });
+
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(page.data.orderSheetTab, 'all');
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(page.data.orderSheetTab, 'all');
+  assert.equal(page.data.orderSheetStep, 'list');
+  assert.equal(requests.some(request => request.path === '/trips/preview'), false, '普通页签切换不触发预览');
+  assert.equal(requests.some(request => request.path === '/trips/confirm'), false);
+});
+
+test('P0 #3: manual price save expires the receipt action but preserves count-only misses until a trip reset', async t => {
+  const draft = order();
+  const { page, event, requests, handle, setDraft, setTurns } = setup(t, draft);
+  const customer = draft.customers[0], item = customer.items[0];
+  const source = { id: 'old', text: '', materialIds: [], revision: 0, status: 'completed',
+    events: [event('end', { revision: draft.revision, status: 'completed', text: '整理好了', roundReceipt: {
+      customerCount: 1, sourceHeader: '图 2 张', failedImageCount: 1,
+      items: [{ customerId: customer.id, customer: customer.customer, added: 1 }],
+    } })] };
+  setTurns([source]);
+  handle(req => {
+    if (req.path === '/agent/customer-price') {
+      const edited = structuredClone(draft);
+      edited.revision++;
+      edited.customers[0].items[0].price = '90';
+      setDraft(edited);
+      req.ok({ revision: edited.revision });
+    } else if (req.path === `/drafts/${draft.id}/clear`) {
+      setDraft(emptyTrip(() => 'next'));
+      setTurns([]);
+      req.ok({});
+    } else return false;
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  const before = page.data.draftSummary.queue;
+  page.openOrderSheet(tap({ tab: 'all' }));
+  page.openPriceEditSheet(tap({ line: item.id, customer: customer.id }));
+  page.editPriceModalInput({ detail: { value: '90' } });
+  await page.savePriceEditSheet();
+  assert.equal(requests.find(req => req.path === '/agent/customer-price').data.unitPriceCents, 9000);
+  const { queue, pendingItems, reportTurnId, stageText } = page.data.draftSummary;
+  assert.equal(queue.revision, before.revision + 1);
+  assert.equal(queue.round, null);
+  assert.equal(reportTurnId, source.id);
+  assert.deepEqual([queue.failedImageCount, queue.primary.stage, queue.priceCount], [1, 1, 0]);
+  assert.match(stageText, /1 张未识别/);
+  assert.equal(pendingItems[0].materialId, '');
+  assert.match(pendingItems[0].detail, /重传|重发/);
+  await page.openOrderSheet(tap({ draftId: draft.id, revision: before.revision, action: before.primary.action }));
+  assert.equal(page.data.orderSheetTab, 'all', '旧入口不可重开待办');
+  await page.clearCurrentTrip();
+  assert.equal(page.data.draftSummary.queue.draftId, 'next');
+  assert.equal(page.data.draftSummary.queue.primary, null);
+  assert.deepEqual(page.data.draftSummary.pendingItems, []);
+  assert.deepEqual(page.data.pendingQuestions, []);
+  assert.equal(requests.some(req => req.path.startsWith('/trips/')), false);
+});
+
+test('P0 #4: attaching the failed material and polling its successful retry opens the two missing prices', async t => {
+  const draft = order();
+  draft.customers[0].items[0].price = null;
+  const { page, event, requests, handle, setDraft, setTurns } = setup(t, draft);
+  const reminder = { customer: '', options: [], text: '第 2 张图暂未识别成功，已保留在底部缩略图，可点选后重发。' };
+  const first = { id: 'photos', text: '', materialIds: ['ok', 'retry'], revision: 0, status: 'completed',
+    events: [event('step', { id: 'image-0', state: 'done' }), event('step', { id: 'image-1', state: 'failed' }),
+      event('questions', { questions: [reminder] }),
+      event('end', { status: 'completed', revision: 1, text: '一张未识别', roundReceipt: { customerCount: 1,
+        sourceHeader: '图 2 张', failedImageCount: 1, items: [{ customerId: draft.customers[0].id, added: 1 }] } })] };
+  const second = { id: 'resent', text: '', materialIds: ['retry'], revision: 1, status: 'completed',
+    events: [event('step', { id: 'image-0', state: 'done' }), event('questions', { questions: [reminder] }),
+      event('end', { status: 'completed', text: '订单本已更新。', revision: 2 })] };
+  setTurns([first]);
+  let success = false;
+  handle(req => {
+    if (req.path === '/materials') {
+      req.ok({ materials: [{ id: 'retry', draftId: draft.id, name: '第二张', status: 'ready', organized: success }] });
+    } else if (req.path === '/agent/turns') req.ok({ turnId: second.id }, 202);
+    else if (req.path === '/agent/turns/resent/events') {
+      success = true;
+      const next = structuredClone(draft);
+      next.revision = 2;
+      next.customers[0].items.push({ ...next.customers[0].items[0], id: 'another', product: '鱼饼' });
+      setDraft(next);
+      setTurns([first, second]);
+      req.ok({ status: second.status, events: second.events });
+    } else return false;
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  await until(() => page.data.readyImages.length === 1);
+  const failed = page.data.draftSummary.pendingItems[0];
+  assert.equal(failed.materialId, 'retry');
+  page.attachReady(tap({ id: failed.materialId }));
+  await page.send();
+  assert.deepEqual(requests.find(req => req.path === '/agent/turns').data.materialIds, ['retry']);
+  assert.equal(page.data.draftSummary.queue.failedImageCount, 1, '提交尚未完成，不能提前销账');
+  await page.poll();
+  const q = page.data.draftSummary.queue;
+  assert.deepEqual([q.failedImageCount, q.blockerCount, q.priceCount, q.primary.stage], [0, 0, 2, 2]);
+  assert.deepEqual(page.data.turns[1].questions, []);
+  assert.deepEqual(page.data.pendingQuestions, []);
+  assert.deepEqual(page.data.readyImages, []);
+  assert.equal(page.data.turns[0].roundReceipt.failedImageCount, 1);
+  page.openOrderSheet(tap({ action: q.primary.action, draftId: q.draftId, revision: q.revision }));
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.deepEqual(page.data.priceDrawerRows.map(row => row.lineId), [draft.customers[0].items[0].id, 'another']);
+  assert.equal(requests.some(req => req.path.startsWith('/trips/')), false);
+});
+
+test('P0 #5: a real image conflict has one action path while a separate customer-name choice still submits', async t => {
+  const draft = order();
+  const { page, event, requests, handle, setDraft, setTurns } = setup(t, order());
+  const shop = draft.customers[0], item = shop.items[0];
+  Object.assign(item, { product: '鱼饼', quantity: '1', unit: '袋' });
+  shop.pendingConflicts = [{ id: 'cf', lineId: item.id, product: item.product, brand: '', specification: '',
+    existingQuantity: '1', existingUnit: '袋', quantity: '3', unit: '袋' }];
+  const conflict = { customer: shop.customer, text: '「老王 · 鱼饼」订单本里已有 1 袋，新图是 3 袋，要怎么处理？',
+    options: ['改成 3 袋', '加上 3 袋', '保留原明细'] };
+  const choice = { customer: '', text: '请确认客户名称，是南街店还是北街店？', options: ['南街店', '北街店'] };
+  setDraft(draft);
+  setTurns([{ id: 'ask', status: 'completed', materialIds: ['photo'], text: '', revision: 0, events: [
+    event('questions', { questions: [conflict, choice] }), event('end', { status: 'completed', revision: 1, text: '' })] }]);
+  handle(req => {
+    if (req.path !== '/agent/turns') return false;
+    req.ok({ turnId: 'answer' }, 202);
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  const { pendingConflicts, queue } = page.data.draftSummary;
+  assert.deepEqual(pendingConflicts.map(c => [c.id, c.draftCustomerId, c.lineId]), [['cf', shop.id, item.id]]);
+  assert.deepEqual(queue.questions, [choice]);
+  assert.deepEqual(page.data.pendingQuestions.map(q => q.options), [choice.options]);
+  assert.ok(!page.data.pendingQuestions[0].missingCustomer);
+  assert.equal(page.answer(tap({ turn: 'ask', option: '改成 3 袋' })), undefined);
+  assert.equal(requests.some(req => req.path === '/agent/turns'), false, '不允许旧按钮走模型回合');
+  await page.answer(tap({ turn: 'ask', option: '南街店' }));
+  assert.deepEqual(requests.find(req => req.path === '/agent/turns').data.direct,
+    { intent: 'draft', turnId: 'ask', answer: '南街店' });
+});
+
+test('P0 #8: a saved empty row is visible and deleting just that ID allows preview without confirmation', async t => {
+  const draft = order();
+  const { page, card, requests, handle, setDraft } = setup(t, draft);
+  const extra = { ...emptyTrip(() => 'blank').customers[0].items[0], price: null };
+  const mixed = structuredClone(draft);
+  mixed.customers[0].items.push(extra);
+  setDraft(mixed);
+  handle(req => {
+    if (req.path === `/drafts/${draft.id}` && req.method === 'PUT') {
+      const next = { ...draft, revision: 2, customers: req.data.customers };
+      setDraft(next);
+      req.ok({ draft: next });
+    } else if (req.path === '/trips/preview') req.ok({ preview: { ...card, revision: 2 } });
+    else return false;
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  const { queue, pendingItems, customers } = page.data.draftSummary;
+  assert.equal(queue.primary.stage, 1);
+  assert.equal(customers[0].lines[1].productMissing, true);
+  assert.equal(pendingItems[0].lineId, extra.id);
+  page.openOrderSheet(tap({ draftId: queue.draftId, revision: queue.revision, action: queue.primary.action }));
+  page.locatePendingLine(tap({ line: extra.id }));
+  assert.equal(page.data.orderSheetFocusId, 'dl-blank');
+  await page.deleteDraftLine(tap({ customer: pendingItems[0].draftCustomerId, line: extra.id }));
+  assert.deepEqual(requests.find(req => req.method === 'PUT').data.customers, draft.customers);
+  assert.equal(page.data.draftSummary.queue.primary.stage, 3);
+  assert.equal(requests.some(req => req.path.startsWith('/trips/')), false);
+  await page.previewInSheet();
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.deepEqual(requests.filter(req => req.path.startsWith('/trips/')).map(req => req.path), ['/trips/preview']);
+});
+
+test('P0 #1: reloading a changed unit during polling clears the stale bag price and keeps other dirty rows', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  Object.assign(customer, { customer: '金润', partyId: 'party-jin' });
+  const base = { ...customer.items[0], brand: '', specification: '', priceSource: null, catalogStatus: null, priceHint: null };
+  customer.items = [
+    { ...base, id: 'fish', product: '鱼饼', quantity: '2', unit: '袋', price: null },
+    { ...base, id: 'other', product: '虾丸', quantity: '1', unit: '箱', price: null },
+  ];
+  const { page, handle, setDraft, setTurns, requests } = setup(t, draft);
+  const puts = [];
+  const updated = structuredClone(draft);
+  updated.revision = 2;
+  updated.customers[0].items[0].unit = '箱';
+  const completedTurn = { id: 't-run', text: '改成两箱', materialIds: [], revision: 1, status: 'completed',
+    events: [{ kind: 'change', payload: { lines: ['金润 鱼饼 2 袋 → 2 箱'] } },
+      { kind: 'end', payload: { status: 'completed', text: '已改成 2 箱', revision: 2 } }] };
+  let hold = false;
+  let held = null;
+  handle(request => {
+    if (request.path === `/drafts/${draft.id}` && request.method === 'PUT') {
+      puts.push(request.data);
+      return true;
+    }
+    if (request.path === '/agent/turns/t-run/events') {
+      hold = true;
+      request.ok({ status: 'completed', events: completedTurn.events });
+      return true;
+    }
+    if (request.path === '/agent/conversation' && hold) {
+      held = request;
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  const action = () => {
+    const queue = page.data.draftSummary.queue;
+    return tap({ draftId: queue.draftId, revision: queue.revision, action: queue.primary.action });
+  };
+  page.openOrderSheet(action());
+  assert.equal(page.data.orderSheetTab, 'pending');
+  page.selectPriceDrawerRow(tap({ line: 'fish' }));
+  page.editPriceDrawerPrice({ ...tap({ line: 'fish' }), detail: { value: '8' } });
+  page.selectPriceDrawerRow(tap({ line: 'other' }));
+  page.editPriceDrawerPrice({ ...tap({ line: 'other' }), detail: { value: '5' } });
+  page.selectPriceDrawerRow(tap({ line: 'fish' }));
+  assert.equal(page.data.priceDrawerDirty, true);
+  assert.equal(page.data.activePriceInput, '8');
+
+  page.turns = [{ id: 't-run', text: '改成两箱', materialIds: [], revision: draft.revision, status: 'running', events: [] }];
+  page.setData({ polling: true });
+  const polling = page.poll();
+  await until(() => held);
+  assert.equal(page.data.polling, true, '轮询结束后到重载完成前仍禁止保存');
+  await page.savePriceDrawer();
+  assert.equal(puts.length, 0, '轮询中保存零 PUT');
+  page.editPriceDrawerPrice({ ...tap({ line: 'fish' }), detail: { value: '99' } });
+  assert.equal(page.data.priceDrawerRows.find(row => row.lineId === 'fish').price, '8', '轮询中不改本地价');
+  setDraft(updated);
+  setTurns([completedTurn]);
+  held.ok({ draft: structuredClone(updated), draftConfirmed: false, confirmedPreviewId: null,
+    turns: [structuredClone(completedTurn)], delivery: null });
+  await polling;
+  assert.equal(page.data.polling, false);
+  assert.equal(requests.some(request => request.path === '/trips/preview'), false);
+  const fish = page.data.priceDrawerRows.find(row => row.lineId === 'fish');
+  const other = page.data.priceDrawerRows.find(row => row.lineId === 'other');
+  assert.equal(fish.inputUnit, '箱');
+  assert.equal(fish.price, '', '失配清空旧袋价，箱价仍空');
+  assert.equal(fish.rememberRegular, false, '失配不保留熟客价勾选');
+  assert.equal(other.price, '5', '未变行输入保留');
+  assert.equal(page.data.activePriceLineId, '', '速填缓存清空');
+  assert.equal(page.data.activePriceInput, '');
+  assert.equal(page.data.priceDrawerDirty, true);
+  assert.equal(puts.length, 0);
+  assert.equal(requests.some(request => request.path.includes('/customers/') && request.path.endsWith('/prices')), false);
+});
+
+test('P0 #2: every structural blocker stops in-sheet preview before the request while price-only allows explicit preview', async t => {
+  const scenarios = [
+    { name: '漏图', make: base => ({ draft: base,
+      turns: [{ id: 't-img', text: '', materialIds: ['photo-1'], revision: base.revision, status: 'completed',
+        events: [{ kind: 'step', payload: { id: 'image-0', state: 'failed' } },
+          { kind: 'end', payload: { status: 'completed', text: '', revision: base.revision } }] }] }) },
+    { name: '选款', make: base => {
+      const draft = structuredClone(base);
+      Object.assign(draft.customers[0].items[0], { catalogStatus: 'ambiguous', price: null });
+      return { draft, turns: [] };
+    } },
+    { name: '缺数缺单位', make: base => {
+      const draft = structuredClone(base);
+      Object.assign(draft.customers[0].items[0], { quantity: '', unit: '', price: null });
+      return { draft, turns: [] };
+    } },
+    { name: '空行', make: base => {
+      const draft = structuredClone(base);
+      draft.customers[0].items.push({ id: 'blank-row', product: '', brand: '', specification: '', unit: '箱',
+        quantity: '', price: null });
+      return { draft, turns: [] };
+    } },
+    { name: '独立追问', make: base => ({ draft: base,
+      turns: [{ id: 't-ask', text: '', materialIds: [], revision: base.revision, status: 'completed',
+        events: [{ kind: 'questions', payload: { questions: [{ customer: '', text: '改成两箱吗？', options: ['改', '不改'] }] } },
+          { kind: 'end', payload: { status: 'completed', text: '', revision: base.revision } }] }] }) },
+  ];
+  for (const scenario of scenarios) {
+    const base = order();
+    const { draft, turns } = scenario.make(base);
+    const { page, requests, handle, setDraft, setTurns } = setup(t, order());
+    setDraft(draft);
+    setTurns(turns);
+    handle(request => {
+      if (request.path !== '/trips/preview') return false;
+      request.ok({ preview: { ...previewTrip(draft, true), previewId: 'should-not', draftId: draft.id,
+        revision: draft.revision, choices: [null] } });
+      return true;
+    });
+    await page.onShow();
+    await page.login();
+    page.openOrderSheet(tap({ tab: 'all' }));
+    const scrollBefore = page.data.orderSheetScrollTop;
+    await page.previewInSheet();
+    assert.equal(requests.some(request => request.path === '/trips/preview'), false, `${scenario.name} 不得发预览`);
+    assert.equal(page.data.orderSheetTab, 'pending', `${scenario.name} 转待办`);
+    assert.equal(page.data.orderSheetStep, 'list');
+    assert.match(page.data.priceDrawerError, /待处理/);
+    assert.notEqual(page.data.orderSheetScrollTop, scrollBefore, `${scenario.name} 定位到待办区`);
+    assert.equal(requests.some(request => request.path === '/trips/confirm'), false);
+  }
+
+  const stale = order();
+  const staleCtx = setup(t, stale);
+  staleCtx.handle(request => {
+    if (request.path !== '/trips/preview') return false;
+    request.ok({ preview: { ...previewTrip(stale, true), previewId: 'stale-should-not', draftId: stale.id,
+      revision: stale.revision, choices: [null] } });
+    return true;
+  });
+  await staleCtx.page.onShow();
+  await staleCtx.page.login();
+  staleCtx.page.openOrderSheet(tap({ tab: 'all' }));
+  staleCtx.page.draft = { ...stale, revision: stale.revision + 1 };
+  await staleCtx.page.previewInSheet();
+  assert.equal(staleCtx.requests.some(request => request.path === '/trips/preview'), false, '旧版本队列不得预览');
+  assert.match(staleCtx.page.data.priceDrawerError, /变动/);
+
+  const pricedOnly = order();
+  pricedOnly.customers[0].items[0].price = null;
+  const { page, requests, handle } = setup(t, pricedOnly);
+  const previews = [];
+  handle(request => {
+    if (request.path !== '/trips/preview') return false;
+    previews.push(request.data);
+    request.ok({ preview: { ...previewTrip(pricedOnly, true), previewId: 'pre-price-only', draftId: pricedOnly.id,
+      revision: pricedOnly.revision, choices: [null] } });
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'all' }));
+  await page.previewInSheet();
+  assert.equal(previews.length, 1, '仅缺单价允许手动预览');
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(requests.some(request => request.path === '/trips/confirm'), false, '确认仍需另点');
+});
+
+test('P0 #5: question cards have no missingCustomer filter and keep conflict actions on the shared resolver', async t => {
+  const draft = order();
+  const item = draft.customers[0].items[0];
+  draft.customers[0].pendingConflicts = [{ id: 'cf-q', lineId: item.id, product: item.product, brand: '',
+    specification: '', unit: item.unit, quantity: '3', existingQuantity: '1', existingUnit: item.unit }];
+  const { page, event, requests, handle, setDraft, setTurns } = setup(t, order());
+  setDraft(draft);
+  setTurns([{ id: 'ask-5', text: '', materialIds: ['photo'], revision: 0, status: 'completed',
+    events: [
+      event('questions', { questions: [
+        { customer: draft.customers[0].customer, text: '「老王 · 水饺」订单本里已有 2 箱，新图是 3 箱，要怎么处理？',
+          options: ['改成 3 箱', '加上 3 箱', '保留原明细'] },
+        { customer: '', text: '请确认客户名称，是南街店还是北街店？', options: ['南街店', '北街店'] },
+      ] }),
+      event('end', { status: 'completed', text: '', revision: draft.revision }),
+    ] }]);
+  handle(request => {
+    if (request.path !== '/agent/turns') return false;
+    request.ok({ turnId: 'answer-5' }, 202);
+    return true;
+  });
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.draftSummary.pendingConflicts.length, 1);
+  assert.deepEqual(page.data.pendingQuestions.map(question => question.options), [['南街店', '北街店']]);
+  assert.equal(page.answer(tap({ turn: 'ask-5', option: '改成 3 箱' })), undefined);
+  assert.equal(requests.some(request => request.path === '/agent/turns'), false, '旧冲突按钮不发模型回合');
+  await page.answer(tap({ turn: 'ask-5', option: '南街店' }));
+  assert.deepEqual(requests.find(request => request.path === '/agent/turns').data.direct,
+    { intent: 'draft', turnId: 'ask-5', answer: '南街店' });
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.equal(wxml.includes('missingCustomer'), false, '问题卡不再按缺失字段隐藏');
+  assert.equal((wxml.match(/class="focus-card[^"]*"/g) || []).length >= 2, true);
+  assert.ok(wxml.includes('question:pendingQuestions[0]'));
+  assert.equal(wxml.includes('wx:for="{{pendingQuestions}}"'), false);
+  assert.ok(wxml.includes('data-customer="{{task.draftCustomerId}}" data-line="{{task.lineId}}" bindtap="deleteDraftLine"'));
+});
+
+test('P0 #6: direct speak closes the drawer, stop transcribes into the composer, and cancel discards without sending', async t => {
+  const installRecorder = (text, counters) => {
+    const callbacks = {};
+    Object.assign(global.wx, {
+      authorize: ({ success }) => success(),
+      getRecorderManager: () => ({
+        onStart(callback) { callbacks.start = callback; }, onStop(callback) { callbacks.stop = callback; },
+        onError() {}, onInterruptionBegin() {}, start() { callbacks.start?.(); },
+        stop() { callbacks.stop?.({ tempFilePath: 'direct.pcm', duration: 1200 }); },
+      }),
+      getFileSystemManager: () => ({ readFile: ({ success }) => success({ data: new ArrayBuffer(32000) }) }),
+      arrayBufferToBase64: bytes => Buffer.from(bytes).toString('base64'),
+    });
+    return callbacks;
+  };
+  const base = order();
+  const first = setup(t, base);
+  const counters1 = { transcription: 0, turns: 0 };
+  installRecorder('老王两箱水饺', counters1);
+  first.handle(request => {
+    if (request.path === '/agent/transcription') {
+      counters1.transcription += 1;
+      request.ok({ draftId: base.id, revision: base.revision, text: '老王两箱水饺' });
+      return true;
+    }
+    if (request.path === '/agent/turns') {
+      counters1.turns += 1;
+      request.ok({ turnId: 'should-not-send' }, 202);
+      return true;
+    }
+    return false;
+  });
+  await first.page.onShow();
+  await first.page.login();
+  first.page.openOrderSheet(tap({ tab: 'pending' }));
+  const started = first.page.startVoiceFromTodo();
+  assert.equal(first.page.data.orderSheetOpen, false, '先退出订单本再露出录音条');
+  assert.equal(first.page.data.voicePhase, '录音中');
+  assert.equal(first.page.data.busy, true);
+  first.page.stopRecording();
+  await started;
+  assert.equal(counters1.transcription, 1, '立即停止仍转写回填');
+  assert.equal(first.page.data.text, '老王两箱水饺');
+  assert.equal(first.page.data.voicePhase, '');
+  assert.equal(counters1.turns, 0, '只回填输入框，不自动发送');
+
+  const second = setup(t, order());
+  const counters2 = { transcription: 0, turns: 0 };
+  installRecorder('不会转写', counters2);
+  second.handle(request => {
+    if (request.path === '/agent/transcription') {
+      counters2.transcription += 1;
+      request.ok({ draftId: base.id, revision: base.revision, text: '不会转写' });
+      return true;
+    }
+    if (request.path === '/agent/turns') {
+      counters2.turns += 1;
+      request.ok({ turnId: 'should-not-send' }, 202);
+      return true;
+    }
+    return false;
+  });
+  await second.page.onShow();
+  await second.page.login();
+  second.page.openOrderSheet(tap({ tab: 'pending' }));
+  const cancelled = second.page.startVoiceFromTodo();
+  assert.equal(second.page.data.voicePhase, '录音中');
+  assert.equal(second.page.data.busy, true);
+  second.page.cancelRecording();
+  await cancelled;
+  assert.equal(counters2.transcription, 0, '取消不转写');
+  assert.equal(counters2.turns, 0);
+  assert.equal(second.page.data.text, '');
+  assert.equal(second.page.data.voicePhase, '');
+  assert.equal(second.page.data.busy, false);
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('bindtap="cancelRecording"'));
+  assert.ok(wxml.includes('bindtap="stopRecording"'));
+});
+
+test('P0 #7: continue-to-assistant confirms before discarding 9.50 and programmatic pending switch keeps undo within 4.5s', async t => {
+  const draft = order();
+  draft.customers[0].items[0].price = null;
+  const { page, handle } = setup(t, draft);
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  page.editPriceDrawerPrice({ ...tap({ line: draft.customers[0].items[0].id }), detail: { value: '9.50' } });
+  assert.equal(page.data.priceDrawerDirty, true);
+  const modals = [];
+  global.wx.showModal = spec => modals.push(spec);
+  page.continueWithAgent();
+  assert.equal(modals.length, 1, '继续跟助手说先弹放弃确认');
+  assert.ok(modals[0].confirmText.length <= 4);
+  modals[0].success({ confirm: false });
+  assert.equal(page.data.orderSheetOpen, true, '取消保留抽屉');
+  assert.equal(page.data.priceDrawerRows[0].price, '9.50', '取消保留原价');
+  assert.equal(page.data.priceDrawerDirty, true);
+  assert.equal(page.data.focusInput, false, '取消不聚焦输入框');
+  page.continueWithAgent();
+  modals[1].fail?.();
+  assert.equal(page.data.orderSheetOpen, true, '弹窗失败保留抽屉');
+  assert.equal(page.data.priceDrawerRows[0].price, '9.50');
+  page.continueWithAgent();
+  modals[2].success({ confirm: true });
+  assert.equal(page.data.orderSheetOpen, false, '确认后才关闭');
+  assert.equal(page.data.focusInput, true, '确认后才聚焦输入框');
+
+  const timers = installFakeTimers(t);
+  const undoDraft = order();
+  const customer = undoDraft.customers[0];
+  Object.assign(customer.items[0], { id: 'line-conf', product: '鱼饼', quantity: '1', unit: '袋', price: '5' });
+  customer.pendingConflicts = [{ id: 'cf-undo', lineId: 'line-conf', product: '鱼饼', brand: '', specification: '',
+    unit: '袋', quantity: '3', existingQuantity: '1', existingUnit: '袋' }];
+  customer.items.push({ ...customer.items[0], id: 'line-b', product: '鸭血', quantity: '1', unit: '盒', price: '6',
+    pendingConflicts: undefined });
+  let current = undoDraft;
+  const { page: undoPage, handle: undoHandle, setDraft } = setup(t, order());
+  setDraft(undoDraft);
+  undoHandle(request => {
+    if (request.path === `/drafts/${undoDraft.id}` && request.method === 'PUT') {
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await undoPage.onShow();
+  await undoPage.login();
+  undoPage.openOrderSheet(tap({ tab: 'all' }));
+  timers.tick(400);
+  await undoPage.deleteDraftLine(tap({ customer: customer.id, line: 'line-b' }));
+  assert.equal(undoPage.data.undoDeleteBar.lineId, 'line-b');
+  timers.tick(2000);
+  await undoPage.previewInSheet();
+  assert.equal(undoPage.data.orderSheetTab, 'pending', '因图片冲突程序转待办');
+  assert.equal(undoPage.data.undoDeleteBar.lineId, 'line-b', '转页不重置删除快照');
+  assert.equal(undoPage.deletedLine.line.id, 'line-b');
+  timers.tick(2000);
+  assert.equal(undoPage.data.undoDeleteBar.lineId, 'line-b', '原 4.5 秒窗口内仍可撤销');
+  await undoPage.undoDeleteLine();
+  assert.equal(undoPage.data.undoDeleteBar, null);
+  assert.equal(undoPage.deletedLine, null);
+  assert.ok(undoPage.draft.customers[0].items.some(item => item.id === 'line-b'), '撤销恢复被删行');
+
+  await undoPage.deleteDraftLine(tap({ customer: customer.id, line: 'line-b' }));
+  timers.tick(1000);
+  await undoPage.previewInSheet();
+  timers.tick(3499);
+  assert.ok(undoPage.data.undoDeleteBar, '转页后仍按原删除时间计时');
+  timers.tick(1);
+  assert.equal(undoPage.data.undoDeleteBar, null, '第 4.5 秒按原计时清除，不因转页重启');
+  await undoPage.onHide();
+  page.onHide();
+});
+
+test('P0 #8: missing-product rows expose delete with customer and line IDs and only unlock preview after deletion', async t => {
+  const draft = order();
+  const extra = { ...emptyTrip(() => 'blank').customers[0].items[0], price: null };
+  const mixed = structuredClone(draft);
+  mixed.customers[0].items.push(extra);
+  const { page, card, requests, handle, setDraft } = setup(t, order());
+  setDraft(mixed);
+  const puts = [];
+  handle(request => {
+    if (request.path === `/drafts/${draft.id}` && request.method === 'PUT') {
+      puts.push(request.data);
+      const next = { ...draft, revision: 2, customers: request.data.customers };
+      setDraft(next);
+      request.ok({ draft: next });
+      return true;
+    }
+    if (request.path === '/trips/preview') {
+      request.ok({ preview: { ...card, revision: 2 } });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  const { queue, pendingItems, customers } = page.data.draftSummary;
+  assert.equal(queue.primary.stage, 1);
+  assert.equal(customers[0].lines[1].productMissing, true);
+  assert.equal(pendingItems[0].kind, 'product');
+  assert.equal(pendingItems[0].lineId, extra.id);
+  assert.equal(pendingItems[0].draftCustomerId, draft.customers[0].id);
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('<text wx:if="{{line.productMissing}}" class="todo-tag">缺品名</text>'));
+  assert.ok(wxml.includes('!line.productMissing && priceHints[line.id]'));
+  assert.ok(wxml.includes('data-customer="{{task.draftCustomerId}}" data-line="{{task.lineId}}" bindtap="deleteDraftLine"'));
+  assert.equal(wxml.includes('data-line="{{item.lineId}}" data-tab="all" bindtap="openOrderSheetToLine">改明细'), false);
+
+  page.openOrderSheet(tap({ draftId: queue.draftId, revision: queue.revision, action: queue.primary.action }));
+  await page.deleteDraftLine(tap({ customer: pendingItems[0].draftCustomerId, line: pendingItems[0].lineId }));
+  assert.equal(puts.length, 1);
+  assert.deepEqual(puts[0].customers, draft.customers, '只删除空行 ID');
+  assert.equal(page.data.undoDeleteBar.lineId, extra.id, '删除复用统一撤销条');
+  assert.equal(page.data.draftSummary.queue.primary.stage, 3);
+  assert.equal(requests.some(request => request.path.startsWith('/trips/')), false);
+  await page.previewInSheet();
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.deepEqual(requests.filter(request => request.path.startsWith('/trips/')).map(request => request.path),
+    ['/trips/preview']);
+});
+
+test('P0 #9: chat and order-book preview share all-pending, partial and full totals without auto-confirming', async t => {
+  const full = order();
+  const partial = structuredClone(full);
+  partial.customers[0].items[0].price = null;
+  partial.customers[0].items.push({ ...partial.customers[0].items[0], id: 'line-fish', product: '鸭血',
+    quantity: '1', unit: '盒', price: '30' });
+  const allPending = structuredClone(full);
+  allPending.customers[0].items[0].price = null;
+  const cases = [
+    { name: '全缺', draft: allPending, chat: '待填价', sheetTotal: '待填价', title: '本趟待填价',
+      pending: 1, customerAllPending: true },
+    { name: '部分缺', draft: partial, chat: '已算金额 ¥30.00 · 含 1 项待补价', sheetTotal: '¥30.00', title: '已算金额',
+      pending: 1, customerAllPending: false },
+    { name: '齐价', draft: full, chat: '整趟订单金额 ¥164.00', sheetTotal: '¥164.00', title: '本趟预览总金额',
+      pending: 0, customerAllPending: false },
+  ];
+  for (const item of cases) {
+    const { page, requests, handle, setTurns } = setup(t, item.draft);
+    const preview = { ...previewTrip(item.draft, true), previewId: `pre-${item.name}`, draftId: item.draft.id,
+      revision: item.draft.revision, choices: [null] };
+    setTurns([{ id: `turn-${item.name}`, text: '看看', materialIds: [], revision: item.draft.revision, status: 'completed',
+      events: [{ kind: 'preview', payload: { preview } },
+        { kind: 'end', payload: { status: 'completed', text: '请确认', revision: item.draft.revision } }] }]);
+    handle(request => {
+      if (request.path !== '/trips/preview') return false;
+      request.ok({ preview });
+      return true;
+    });
+    const totalText = (preview.totalCents / 100).toFixed(2);
+    await page.onShow();
+    await page.login();
+    assert.equal(page.data.turns[0].preview.totalLabel, item.chat, `${item.name} 聊天预览金额`);
+    assert.equal(page.data.turns[0].preview.total, totalText, `${item.name} 原始分不变`);
+    page.openOrderSheet(tap({ tab: 'all' }));
+    await page.previewInSheet();
+    assert.equal(page.data.sheetPreview.displayTotal, item.sheetTotal, `${item.name} 订单本合计`);
+    assert.equal(page.data.sheetPreview.totalTitle, item.title, `${item.name} 订单本标题`);
+    assert.equal(page.data.sheetPreview.pendingPrices, item.pending);
+    assert.equal(page.data.sheetPreview.customers[0].allPending, item.customerAllPending);
+    assert.equal(page.data.sheetPreview.total, totalText, `${item.name} 订单本原始分不变`);
+    assert.equal(requests.some(request => request.path === '/trips/confirm'), false, `${item.name} 不自动确认`);
+  }
+});
+
+test('P1: re-entering from a pending row focuses only visible price rows and keeps ordinary todo entry on top', async t => {
+  const draft = order();
+  const customer = draft.customers[0];
+  const base = { ...customer.items[0], brand: '', specification: '', priceSource: null, catalogStatus: null, priceHint: null };
+  customer.items = [
+    { ...base, id: 'm-1', product: '水饺', quantity: '1', unit: '箱', price: null },
+    { ...base, id: 'm-2', product: '虾丸', quantity: '2', unit: '箱', price: null },
+    { ...base, id: 'm-3', product: '烧卖', quantity: '3', unit: '箱', price: null },
+  ];
+  let current = draft;
+  const { page, handle, setDraft } = setup(t, order());
+  setDraft(draft);
+  handle(request => {
+    if (request.method === 'PUT' && request.path === `/drafts/${draft.id}`) {
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(page.data.orderSheetTab, 'all');
+  const scrollBefore = page.data.orderSheetScrollTop;
+  page.openOrderSheet(tap({ tab: 'pending', line: 'm-2' }));
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.priceDrawerFocusId, 'pf-m-2', '中间行定位实际锚点');
+  assert.equal(page.data.activePriceLineId, 'm-2');
+  assert.equal(page.data.orderSheetScrollTop, scrollBefore, '有效定位不滚顶');
+  page.openOrderSheet(tap({ tab: 'pending', line: 'm-2' }));
+  assert.equal(page.data.priceDrawerFocusId, 'pf-m-2', '重复定位保持锚点');
+
+  const action = () => {
+    const queue = page.data.draftSummary.queue;
+    return tap({ draftId: queue.draftId, revision: queue.revision, action: queue.primary.action });
+  };
+  const scrollBeforeTop = page.data.orderSheetScrollTop;
+  page.openOrderSheet(action());
+  assert.equal(page.data.priceDrawerFocusId, 'pf-m-1', '进入连续填价立即定位第一条');
+  assert.notEqual(page.data.orderSheetScrollTop, scrollBeforeTop, '普通待办入口滚顶');
+
+  await page.deleteDraftLine(tap({ customer: customer.id, line: 'm-2' }));
+  assert.deepEqual(page.data.priceDrawerRows.map(row => row.lineId), ['m-1', 'm-3']);
+  const scrollBeforeDeleted = page.data.orderSheetScrollTop;
+  page.openOrderSheet(tap({ tab: 'pending', line: 'm-2' }));
+  assert.equal(page.data.priceDrawerFocusId, '', '已删除目标不残留锚点');
+  assert.notEqual(page.data.orderSheetScrollTop, scrollBeforeDeleted);
+
+  const blocked = order();
+  blocked.customers[0].items[0].price = null;
+  blocked.customers[0].items.push({ ...blocked.customers[0].items[0], id: 'no-unit', product: '鱼饼', unit: '' });
+  const blockedCtx = setup(t, order());
+  blockedCtx.setDraft(blocked);
+  await blockedCtx.page.onShow();
+  await blockedCtx.page.login();
+  blockedCtx.page.openOrderSheet(tap({ tab: 'all' }));
+  blockedCtx.page.openOrderSheet(tap({ tab: 'pending', line: blocked.customers[0].items[0].id }));
+  assert.equal(blockedCtx.page.data.draftSummary.queue.blockerCount > 0, true);
+  assert.equal(blockedCtx.page.data.priceDrawerFocusId, '', '结构题优先不定位价格行');
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('data-tab="pending" data-line="{{line.id}}" catchtap="openOrderSheet"'));
+});
+
+test('P0 #1: price drawer controls are guarded by busy, polling, confirmed, blockers and stale queue identity', async t => {
+  const draft = order();
+  draft.customers[0].items[0].price = null;
+  const lineId = draft.customers[0].items[0].id;
+  let current = draft;
+  const { page, requests, handle, setDraft } = setup(t, draft);
+  const puts = [];
+  handle(request => {
+    if (request.method === 'PUT' && request.path === `/drafts/${draft.id}`) {
+      puts.push(request.data);
+      current = { ...current, revision: current.revision + 1, customers: request.data.customers };
+      setDraft(current);
+      request.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  page.selectPriceDrawerRow(tap({ line: lineId }));
+  const tryEdit = async value => {
+    page.editPriceDrawerPrice({ ...tap({ line: lineId }), detail: { value } });
+    page.applyRefPrice(tap({ line: lineId, value }));
+    await page.savePriceDrawer();
+  };
+  for (const flag of [{ busy: true }, { polling: true }, { confirmed: true }]) {
+    page.setData({ ...flag });
+    await tryEdit('7');
+    assert.equal(page.data.priceDrawerRows[0].price, '', `阻断态 ${Object.keys(flag)[0]} 不得写入`);
+    assert.equal(puts.length, 0);
+    page.setData({ busy: false, polling: false, confirmed: false });
+  }
+  page.draft = { ...page.draft, id: 'older-trip' };
+  await tryEdit('8');
+  assert.equal(page.data.priceDrawerRows[0].price, '', '旧趟队列不得写入');
+  assert.equal(puts.length, 0);
+  page.draft = { ...page.draft, id: draft.id };
+  page.data.draftSummary.queue.blockers.push({ key: 'tmp', kind: 'measure', draftCustomerId: draft.customers[0].id, lineId });
+  page.data.draftSummary.queue.blockerCount = 1;
+  await tryEdit('9');
+  assert.equal(page.data.priceDrawerRows[0].price, '', '结构阻断不得写入');
+  assert.equal(puts.length, 0);
+
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('priceDrawerRows.length && !(draftSummary && draftSummary.queue.blockerCount)'));
+  assert.ok(wxml.includes('priceDrawerDirty && !(draftSummary && draftSummary.queue.blockerCount)'));
+  assert.ok(wxml.includes('disabled="{{busy || polling || confirmed}}" bindtap="savePriceDrawer"'));
+  assert.equal(requests.some(request => request.path === '/trips/preview'), false);
+});
+
+test('P0 #6: direct speak asks before discarding dirty drawer prices and leaves them untouched on cancel', async t => {
+  const draft = order();
+  draft.customers[0].items[0].price = null;
+  const lineId = draft.customers[0].items[0].id;
+  const { page, handle } = setup(t, draft);
+  const modals = [];
+  global.wx.showModal = spec => modals.push(spec);
+  const callbacks = {};
+  Object.assign(global.wx, {
+    authorize: ({ success }) => success(),
+    getRecorderManager: () => ({
+      onStart(callback) { callbacks.start = callback; }, onStop(callback) { callbacks.stop = callback; },
+      onError() {}, onInterruptionBegin() {}, start() { callbacks.start?.(); },
+      stop() { callbacks.stop?.({ tempFilePath: 'dirty.pcm', duration: 1200 }); },
+    }),
+    getFileSystemManager: () => ({ readFile: ({ success }) => success({ data: new ArrayBuffer(32000) }) }),
+    arrayBufferToBase64: bytes => Buffer.from(bytes).toString('base64'),
+  });
+  handle(request => {
+    if (request.path === '/agent/transcription') {
+      request.ok({ draftId: draft.id, revision: draft.revision, text: '不应转写' });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  page.editPriceDrawerPrice({ ...tap({ line: lineId }), detail: { value: '9.50' } });
+  const cancelled = page.startVoiceFromTodo();
+  assert.equal(modals.length, 1);
+  modals[0].success({ confirm: false });
+  await cancelled;
+  assert.equal(page.data.orderSheetOpen, true, '取消后保留抽屉');
+  assert.equal(page.data.priceDrawerRows[0].price, '9.50', '取消保留原价');
+  assert.equal(page.data.voicePhase, '');
+  const failed = page.startVoiceFromTodo();
+  modals[1].fail?.();
+  await failed;
+  assert.equal(page.data.orderSheetOpen, true, '弹窗失败保留抽屉');
+  assert.equal(page.data.priceDrawerRows[0].price, '9.50');
+  const confirmed = page.startVoiceFromTodo();
+  assert.equal(modals.length, 3);
+  modals[2].success({ confirm: true });
+  await until(() => page.data.voicePhase === '录音中');
+  assert.equal(page.data.orderSheetOpen, false, '确认后才关闭抽屉录音');
+  assert.equal(page.data.priceDrawerDirty, false);
+  page.cancelRecording();
+  await confirmed;
+  assert.equal(page.data.voicePhase, '');
+  page.onHide();
+});
+
+test('P0 #2 static: both order-book tabs share the single explicit preview entry', () => {
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.equal((wxml.match(/bindtap="previewInSheet"/g) || []).length, 1);
+  assert.ok(wxml.includes('保留剩余缺价，预览并出单 ›'));
+  assert.ok(wxml.includes('bindtap="confirmSheetPreview">确认出单</button>'));
+  assert.equal(wxml.includes('order-sheet-tabs'), false, '旧页签已移除');
+  assert.ok(wxml.includes('sheet-pending-entry'));
+  assert.ok(wxml.includes('focus-task'));
+});
+
+// 保存后的 GET 独立返回新版本，预览沿用真实的整数分和草稿校验。
+function bookFixture(t, initial) {
+  const ctx = setup(t, initial);
+  let current = initial;
+  ctx.handle(req => {
+    if (req.method === 'PUT' && req.path === `/drafts/${current.id}`) {
+      assert.equal(req.data.revision, current.revision);
+      current = { ...current, revision: current.revision + 1, customers: structuredClone(req.data.customers) };
+      ctx.setDraft(current);
+      req.ok({ draft: current });
+    } else if (req.path === '/trips/preview') {
+      assert.equal(req.data.revision, current.revision);
+      req.ok({ preview: { ...previewTrip(current, true), draftId: current.id, revision: current.revision,
+        previewId: 'sheet-' + current.revision, choices: [null] } });
+    } else if (req.path === '/trips/confirm') {
+      ctx.setConfirmed(true, req.data.previewId);
+      req.ok({ picking: [] });
+    } else if (/^\/customers\/[^/]+\/prices$/.test(req.path)) req.ok({});
+    else return false;
+    return true;
+  });
+  return { ...ctx, current: () => current };
+}
+
+test('P0 A: a missed photo blocks preview and both confirm paths even with a server chat preview', async t => {
+  const draft = order();
+  const { page, event, card, requests, setTurns } = bookFixture(t, draft);
+  const missed = { id: 'image', text: '', materialIds: ['one', 'two'], revision: 0, status: 'completed',
+    events: [event('step', { id: 'image-0', state: 'done' }), event('step', { id: 'image-1', state: 'failed' }),
+      event('end', { status: 'completed', text: '', revision: 1, roundReceipt: { failedImageCount: 1 } })] };
+  setTurns([missed]);
+  await page.login();
+  page.editText({ detail: { value: '生成送货单' } });
+  await page.send();
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  await page.previewShortcut();
+  await page.previewInSheet();
+  assert.equal(requests.some(req => ['/agent/turns', '/trips/preview'].includes(req.path)), false);
+  page.closeOrderSheet();
+  // 其它终端或任意自然语言也可能产生预览回合，不能只在发送文案上拦截。
+  setTurns([missed, { id: 'chat', text: '开单吧', materialIds: [], revision: 1, status: 'completed',
+    events: [event('preview', { preview: card }), event('end', { revision: 1, status: 'completed', text: '请确认' })] }]);
+  await page.reload();
+  assert.equal(page.data.draftSummary.queue.failedImageCount, 1);
+  const chat = page.data.turns.at(-1);
+  assert.equal(chat.preview.active, false);
+  assert.equal(chat.preview.blocked, true);
+  assert.match(chat.summaryText, /待处理/);
+  await page.confirm(tap({ id: card.previewId }));
+  assert.equal(page.data.orderSheetTab, 'pending');
+  page.setData({ orderSheetStep: 'preview', sheetPreview: { id: 'stale' } });
+  await page.confirmSheetPreview();
+  assert.equal(page.data.sheetPreview, null);
+  assert.equal(requests.filter(req => req.path === '/trips/confirm').length, 0);
+  assert.equal(page.data.confirmed, false);
+});
+
+test('P0 A: price-only drafts permit explicit preview and manual issue from either entry', async t => {
+  for (const entry of ['chat', 'sheet']) {
+    const draft = order();
+    draft.customers[0].items[0].price = null;
+    const { page, event, card, requests, setTurns } = bookFixture(t, draft);
+    setTurns([{ id: 'preview', text: '生成送货单', materialIds: [], revision: 1, status: 'completed',
+      events: [event('preview', { preview: card }), event('end', { status: 'completed', revision: 1 })] }]);
+    await page.login();
+    assert.equal(page.data.draftSummary.queue.primary.stage, 2);
+    assert.equal(page.data.turns[0].preview.active, true);
+    assert.equal(requests.some(req => req.path === '/trips/confirm'), false);
+    if (entry === 'chat') await page.confirm(tap({ id: card.previewId }));
+    else {
+      page.openOrderSheet(tap({ tab: 'all' }));
+      await page.previewInSheet();
+      assert.equal(page.data.sheetPreview.pendingPrices, 1);
+      await page.confirmSheetPreview();
+    }
+    assert.equal(requests.filter(req => req.path === '/trips/confirm').length, 1);
+    assert.equal(page.data.confirmed, true);
+  }
+});
+
+test('P0 C: an empty original quantity has one structured replace/keep card, no duplicate answer buttons', async t => {
+  for (const action of ['replace', 'keep']) {
+    const draft = order();
+    const { page, setDraft, setTurns, event, handle, requests } = setup(t, draft);
+    const shop = draft.customers[0], line = shop.items[0];
+    Object.assign(line, { product: '鱼饼', quantity: '', unit: '袋', price: null });
+    shop.pendingConflicts = [{ id: 'fish', product: line.product, lineId: line.id, existingQuantity: '',
+      existingUnit: '袋', unit: '袋', quantity: '3', brand: '', specification: '' }];
+    const independent = { customer: '老王', text: '另一箱送哪家？', options: ['南街', '北街'] };
+    setTurns([{ id: 't', text: '', materialIds: ['x'], revision: 0, status: 'completed',
+      events: [event('questions', { questions: [{ customer: '老王',
+        text: '「老王 · 鱼饼」订单本里已有 未填数量，新图是 3 袋，要怎么处理？',
+        options: ['改成 3 袋', '加上 3 袋', '保留原明细'] }, independent] }),
+      event('end', { revision: 1, status: 'completed', text: '' })] }]);
+    handle(req => {
+      if (!req.path.endsWith('/conflicts/fish/resolve')) return false;
+      assert.equal(req.data.action, action);
+      shop.pendingConflicts = [];
+      if (action === 'replace') line.quantity = '3';
+      draft.revision++;
+      setDraft(draft);
+      req.ok({ draft });
+      return true;
+    });
+    await page.login();
+    page.openOrderSheet(tap({ tab: 'pending' }));
+    assert.equal(page.data.draftSummary.pendingConflicts.length, 1);
+    const card = page.data.draftSummary.pendingConflicts[0];
+    assert.deepEqual([card.canReplace, card.replaceLabel, card.canAdd], [true, '改成 3 袋', false]);
+    assert.deepEqual(page.data.pendingQuestions.map(q => q.options), [independent.options]);
+    assert.equal(page.data.pendingQuestions[0].canAnswer, true);
+    await page.answer(tap({ turn: 't', option: '加上 3 袋' }));
+    await page.resolvePendingConflict(tap({ id: card.id, action: 'add' }));
+    await page.resolvePendingConflict(tap({ id: card.id, action }));
+    assert.equal(requests.some(req => req.path === '/agent/turns'), false);
+    assert.equal(requests.filter(req => req.path.endsWith('/resolve')).length, 1);
+    assert.equal(page.data.draftSummary.pendingConflicts.length, 0);
+    assert.equal(page.findDraftLine(line.id).line.quantity, action === 'replace' ? '3' : '');
+    await page.reload();
+    assert.deepEqual(page.data.draftSummary.queue.questions, [independent], '处理成功后只剩独立问题');
+    assert.equal(page.data.pendingQuestions[0].canAnswer, false);
+  }
+});
+
+test('P0 D: dirty-price redirect retains both the delete snapshot and its original deadline', async t => {
+  const timers = installFakeTimers(t);
+  const draft = order(), shop = draft.customers[0], first = shop.items[0];
+  shop.items.push({ ...first, id: 'other', product: '虾丸', price: '8' });
+  first.price = null;
+  const { page, current, requests } = bookFixture(t, draft);
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  page.selectPriceDrawerRow(tap({ line: first.id }));
+  page.editPriceDrawerPrice({ ...tap({ line: first.id }), detail: { value: '9.50' } });
+  page.openOrderSheet(tap({ tab: 'all' }));
+  const remove = () => page.deleteDraftLine(tap({ customer: shop.id, line: 'other' }));
+  await remove();
+  assert.equal(current().customers[0].items.length, 1);
+  const snapshot = page.deletedLine;
+  timers.tick(2000);
+  await page.previewInSheet();
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.priceDrawerRows[0].price, '9.50');
+  assert.equal(page.deletedLine, snapshot);
+  timers.tick(2499);
+  assert.equal(page.data.undoDeleteBar.lineId, 'other');
+  await page.undoDeleteLine();
+  assert.equal(current().customers[0].items[1].id, 'other');
+  assert.equal(current().customers[0].items[0].price, null);
+  assert.equal(page.data.priceDrawerRows[0].price, '9.50');
+  assert.equal(requests.some(req => req.path === '/trips/preview'), false);
+  page.openOrderSheet(tap({ tab: 'all' }));
+  await remove();
+  timers.tick(1500);
+  await page.previewInSheet();
+  timers.tick(3000);
+  assert.equal(page.deletedLine, null, '自动切页未延长 4500ms');
+  assert.equal(page.data.undoDeleteBar, null);
+});
+
+test('P1: undo inside preview clears stale totals before a delayed conversation refresh', async t => {
+  const next = order(), shop = next.customers[0];
+  shop.items[0].price = '9.50';
+  shop.items.push({ ...shop.items[0], id: 'other', price: '8' });
+  const ctx = bookFixture(t, next);
+  await ctx.page.login();
+  ctx.page.openOrderSheet(tap({ tab: 'all' }));
+  await ctx.page.deleteDraftLine(tap({ customer: shop.id, line: 'other' }));
+  await ctx.page.previewInSheet();
+  assert.equal(ctx.page.data.sheetPreview.displayTotal, '¥19.00');
+  const request = wx.request;
+  let resume;
+  wx.request = req => {
+    if (req.url.endsWith('/agent/conversation')) resume = () => request(req);
+    else request(req);
+  };
+  const undo = ctx.page.undoDeleteLine();
+  await until(() => resume);
+  assert.equal(ctx.page.data.orderSheetStep, 'list');
+  assert.equal(ctx.page.data.sheetPreview, null);
+  resume();
+  await undo;
+  assert.equal(ctx.page.data.draftSummary.knownTotalCents, 3500);
+  await ctx.page.confirmSheetPreview();
+  assert.equal(ctx.requests.some(req => req.path === '/trips/confirm'), false);
+});
+
+test('P0 E: same line IDs retain local edits only for the same bound party or same unbound name', async t => {
+  for (const [partyId, target] of [['south', '北街'], ['south', '南街'], [null, '北街']]) {
+    const draft = pricedDraft(), shop = draft.customers[0];
+    Object.assign(shop, { partyId, customer: '南街' });
+    shop.items[0].product = '鱼饼';
+    const { page, setDraft, requests, handle } = setup(t, draft);
+    let current = draft;
+    handle(req => {
+      if (req.method !== 'PUT') return false;
+      current = { ...current, revision: current.revision + 1, customers: req.data.customers };
+      setDraft(current);
+      req.ok({ draft: current });
+      return true;
+    });
+    await page.login();
+    page.openOrderSheet(tap({ tab: 'pending' }));
+    page.selectPriceDrawerRow(tap({ line: 'line-a' }));
+    if (!partyId) page.toggleQuickPriceRemember();
+    page.editPriceDrawerPrice({ ...tap({ line: 'line-a' }), detail: { value: '8' } });
+    assert.equal(page.data.activePriceRow.rememberRegular, true);
+    page.onHide();
+    current = { ...current, revision: 2 };
+    setDraft(current);
+    await page.onShow();
+    assert.equal(page.data.priceDrawerRows[0].price, '8');
+    assert.equal(page.data.priceDrawerRows[0].rememberRegular, true);
+    page.onHide();
+    current = { ...current, revision: 3, customers: [{ ...shop, partyId: partyId ? 'north' : null,
+      customer: target }] };
+    setDraft(current);
+    await page.onShow();
+    const row = page.data.priceDrawerRows[0];
+    assert.deepEqual([row.price, row.rememberRegular, page.data.activePriceInput], ['', false, '']);
+    assert.equal(page.data.priceDrawerDirty, false);
+    page.openOrderSheet(tap({ tab: 'all' }));
+    page.openOrderSheet(tap({ tab: 'pending', line: 'line-b' }));
+    page.selectPriceDrawerRow(tap({ line: 'line-b' }));
+    assert.equal(page.data.activePriceRow.rememberRegular, false);
+    page.editPriceDrawerPrice({ ...tap({ line: 'line-b' }), detail: { value: '5' } });
+    await page.savePriceDrawer();
+    assert.deepEqual(current.customers[0].items.map(item => item.price), [null, '5', null]);
+    assert.equal(requests.filter(req => req.path.endsWith('/prices') || req.path === '/customers').length, 0);
+  }
+});
+
+test('P0 F: real bag-only catalog mismatch and discontinued stock can be checked, manually priced and issued', async t => {
+  const draft = pricedDraft(), shop = draft.customers[0];
+  shop.items.pop();
+  const [fish, retired] = shop.items;
+  Object.assign(fish, { product: '鱼饼', catalogStatus: 'unit_mismatch', unit: '箱', quantity: '2',
+    priceHint: '原报整件「箱」 · 库内仅记 袋 ¥38.00', referencePrices: [{ price: '38', unit: '袋' }] });
+  Object.assign(retired, { product: '虾丸', catalogStatus: 'discontinued', priceHint: '已下架，请核实库存' });
+  const { page, pageFor, current, requests } = bookFixture(t, draft);
+  const cache = new Map();
+  global.wx.getStorageSync = key => cache.get(key);
+  global.wx.setStorageSync = (key, value) => cache.set(key, structuredClone(value));
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  const queue = () => page.data.draftSummary.queue;
+  assert.deepEqual(queue().blockers.map(b => b.kind), ['measure', 'stock']);
+  page.applyRefPrice(tap({ line: fish.id, value: '38' }));
+  assert.equal(page.data.priceDrawerRows[0].price, '');
+  page.openLineEditor(tap({ line: fish.id }));
+  assert.equal(page.data.lineEditSheet.unit, '箱');
+  await page.saveLineEdit();
+  assert.deepEqual(queue().blockers.map(b => b.kind), ['stock']);
+  assert.equal(current().customers[0].items[0].price, null);
+  const stock = page.data.draftSummary.pendingItems[0];
+  assert.match(stock.reviewLabel, /核实库存/);
+  page.reviewPending(tap({ key: stock.key }));
+  assert.equal(queue().primary.stage, 2);
+  assert.equal(queue().priceCount, 2);
+  assert.deepEqual(page.data.priceDrawerRows.map(row => row.price), ['', '']);
+  page.onHide();
+  await page.onShow();
+  assert.equal(queue().primary.stage, 2);
+  const recreated = pageFor('agent');
+  await recreated.onShow();
+  assert.equal(recreated.data.draftSummary.queue.primary.stage, 2);
+  recreated.onHide();
+  for (const [line, value] of [[fish.id, '168'], [retired.id, '9.5']]) {
+    page.selectPriceDrawerRow(tap({ line }));
+    page.toggleQuickPriceRemember();
+    page.editPriceDrawerPrice({ ...tap({ line }), detail: { value } });
+  }
+  await page.savePriceDrawer();
+  assert.deepEqual(current().customers[0].items.map(item => [item.unit, item.price]), [['箱', '168'], ['箱', '9.5']]);
+  assert.equal(queue().primary.stage, 3);
+  assert.equal(queue().knownTotalCents, 35500);
+  assert.equal(requests.some(req => req.path.endsWith('/prices') || req.path === '/agent/price-adopt'), false);
+  await page.previewInSheet();
+  assert.equal(page.data.sheetPreview.displayTotal, '¥355.00');
+  await page.confirmSheetPreview();
+  assert.equal(page.data.confirmed, true);
+  assert.equal(requests.filter(req => req.path === '/trips/confirm').length, 1);
+});
+
+test('P0 F: a changed product or unit invalidates a review, including changing back', async t => {
+  const draft = order(), line = draft.customers[0].items[0];
+  Object.assign(line, { price: null, catalogStatus: 'unit_mismatch' });
+  const { page, setDraft } = setup(t, draft);
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  for (const change of [{ unit: '盒' }, { unit: '箱' }, { product: '其它水饺' }]) {
+    const item = page.data.draftSummary.pendingItems[0];
+    assert.equal(item.kind, 'measure');
+    if (change.unit !== '箱') page.reviewPending(tap({ key: item.key }));
+    Object.assign(line, change);
+    draft.revision++;
+    setDraft(draft);
+    await page.reload();
+    page.reviewPending(tap({ key: item.key }));
+    assert.equal(page.data.draftSummary.queue.primary.stage, 1);
+    assert.equal(page.data.priceDrawerRows[0].price, '');
+  }
+});
+
+test('P0 G: a terminal reload retries independently, then exposes manual recovery and keeps stale writes locked', async t => {
+  const timers = installFakeTimers(t);
+  for (const persistent of [false, true]) {
+    const draft = pricedDraft();
+    const { page, setDraft, setTurns, handle, requests, event } = setup(t, draft);
+    const turn = { id: 't', text: '修改', revision: 1, status: 'running', events: [], materialIds: [] };
+    const completed = { ...turn, status: 'completed', events: [event('end', { status: 'completed', revision: 2, text: '好了' })] };
+    let attempts = 0, terminal = false, held;
+    handle(req => {
+      if (req.path === '/agent/turns/t/events') {
+        terminal = true;
+        setDraft({ ...draft, revision: 2 });
+        setTurns([completed]);
+        req.ok({ events: completed.events, status: 'completed' });
+      } else if (req.path === '/agent/conversation' && terminal) {
+        if (++attempts === 1 || persistent && attempts === 2) req.fail();
+        else held = req;
+      } else return false;
+      return true;
+    });
+    await page.onShow();
+    await page.login();
+    page.openOrderSheet(tap({ tab: 'pending' }));
+    page.editPriceDrawerPrice({ ...tap({ line: 'line-a' }), detail: { value: '8' } });
+    setTurns([turn]);
+    await page.reload();
+    await page.poll();
+    assert.equal(attempts, 1);
+    assert.equal(page.data.polling, true);
+    assert.equal(page.timers().has('poll'), true);
+    await page.savePriceDrawer();
+    timers.tick(650);
+    await settle();
+    assert.equal(attempts, 2);
+    let manual;
+    if (persistent) {
+      assert.equal(page.data.polling, false);
+      assert.equal(page.timers().has('poll'), false);
+      assert.equal(page.data.refreshFailed, true);
+      assert.doesNotMatch(page.data.error, /正在尝试/);
+      await page.savePriceDrawer();
+      manual = page.reloadMemory();
+      assert.ok(page.data.busy);
+    } else assert.equal(page.data.polling, true);
+    assert.ok(held);
+    await page.savePriceDrawer();
+    assert.equal(requests.filter(req => req.method === 'PUT' || req.method === 'POST' && req.path !== '/session/wechat').length, 0);
+    held.ok({ draft: { ...draft, revision: 2 }, draftConfirmed: false, turns: [completed] });
+    await manual;
+    await settle();
+    assert.equal(page.data.polling, false);
+    assert.equal(page.data.refreshFailed, false);
+    assert.equal(page.data.error, '');
+    assert.equal(page.data.draftSummary.queue.revision, 2);
+    assert.equal(page.data.priceDrawerRows[0].price, '8');
+    assert.equal(page.priceDrawerBlocked(), false);
+    assert.equal(requests.filter(req => req.path.endsWith('/events')).length, 1);
+    page.onHide();
+  }
+});
+
+test('mixed image and text failure blocks both issue paths until the missed material succeeds', async t => {
+  const draft = order();
+  draft.customers[0].items[0].sourceMaterialId = 'one';
+  const { page, requests, setTurns, event, card } = bookFixture(t, draft);
+  const mixed = { id: 'mixed', status: 'failed', revision: 0, materialIds: ['one', 'two'], text: '再加虾丸',
+    events: [event('step', { id: 'image-0', state: 'done' }),
+      event('step', { id: 'image-1', state: 'failed', result: 'image_model_failed' }),
+      event('change', { lines: ['老王 水饺 +2 箱'] }),
+      event('step', { id: 'merge', state: 'needs_input' }),
+      event('step', { id: 'edit', state: 'failed' }),
+      event('end', { status: 'failed', revision: 1, errorCode: 'agent_model_failed', text: '已记下的订单内容仍在。' })] };
+  const chat = { id: 'chat', status: 'completed', revision: 1, materialIds: [], text: '生成送货单',
+    events: [event('preview', { preview: card }), event('end', { status: 'completed', revision: 1, text: '请确认' })] };
+  setTurns([mixed]);
+  await page.login();
+  const queue = () => page.data.draftSummary.queue;
+  assert.deepEqual([queue().lineCount, queue().failedImageCount, queue().primary.stage], [1, 1, 1]);
+  assert.equal(queue().blockers[0].materialId, 'two');
+  assert.equal(page.data.draftSummary.reportTurnId, 'mixed');
+  if (fs.existsSync(wcc)) {
+    const tree = compileAgentTemplate()(page.data);
+    assert.match(tree.text, /部分已入单.*文字未处理完成.*1 张未识别/);
+    assert.equal(tree.count('confirm'), 0);
+  }
+  assert.equal(page.data.turns[0].canUndo, true);
+  await page.previewShortcut();
+  await page.previewInSheet();
+  assert.equal(page.data.orderSheetTab, 'pending');
+  page.closeOrderSheet();
+  setTurns([mixed, chat]);
+  await page.reload();
+  assert.equal(page.data.turns.at(-1).preview.blocked, true);
+  await page.confirm(tap({ id: card.previewId }));
+  assert.equal(page.data.orderSheetOpen, true);
+  page.setData({ orderSheetStep: 'preview', sheetPreview: { id: card.previewId } });
+  await page.confirmSheetPreview();
+  assert.equal(page.data.sheetPreview, null);
+  assert.deepEqual(requests.filter(r => ['/trips/confirm', '/trips/preview', '/agent/turns'].includes(r.path)), []);
+  assert.equal(page.data.confirmed, false);
+  setTurns([mixed, chat, { id: 'retry', text: '', revision: 1, status: 'completed', materialIds: ['two'],
+    events: [event('step', { id: 'image-0', state: 'done' }), event('step', { id: 'merge', state: 'done' }),
+      event('end', { revision: 1, status: 'completed', text: '已合并' })] }]);
+  await page.reload();
+  assert.deepEqual([queue().failedImageCount, queue().primary.stage], [0, 3]);
+  await page.previewInSheet();
+  assert.equal(page.data.sheetPreview.id, 'sheet-1');
+});
+
+test('drawer changes revoke only the edited review and save without a stale reference, manual or voice price', async t => {
+  for (const [field, value] of [['unit', '桶'], ['specification', '2kg']]) {
+    const draft = pricedDraft(), shop = draft.customers[0];
+    shop.items.pop();
+    const [fish, other] = shop.items, line = fish.id;
+    Object.assign(fish, { product: '鱼饼', catalogStatus: 'unit_mismatch', quantity: '2', unit: '箱',
+      priceHint: '原报整件「箱」 · 库内仅记 袋 ¥38.00', referencePrices: [{ price: '38', unit: '袋' }] });
+    other.catalogStatus = 'discontinued';
+    const { page, requests, current } = bookFixture(t, draft);
+    const cache = new Map();
+    wx.getStorageSync = key => cache.get(key);
+    wx.setStorageSync = (key, v) => cache.set(key, structuredClone(v));
+    await page.login();
+    page.openOrderSheet(tap({ tab: 'pending' }));
+    const queue = () => page.data.draftSummary.queue;
+    const row = () => page.data.priceDrawerRows[0];
+    const review = id => page.reviewPending(tap({ key: queue().blockers.find(b => b.lineId === id).key }));
+    review(other.id);
+    review(line);
+    const [original, stock] = queue().reviewed;
+    assert.equal(queue().primary.stage, 2);
+    page.selectPriceDrawerRow(tap({ line }));
+    assert.equal(row().refButtons[0].value, '38');
+    const ref = tap({ line, value: '38' });
+    page.applyRefPrice(ref);
+    assert.equal(page.data.activePriceInput, '38');
+    page.toggleDrawerSpec(tap({ line }));
+    page.editPriceDrawerField({ ...tap({ line, field }), detail: { value } });
+    for (const reload of [false, true]) {
+      if (reload) await page.reload();
+      assert.deepEqual(queue().reviewed, [stock]);
+      assert.deepEqual(cache.get('dispatch.agent.reviews'), [stock]);
+      assert.deepEqual(row().refButtons, []);
+      assert.deepEqual(page.data.activePriceRow.refButtons, []);
+      assert.equal(page.data.quickPriceFocus, false);
+      page.applyRefPrice(ref);
+      page.editPriceDrawerPrice({ ...tap({ line }), detail: { value: '38' } });
+      page.toggleQuickPriceRemember();
+      page.applyDrawerSpokenPrices('row', line, '38');
+      page.applyDrawerSpokenPrices('batch', '', '鱼饼38');
+      assert.equal(page.data.priceDrawerRows[1].price, '', '跳过核对中货品不能把报价转填给其它行');
+      assert.equal(page.fillDrawerPrices([{ lineId: line, price: '38' }]), false);
+      assert.deepEqual([row().price, page.data.activePriceInput, row().rememberRegular], ['', '', false]);
+      assert.equal(page.data.priceDrawerDirty, true);
+    }
+    await page.previewInSheet();
+    assert.equal(page.data.sheetPreview, null);
+    await page.savePriceDrawer();
+    const put = requests.find(r => r.method === 'PUT').data.customers[0].items[0];
+    assert.deepEqual([put[field], put.price], [value, null]);
+    assert.equal(current().customers[0].items[0].price, null);
+    assert.equal(queue().primary.stage, 1);
+    assert.deepEqual(queue().blockers.map(b => b.kind), ['measure']);
+    assert.notEqual(queue().blockers[0].review, original);
+    page.applyRefPrice(ref);
+    assert.equal(row().price, '');
+    await page.previewInSheet();
+    assert.equal(requests.some(r => r.path === '/trips/preview' || r.path.endsWith('/prices')), false);
+    review(line);
+    page.selectPriceDrawerRow(tap({ line }));
+    page.toggleQuickPriceRemember();
+    page.editPriceDrawerPrice({ ...tap({ line }), detail: { value: '95' } });
+    await page.savePriceDrawer();
+    assert.equal(current().customers[0].items[0].price, '95');
+    await page.previewInSheet();
+    assert.equal(page.data.sheetPreview.displayTotal, '¥190.00');
+  }
+});
+
+test('reload discards a stale price modal, including its closing animation and remembered customer', async t => {
+  for (const change of ['rebind', 'rename', 'delete', 'customerId', 'lineId', 'product', 'brand', 'specification', 'unit', 'catalogVariantId']) {
+    const draft = order(), customer = draft.customers[0], line = customer.items[0];
+    Object.assign(customer, { customer: '南街', partyId: change === 'rename' ? null : 'south' });
+    line.product = '鱼饼';
+    const { page, setDraft, requests } = setup(t, draft);
+    const toasts = [];
+    wx.showToast = e => toasts.push(e.title);
+    await page.login();
+    page.openPriceEditSheet(tap({ line: line.id }));
+    if (!customer.partyId) page.togglePriceModalCreateAndRemember();
+    page.editPriceModalInput({ detail: { value: '9.50' } });
+    await page.reload();
+    assert.equal(page.data.priceEditSheet.price, '9.50');
+    assert.equal(page.data.priceEditSheet.customerName, '南街');
+    assert.equal(page.data.priceEditSheet.remember || page.data.priceEditSheet.createAndRemember, true);
+    if (change === 'rebind') Object.assign(customer, { customer: '北街', partyId: 'north' });
+    else if (change === 'rename') customer.customer = '北街';
+    else if (change === 'delete') customer.items = [];
+    else if (change === 'customerId') customer.id = 'new-customer';
+    else if (change === 'lineId') line.id = 'new-line';
+    else line[change] = '新值';
+    setDraft({ ...draft, revision: 2 });
+    await page.reload();
+    assert.equal(page.data.priceEditSheet, null, change);
+    assert.equal(page.data.priceEditSheetRender, null, change);
+    assert.equal(page.data.priceEditFocus, false);
+    assert.match(toasts.at(-1), /重新改价/);
+    await page.savePriceEditSheet();
+    assert.equal(requests.some(r => r.path === '/agent/customer-price' || r.path === '/agent/customer-choice'), false);
+  }
+});
+
+test('adopt success immediately retires both previews before an offline reload, manual retry gets fresh cents', async t => {
+  const draft = pricedDraft(), customer = draft.customers[0];
+  customer.items.length = 1;
+  const { page, handle, event, setTurns, card, requests, setDraft } = setup(t, draft);
+  setTurns([{ id: 'chat', revision: 1, status: 'completed', materialIds: [], text: '预览',
+    events: [event('preview', { preview: card }), event('end', { status: 'completed', revision: 1, text: '请确认' })] }]);
+  let held, adopted = false;
+  handle(req => {
+    if (req.path === '/agent/memory') req.ok(priceMemory(draft, adopted ? [] : [{
+      draftCustomerId: customer.id, lineId: 'line-a', customerId: customer.partyId, status: 'exact_match',
+      unitPriceCents: 950, issuedAt: '2026-11-18T12:00:00.000Z', previousDistinctPrice: null }]));
+    else if (req.path === '/trips/preview') req.ok({ preview: { ...previewTrip(draft, true), draftId: draft.id,
+      revision: draft.revision, previewId: 'sheet-' + draft.revision, choices: [customer.partyId] } });
+    else if (req.path === '/agent/price-adopt') {
+      assert.equal(req.data.revision, 1);
+      assert.equal(req.data.lines[0].unitPriceCents, 950);
+      adopted = true;
+      draft.revision++;
+      customer.items[0].price = '9.50';
+      setDraft(draft);
+      req.ok({ revision: 2, adopted: 1 });
+    } else if (req.path === '/agent/conversation' && adopted && !held) held = req;
+    else return false;
+    return true;
+  });
+  await page.login();
+  assert.equal(page.data.turns[0].preview.active, true);
+  page.openOrderSheet(tap({ tab: 'all' }));
+  await page.previewInSheet();
+  assert.equal(page.data.sheetPreview.id, 'sheet-1');
+  const work = page.adoptAllAndPreviewInSheet();
+  await until(() => held);
+  assert.equal(page.data.orderSheetStep, 'list');
+  assert.equal(page.data.sheetPreview, null);
+  assert.equal(page.data.turns[0].preview, null);
+  held.fail();
+  await work;
+  assert.equal(page.data.refreshFailed, true);
+  page.render(); // 原图缩略图等异步完成也会重绘聊天卡。
+  assert.equal(page.data.turns[0].preview, null);
+  assert.equal(page.data.sheetPreview, null);
+  await page.confirmSheetPreview();
+  await page.confirm(tap({ id: card.previewId }));
+  assert.equal(requests.some(r => r.path === '/trips/confirm'), false);
+  assert.equal(requests.filter(r => r.path === '/trips/preview').length, 1);
+  await page.reloadMemory();
+  assert.equal(page.data.refreshFailed, false);
+  assert.equal(page.data.draftSummary.queue.knownTotalCents, 1900);
+  assert.equal(page.data.turns[0].preview.active, false);
+  await page.previewInSheet();
+  assert.equal(page.data.sheetPreview.id, 'sheet-2');
+  assert.equal(page.data.sheetPreview.displayTotal, '¥19.00');
+});
+
+test('reverting or discarding an inline unit edit cannot silently revive the old review', async t => {
+  const draft = order(), fish = draft.customers[0].items[0];
+  Object.assign(fish, { product: '鱼饼', price: null, catalogStatus: 'unit_mismatch', referencePrices: [{ price: '38', unit: '袋' }] });
+  const { page, requests } = bookFixture(t, draft);
+  const edit = value => page.editPriceDrawerField({ ...tap({ line: fish.id, field: 'unit' }), detail: { value } });
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  for (const discard of [false, true]) {
+    page.reviewPending(tap({ key: page.data.draftSummary.queue.blockers[0].key }));
+    assert.equal(page.data.draftSummary.queue.primary.stage, 2);
+    edit('桶');
+    if (discard) page.closeOrderSheet();
+    else edit('箱');
+    assert.equal(page.data.draftSummary.queue.primary.stage, 1);
+    assert.equal(page.data.draftSummary.queue.blockers[0].kind, 'measure');
+    assert.equal(page.data.priceDrawerDirty, false);
+    await page.previewShortcut();
+  }
+  assert.equal(requests.some(r => r.path === '/agent/turns' || r.method === 'PUT'), false);
+});
+
+test('focus: single-photo 19-line order without roundReceipt advances in place, then saves prices and confirms only on tap', async t => {
+  const draft = order();
+  const { page, requests, event, setTurns, current } = bookFixture(t, draft);
+  const shop = draft.customers[0];
+  shop.customer = '宋总';
+  shop.items = Array.from({ length: 19 }, (_, i) => ({
+    ...shop.items[0], id: 'row-' + i, product: ['海螺', '章鱼丸', '牛肉丸'][i] || '货品' + i,
+    sourceMaterialId: 'pic1', quantity: '4', unit: '', price: null,
+  }));
+  const turn = { id: 'single', text: '', materialIds: ['pic1'], revision: 0, status: 'completed', events: [
+    event('change', { lines: ['宋总新增 19 样'] }),
+    event('questions', { questions: require('../code/dist/core/text-order').textOrderQuestions(draft)
+      .map(q => ({ customer: q.name, text: q.issues.join('；'), options: [] })) }),
+    event('end', { revision: 1, status: 'completed', text: '订单本已更新。' }),
+  ] };
+  setTurns([turn]);
+  await page.login();
+  const summary = page.data.draftSummary;
+  assert.equal(page.data.turns[0].roundReceipt, null);
+  assert.deepEqual([summary.reportTurnId, summary.reportTitle, summary.stageText, summary.reportAmount],
+    ['single', '已读 1 张图 · 1 家 19 样', '19 样缺单位', '待填价']);
+  const { draftId, revision, primary } = summary.queue;
+  page.openOrderSheet(tap({ draftId, revision, action: primary.action }));
+  const writes = () => requests.filter(r => r.method === 'PUT');
+  for (let i = 0; i < 19; i++) {
+    const f = page.data.flow;
+    assert.deepEqual([f.phase, f.label, f.done, f.count, f.batch, f.photo, f.product],
+      ['question', '补单位', i, 19, 19 - i, 'pic1', shop.items[i].product]);
+    assert.equal(page.data.draftSummary.currentItem.key, f.key);
+    assert.equal(page.data.orderSheetOpen, true);
+    assert.equal(page.data.lineEditSheet, null);
+    const choose = tap({ key: f.key, unit: '袋' });
+    const saving = page.batchSetMissingUnit(choose);
+    assert.equal(page.data.flow.done, i, '请求尚未返回不能提前跳题');
+    await page.batchSetMissingUnit(choose);
+    await saving;
+    await page.batchSetMissingUnit(choose);
+    assert.equal(writes().length, i + 1, '忙碌和过期按钮都不重复写');
+    assert.equal(writes()[i].data.revision, i + 1);
+    assert.equal(current().customers[0].items.filter(l => l.unit === '袋').length, i + 1);
+  }
+  assert.deepEqual([page.data.flow.phase, page.data.flow.done, page.data.flow.automatic], ['recount', 19, 0]);
+  assert.equal(page.data.draftSummary.pendingCount, 19);
+  await page.enterPrices();
+  for (let i = 0; i < 19; i++) {
+    assert.equal(page.data.shopProgress, '本店 ' + (i + 1) + '/19');
+    assert.equal(page.data.flow.done, i);
+    const id = 'row-' + i;
+    assert.equal(page.data.activePriceLineId, id);
+    page.editPriceDrawerPrice({ ...tap({ line: id }), detail: { value: '1.25' } });
+    if (page.data.activePriceRow.rememberRegular) page.toggleQuickPriceRemember();
+    await page.saveNextPrice();
+    assert.equal(current().customers[0].items[i].price, '1.25');
+  }
+  assert.equal(writes().length, 38);
+  assert.equal(requests.some(r => r.path === '/trips/confirm'), false);
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(page.data.sheetPreview.displayTotal, '¥95.00');
+  await page.confirmSheetPreview();
+  assert.equal(requests.filter(r => r.path === '/trips/confirm').length, 1);
+  assert.equal(page.data.receipt, '1 家 · 19 样 · ¥95.00');
+  assert.equal(page.data.flow, null);
+  assert.equal(page.data.draftSummary, null);
+});
+
+test('focus: a failed inline save preserves quantity and unit, retry reloads before advancing to preview', async t => {
+  const draft = order();
+  const { page, setDraft, requests, handle } = setup(t, draft);
+  const line = draft.customers[0].items[0];
+  line.unit = '';
+  line.price = null;
+  let attempts = 0;
+  let working = draft;
+  handle(req => {
+    if (req.method === 'PUT') {
+      if (++attempts === 1) req.fail();
+      else {
+        working = { ...draft, revision: 2, customers: structuredClone(req.data.customers) };
+        Object.assign(working.customers[0].items[0], { priceSource: 'customer_price', price: '10.20' });
+        setDraft(working);
+        req.ok({ draft: working });
+      }
+    } else if (req.path === '/trips/preview') {
+      req.ok({ preview: { ...previewTrip(working, true), draftId: draft.id, revision: 2, previewId: 'pr', choices: [null] } });
+    } else return false;
+    return true;
+  });
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  const key = page.data.flow.key;
+  page.editFocus(tap({ key, field: 'quantity', delta: 1 }));
+  await page.batchSetMissingUnit(tap({ key, unit: '桶' }));
+  assert.ok(page.data.error);
+  assert.deepEqual([page.data.flow.quantity, page.data.flow.unit, page.data.flow.key], ['3', '桶', key]);
+  await page.batchSetMissingUnit(tap({ key }));
+  assert.equal(page.data.flow.automatic, 1);
+  assert.equal(page.data.flow.phase, 'recount');
+  assert.equal(page.data.draftSummary.reportAmount, '已算 ¥30.60');
+  await page.enterPrices();
+  assert.equal(page.data.orderSheetStep, 'preview');
+  assert.equal(requests.some(r => r.path === '/trips/confirm'), false);
+});
+
+test('focus stage 2: overview enters focus flow, collapse returns to overview, and old tabs stay gone', async t => {
+  const draft = order();
+  draft.customers[0].items[0].unit = '';
+  const { page, requests, handle, setDraft } = setup(t, order());
+  setDraft(draft);
+  let current = draft;
+  handle(req => {
+    if (req.method === 'PUT' && req.path === `/drafts/${draft.id}`) {
+      current = { ...current, revision: current.revision + 1, customers: structuredClone(req.data.customers) };
+      setDraft(current);
+      req.ok({ draft: current });
+      return true;
+    }
+    return false;
+  });
+  await page.onShow();
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetTab, 'all');
+  const q = page.data.draftSummary.queue;
+  assert.equal(q.primary.stage, 1);
+  await page.openOrderSheet(tap({ draftId: q.draftId, revision: q.revision, action: q.primary.action }));
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetTab, 'pending');
+  assert.equal(page.data.flow.phase, 'question');
+  page.requestCloseOrderSheet();
+  assert.equal(page.data.orderSheetOpen, false);
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(page.data.orderSheetOpen, true);
+  assert.equal(page.data.orderSheetTab, 'all');
+  assert.equal(page.data.draftSummary.hasLines, true);
+  assert.equal(requests.some(req => req.method === 'PUT'), false);
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const wxss = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxss'), 'utf8');
+  assert.equal(wxml.includes('order-sheet-tabs'), false);
+  assert.equal(wxml.includes('switchOrderSheetTab'), false);
+  assert.equal(wxss.includes('.order-sheet-tabs'), false);
+  assert.equal(wxss.includes('.seg-item'), false);
+  assert.ok(wxml.includes('class="sheet-pending-entry"'), '全览保留单一主动作入口');
+  assert.ok(wxml.includes('memoryFailed && !choices.length'), '无主动作空单保留重载路径');
+});
+
+test('focus stage 2: report, flow progress, measure controls and recount copy follow the six-screen spec', async t => {
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const wxss = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxss'), 'utf8');
+  const count = (source, token) => source.split(token).length - 1;
+  assert.equal(count(wxml, 'class="battle-report"'), 1, '只有一张当前战报');
+  assert.equal(count(wxml, 'data-draft-id="{{draftSummary.queue.draftId}}"'), 2, '战报与全览各一个当前主动作');
+  assert.equal(count(wxml, '<template is="focus-task"'), 1);
+  assert.equal(count(wxml, 'bindtap="toggleTurnReceipt"'), 1, '新旧回执共用一个分店展开入口');
+  assert.equal(count(wxml, 'class="pending-stage'), 2);
+  assert.ok(wxml.includes('class="pic-summary-row"') && wxml.includes('bindtap="toggleTurnPictures"'));
+  assert.equal(wxml.includes('pics-single'), false, '单图与多图默认折起');
+  const top = wxml.slice(wxml.indexOf('class="trip-pill"'), wxml.indexOf('class="trip-pill-main"'));
+  assert.ok(top.includes('class="trip-pill-top"') && top.includes('data-tab="all"') && top.includes('bindtap="openOrderSheet"'));
+  assert.ok(top.includes('订单本 ›') && !top.includes('<button'), '顶栏保留数量和订单本轻入口');
+  const battle = wxml.slice(wxml.indexOf('class="battle-report"'), wxml.indexOf('bindtap="toggleTurnReceipt"'));
+  assert.ok(battle.includes('draftSummary.stageText') && battle.includes('开始处理第 1 步（共 '));
+  assert.ok(battle.indexOf('draftSummary.queue.failedImageCount > 0') > battle.indexOf('class="battle-meta"'), '漏图条在战报中常显');
+  assert.ok(wxml.indexOf('class="flow-progress"') < wxml.indexOf('class="order-sheet-body drawer-body"'), '进度条在队列滚动区外');
+  assert.ok(wxml.includes('data-delta="-1"') && wxml.includes('data-delta="1"') && wxml.includes('data-field="quantity"'));
+  assert.ok(wxml.includes('wx:if="{{batch>=2}}"') && wxml.includes('data-batch="1"'));
+  const custom = wxml.slice(wxml.indexOf('placeholder="其他单位"'), wxml.indexOf('确定并下一题'));
+  assert.ok(custom.includes('data-key="{{key}}"') && !custom.includes('data-unit') && !custom.includes('data-batch'), '自定义单位按钮只传 key');
+  assert.ok(wxml.includes('自动配出 {{flow.automatic}} 样价格') && !wxml.includes('熟客价自动配出'));
+  assert.ok(wxml.includes('已确认全部归属与规格，还剩 {{draftSummary.pendingCount}} 样待填价'));
+  assert.ok(wxml.includes('bindtap="enterPrices"'));
+  assert.ok(wxml.includes('flow.segments') && wxml.includes('flow.done') && wxml.includes('flow.count') && wxml.includes('draftSummary.reportAmount'));
+  assert.ok(wxml.includes('flow.phase === \'prices\'') && wxml.includes('class="flow-shop"') && wxml.includes('shopProgress'));
+  assert.ok(wxml.includes('toggleQuickPriceRemember') && wxml.includes('applyRefPrice') && wxml.includes('clearQuickPriceInput'));
+  assert.ok(wxml.includes('confirmAndNextPriceRow') && wxml.includes('bindtap="saveNextPrice"') && wxml.includes('一起保存'));
+  assert.ok(wxml.includes('点一下停止'));
+  assert.equal((wxml.match(/bindtap="previewInSheet"/g) || []).length, 1);
+  assert.ok(wxml.includes('class="focus-card issued-receipt"') && wxml.includes('receiptPending'));
+  assert.ok(wxml.includes('<text class="card-title">取货单</text><text class="amount">已生成</text>'));
+  assert.ok(wxml.includes('<text class="card-title">送货单</text><text class="amount">已生成</text>'));
+  assert.ok(wxml.includes('sheetPreview.id + customer.id') && wxml.includes('toggleTurnChanges'));
+  assert.ok(wxml.includes('receiptAt === index') && !wxml.includes('turn.showDeliveryFooter'));
+  assert.ok(wxss.includes('.flow-progress') && wxss.includes('.flow-shop') && wxss.includes('.quick-price-bar') && wxss.includes('.issued-receipt'));
+  const stages = wxml.slice(wxml.indexOf('class="battle-report"'), wxml.indexOf('class="card-btn-primary" disabled="{{busy || polling}}" data-draft-id'));
+  assert.equal((stages.match(/class="focus-head"/g) || []).length, 2, '两步标题与状态共用两端对齐行');
+  assert.ok(wxml.includes('<view class="flow-shop"><text>客户 {{activePriceRow.customerName}}</text><text>{{shopProgress}}</text></view>'));
+  assert.ok(wxml.includes('<text class="muted">¥</text>') && wxml.includes('元 / {{activePriceRow.inputUnit}}'), '单价输入带前缀与单位后缀');
+  assert.ok(wxss.includes('.rc {align-items:center;text-align:center;padding:22rpx 0;border:0;box-shadow:none}'), '复盘卡无黄边');
+  assert.ok(wxss.includes('.quick-price-bar {margin:0 var(--page-x);padding: 16rpx 16rpx 22rpx;border:2rpx solid var(--primary);border-radius:24rpx;overflow:hidden}'));
+  assert.ok(wxss.includes('.flow-shop {display:flex;align-items:center;justify-content:space-between;margin:-16rpx -16rpx 12rpx;padding:16rpx 20rpx;background:var(--primary);border-radius:22rpx 22rpx 0 0;color:#fff;font-weight:700}'));
+  assert.ok(wxss.includes('.ir {flex:none;width:100%;height: 96rpx;justify-content:space-between;padding:0 24rpx}'));
+  assert.ok(wxss.includes('.pending-stage {display:flex;gap:12rpx;padding:12rpx 14rpx;border-radius:16rpx;color:var(--ink-3)}'), '两步状态行同内边距保证右对齐');
+
+  const draft = order();
+  const { page, event, setTurns } = setup(t, draft);
+  setTurns([{ id: 'single-img', text: '', materialIds: ['pic-one'], revision: draft.revision, status: 'completed',
+    events: [event('change', { lines: ['老王新增 1 样'] }), event('end', { status: 'completed', text: '已整理', revision: draft.revision })] }]);
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.draftSummary.reportTurnId, 'single-img');
+  assert.equal(page.data.draftSummary.reportTitle, '已读 1 张图 · 1 家 1 样');
+  assert.equal(page.data.expandedPictureTurns['single-img'], undefined, '单图默认折起');
+  page.toggleTurnPictures(tap({ turn: 'single-img' }));
+  assert.equal(page.data.expandedPictureTurns['single-img'], true);
+  page.toggleTurnPictures(tap({ turn: 'single-img' }));
+});
+
+test('focus stage 2: continuous pricing keeps cross-shop flow, preview expands by shop, and issued receipt opens both lists', async t => {
+  const draft = order();
+  const base = draft.customers[0].items[0];
+  draft.customers[0].items[0] = { ...base, id: 'p1', product: '鱼饼', quantity: '2', unit: '袋', price: null,
+    priceHint: '原报整件 箱 · 库内仅记 袋 ¥38.00', referencePrices: [{ price: '38', unit: '袋' }] };
+  draft.customers.push({ id: 'shop-b', customer: '老李', partyId: null,
+    items: [{ ...base, id: 'p2', product: '虾丸', quantity: '1', unit: '箱', price: null }] });
+  const ctx = bookFixture(t, draft);
+  const toasts = [];
+  wx.showToast = spec => toasts.push(spec.title);
+  await ctx.page.login();
+  const q0 = ctx.page.data.draftSummary.queue;
+  assert.equal(q0.primary.stage, 2);
+  await ctx.page.openOrderSheet(tap({ draftId: q0.draftId, revision: q0.revision, action: q0.primary.action }));
+  assert.equal(ctx.page.data.orderSheetTab, 'pending');
+  assert.equal(ctx.page.data.flow.phase, 'prices');
+  assert.equal(ctx.page.data.activePriceRow.lineId, 'p1');
+  assert.equal(ctx.page.data.activePriceRow.showSpec, false, '次要工具默认折叠');
+  ctx.page.toggleDrawerSpec(tap({ line: 'p1' }));
+  assert.equal(ctx.page.data.activePriceRow.showSpec, true);
+  ctx.page.applyRefPrice(tap({ line: 'p1', value: '38' }));
+  assert.equal(ctx.page.data.activePriceRow.price, '38');
+  assert.equal(ctx.page.data.activePriceRow.rememberRegular, false);
+  await ctx.page.saveNextPrice();
+  assert.equal(ctx.page.data.activePriceRow.lineId, 'p2');
+  assert.equal(ctx.page.data.activePriceRow.customerName, '老李');
+  assert.equal(ctx.page.data.shopProgress, '本店 1/1');
+  assert.ok(toasts.some(title => /下一家 · 老李/.test(title)), '跨店切换保留轻提示');
+  ctx.page.editPriceDrawerPrice({ ...tap({ line: 'p2' }), detail: { value: '20' } });
+  await ctx.page.saveNextPrice();
+  assert.equal(ctx.page.data.orderSheetStep, 'preview');
+  const customerId = ctx.page.data.sheetPreview.customers[0].id;
+  const expandKey = ctx.page.data.sheetPreview.id + customerId;
+  ctx.page.toggleTurnChanges(tap({ turn: expandKey }));
+  assert.equal(ctx.page.data.expandedChangeTurns[expandKey], true, '预览按订单+门店键展开');
+  await ctx.page.confirmSheetPreview();
+  assert.equal(ctx.page.data.confirmed, true);
+  assert.match(ctx.page.data.receipt, /^2 家 · 2 样 · ¥96\.00$/);
+  assert.equal(ctx.page.data.receiptPending, false);
+  ctx.page.showPickingList();
+  assert.equal(ctx.navigation.at(-1), '/pages/trip-picking/index');
+  ctx.page.openDelivery();
+  assert.equal(ctx.navigation.at(-1), '/pages/trip-delivery/index');
+
+  const pending = order();
+  pending.customers[0].items[0].price = null;
+  const partial = setup(t, pending);
+  partial.setConfirmed(true, 'pre-existing');
+  await partial.page.onShow();
+  await partial.page.login();
+  assert.match(partial.page.data.receipt, /待填价/);
+  assert.equal(partial.page.data.receiptPending, true, '部分缺价按已确认原稿单独提示');
+});
+
+test('focus visual fixes: confirmed hides recording questions, keeps delivery follow-ups, and receipts align status right', async t => {
+  const draft = order();
+  const { page, event, setTurns, setConfirmed } = setup(t, draft);
+  setConfirmed(true, 'pre-1');
+  const recording = { id: 'rec', text: '', materialIds: [], revision: draft.revision, status: 'completed', events: [
+    event('questions', { questions: [{ customer: '宋总', text: '墨鱼丸：请补齐单位', options: [] }] }),
+    event('end', { status: 'completed', text: '请确认', revision: draft.revision }),
+  ] };
+  setTurns([recording]);
+  await page.onShow();
+  await page.login();
+  assert.equal(page.data.confirmed, true);
+  assert.equal(page.data.turns[0].canAnswer, false);
+  assert.equal(page.data.turns[0].questions.length, 1, '旧录单追问数据仍在，由确认态模板隐藏');
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  assert.ok(wxml.includes('<block wx:if="{{confirmed}}"><block wx:for="{{turn.questions}}" wx:for-item="question" wx:key="key"><view wx:if="{{turn.canAnswer}}" class="focus-card">'));
+  const follow = { id: 'follow', text: '老王只收一箱', materialIds: [], revision: draft.revision, status: 'completed', events: [
+    event('plan', { steps: [{ id: 'intent', text: '理解' }, { id: 'delivery-check', text: '核对送货' }] }),
+    event('questions', { questions: [{ customer: '老王', text: '现场少收怎么处理？', options: ['按实收', '补价'] }] }),
+    event('end', { status: 'completed', text: '请核对', revision: draft.revision }),
+  ] };
+  setTurns([recording, follow]);
+  await page.onShow();
+  assert.equal(page.data.turns[0].canAnswer, false, '历史录单题不再显示确认徽标');
+  assert.equal(page.data.turns[1].canAnswer, true, '送货现场追问在确认态仍可回答');
+  assert.equal(page.data.turns[1].questions.length, 1);
+  assert.ok(page.data.turns[1].questions[0].options.length);
+  assert.ok(wxml.includes('<text class="card-title">取货单</text><text class="amount">已生成</text>'));
+  assert.ok(wxml.includes('<text class="card-title">送货单</text><text class="amount">已生成</text>'));
+});
+
+const wcc = '/Applications/wechatwebdevtools.app/Contents/Resources/app.asar.unpacked/node_modules/wcc-exec/wcc';
+function compileAgentTemplate() {
+  const source = 'code/miniprogram/pages/agent/index.wxml';
+  const ctx = { window: {}, console };
+  const compiled = require('node:child_process').execFileSync(wcc, [source], { encoding: 'utf8', maxBuffer: 4 << 20 });
+  require('node:vm').runInNewContext(compiled, ctx);
+  const render = ctx.$gwx(source);
+  return data => {
+    const nodes = [];
+    function walk(n) {
+      if (typeof n !== 'object') return String(n);
+      nodes.push(n);
+      return (n.children || []).map(walk).join('');
+    }
+    const text = walk(render(JSON.parse(JSON.stringify(data))));
+    return {
+      text, nodes,
+      count: method => nodes.filter(n => [n.attr?.bindtap, n.attr?.catchtap].includes(method)).length,
+      attr: (name, value) => nodes.filter(n => n.attr && (value === undefined ? n.attr[name] !== undefined : n.attr[name] === value)),
+      srcs: () => nodes.map(n => n.attr && n.attr.src).filter(Boolean),
+    };
+  };
+}
+
+test('WCC: focus screens mount a single price bar only in step 2, delivery follows the receipt', { skip: !fs.existsSync(wcc) }, async t => {
+  const render = compileAgentTemplate();
+  const draft = order(), line = draft.customers[0].items[0];
+  const { page, setTurns, event, current } = bookFixture(t, draft);
+  Object.assign(line, { unit: '', price: null });
+  const original = { id: 'photo', materialIds: ['p'], revision: 0, text: '', status: 'completed',
+    events: [event('change', { lines: ['新增 1 行'] }), event('end', { status: 'completed', revision: 1 })] };
+  setTurns([original]);
+  const check = (voice, save = 0) => {
+    const tree = render(page.data);
+    assert.equal(tree.count('toggleBatchVoicePrice'), voice);
+    assert.equal(tree.count('saveNextPrice'), save);
+    assert.equal(tree.count('toggleQuickPriceRemember'), save);
+    return tree;
+  };
+  await page.login();
+  assert.match(check(0).text, /订单本 ›.*本趟订单 · 已整理/);
+  page.openOrderSheet(tap({ tab: 'all' }));
+  check(0);
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  assert.equal(page.data.flow.phase, 'question');
+  check(0);
+  await page.batchSetMissingUnit(tap({ key: page.data.flow.key, unit: '袋' }));
+  assert.equal(page.data.flow.phase, 'recount');
+  assert.match(check(0).text, /还剩 1 样待填价/);
+  await page.enterPrices();
+  assert.match(check(1, 1).text, /不自动建档记价/);
+  page.closeQuickPriceBar();
+  check(1);
+  await page.previewInSheet();
+  assert.equal(check(0).count('confirmSheetPreview'), 1);
+  page.toggleBatchVoicePrice();
+  assert.equal(page.data.drawerVoicePhase, '');
+  page.backToSheetList();
+  page.selectPriceDrawerRow(tap({ line: line.id }));
+  page.editPriceDrawerPrice({ ...tap({ line: line.id }), detail: { value: '32.50' } });
+  assert.match(check(1, 1).text, /元 \/ 袋/);
+  await page.saveNextPrice();
+  assert.equal(check(0).count('confirmSheetPreview'), 1);
+  assert.equal(previewTrip(current(), true).totalCents, 6500);
+  page.backToSheetList();
+  page.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(check(0).count('previewInSheet'), 1);
+  await page.previewInSheet();
+  await page.confirmSheetPreview();
+  assert.match(check(0).text, /已确认出单/);
+  setTurns([original, { ...original, id: 'delivery', materialIds: [], text: '现在送哪家',
+    events: [event('plan', { steps: [{ id: 'delivery-check', text: '核对送货' }] }),
+      event('questions', { questions: [{ text: '送哪家门店？', customer: '', options: ['甲', '乙'] }] }),
+      event('end', { revision: current().revision, status: 'completed' })] }]);
+  await page.reload();
+  const delivered = check(0);
+  assert.match(delivered.text, /已确认出单.*现在送哪家.*送哪家门店/);
+  assert.equal(delivered.count('nextTrip'), 1);
+  const empty = bookFixture(t, order());
+  empty.setDraft(emptyTrip(() => 'empty'));
+  await empty.page.login();
+  empty.page.openOrderSheet(tap({ tab: 'pending' }));
+  assert.equal(render(empty.page.data).count('toggleBatchVoicePrice'), 0);
+});
+
+test('read-only, failed and preview turns retain unresolved questions with a current manual review path', async t => {
+  const d = order(), { page, setTurns, event, requests, card } = bookFixture(t, d);
+  const q = { text: '客户名称应为甲店还是甲店南店？', customer: '甲店', options: ['甲店', '甲店南店'] };
+  const turn = (id, events, status = 'completed') => ({ id, status, text: id, revision: 1, materialIds: [],
+    events: [...events, event('end', { revision: 1, status, text: '' })] });
+  const history = [turn('ask', [event('questions', { questions: [q] })])];
+  setTurns(history);
+  await page.login();
+  for (const next of [turn('查一下取货情况', []), turn('失败', [], 'failed'), turn('帮我预览一下', [event('preview', { preview: card })])]) {
+    history.push(next);
+    setTurns(history);
+    await page.reload();
+    assert.equal(page.data.draftSummary.queue.primary.stage, 1);
+    assert.equal(page.data.pendingQuestions[0].canAnswer, false);
+    await page.answer(tap({ turn: 'ask', option: '甲店' }));
+    await page.previewShortcut();
+    await page.previewInSheet();
+    await page.confirm(tap({ id: card.previewId }));
+    page.setData({ sheetPreview: { id: card.previewId }, orderSheetStep: 'preview' });
+    await page.confirmSheetPreview();
+    assert.equal(page.data.flow.task.kind, 'question');
+    assert.ok(!requests.some(r => ['/agent/turns', '/trips/preview', '/trips/confirm'].includes(r.path)));
+  }
+  let confirm = false;
+  wx.showModal = spec => spec.success({ confirm });
+  const review = () => page.reviewPending(tap({ key: page.data.flow.key }));
+  review();
+  assert.equal(page.data.draftSummary.queue.blockerCount, 1);
+  confirm = true;
+  review();
+  await page.reload();
+  assert.equal(page.data.draftSummary.queue.primary.stage, 3);
+  await page.enterPrices();
+  await page.confirmSheetPreview();
+  assert.equal(requests.filter(r => r.path === '/trips/confirm').length, 1);
+});
+
+test('remember choice follows untouched rows through save, reopen and batch voice, never creates an unrequested account', async t => {
+  for (const partyId of ['known', null]) {
+    const d = pricedDraft();
+    d.customers[0].partyId = partyId;
+    const { page, requests } = bookFixture(t, d);
+    await page.login();
+    page.openOrderSheet(tap({ tab: 'pending' }));
+    for (const line of ['line-b', 'line-c', 'line-a']) {
+      page.selectPriceDrawerRow(tap({ line }));
+      assert.equal(page.data.activePriceRow.rememberRegular, !!partyId);
+      if (partyId) page.toggleQuickPriceRemember();
+    }
+    page.editPriceDrawerPrice({ ...tap({ line: 'line-a' }), detail: { value: '12' } });
+    await page.saveNextPrice();
+    assert.equal(page.data.activePriceLineId, 'line-b');
+    assert.equal(page.data.activePriceRow.rememberRegular, false);
+    page.closeOrderSheet();
+    page.openOrderSheet(tap({ tab: 'pending' }));
+    await page.reload();
+    assert.deepEqual(page.data.priceDrawerRows.map(row => row.rememberRegular), [false, false]);
+    page.applyDrawerSpokenPrices('batch', '', '馄饨十五元，汤圆九元');
+    assert.equal(page.data.priceDrawerFilledCount, 2);
+    await page.savePriceDrawer();
+    assert.equal(requests.filter(r => r.method === 'PUT').length, 2);
+    assert.ok(!requests.some(r => r.path.startsWith('/customers') || r.path === '/agent/customer-choice'));
+  }
+});
+
+test('deleting while editing keeps the active line across hide/show only until the original undo deadline', async t => {
+  const d = pricedDraft(), { page, current } = bookFixture(t, d);
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  page.selectPriceDrawerRow(tap({ line: 'line-a' }));
+  page.editPriceDrawerPrice({ ...tap({ line: 'line-a' }), detail: { value: '8.15' } });
+  const remove = () => page.deleteDraftLine(tap({ customer: d.customers[0].id, line: 'line-b' }));
+  await remove();
+  const deadline = page.undoUntil;
+  page.onHide();
+  await page.onShow();
+  assert.equal(page.data.activePriceLineId, 'line-a');
+  assert.equal(page.data.activePriceInput, '8.15');
+  assert.equal(page.data.undoDeleteBar.lineId, 'line-b');
+  assert.ok(page.undoUntil <= deadline + 1);
+  await page.undoDeleteLine();
+  assert.equal(current().customers[0].items.length, 3);
+  await remove();
+  page.onHide();
+  page.undoUntil = Date.now() - 1;
+  await page.onShow();
+  assert.equal(page.deletedLine, null);
+  assert.equal(page.data.undoDeleteBar, null);
+});
+
+test('price PUT and delayed or lost responses lock both previews until authoritative reconciliation', async t => {
+  for (const failure of ['GET', 'PUT', 'before-write']) {
+    const d = order(), line = d.customers[0].items[0];
+    line.price = null;
+    const { page, requests, setDraft, setTurns, event, handle, card } = setup(t, d);
+    setTurns([{ id: 'chat', text: '预览', materialIds: [], revision: 1, status: 'completed',
+      events: [event('preview', { preview: card }), event('end', { revision: 1, status: 'completed' })] }]);
+    await page.login();
+    assert.ok(page.data.turns[0].preview.active);
+    page.openOrderSheet(tap({ tab: 'pending' }));
+    page.selectPriceDrawerRow(tap({ line: line.id }));
+    let pause, writes = 0, failed = false;
+    handle(r => {
+      if (r.method === 'PUT') {
+        if (failure === 'before-write' && !failed) { failed = true; r.fail(); return true; }
+        setDraft({ ...d, revision: ++writes + 1, customers: r.data.customers });
+        if (failure === 'PUT') r.fail();
+        else r.ok({});
+      } else if (r.path === '/agent/conversation' && failure === 'GET' && !failed) {
+        failed = true;
+        pause = r.fail;
+      } else return false;
+      return true;
+    });
+    if (failure === 'PUT') page.applyDrawerSpokenPrices('row', line.id, '八块八');
+    else page.editPriceDrawerPrice({ ...tap({ line: line.id }), detail: { value: '8.8' } });
+    assert.equal(page.data.turns[0].preview, null);
+    page.setData({ sheetPreview: { id: 'old' } });
+    const saving = page.savePriceDrawer();
+    await settle();
+    if (failure === 'GET') {
+      assert.equal(page.data.sheetPreview, null);
+      await page.confirm(tap({ id: card.previewId }));
+      pause();
+    }
+    await saving;
+    assert.equal(page.data.refreshFailed, true);
+    if (failure !== 'before-write') {
+      page.closeOrderSheet();
+      page.openOrderSheet(tap({ tab: 'pending' }));
+    }
+    await page.confirm(tap({ id: card.previewId }));
+    await page.confirmSheetPreview();
+    await page.savePriceDrawer();
+    assert.equal(requests.filter(r => r.path === '/trips/confirm').length, 0);
+    assert.equal(requests.filter(r => r.method === 'PUT').length, 1);
+    await page.reloadMemory();
+    if (failure === 'before-write') {
+      await page.savePriceDrawer();
+      const puts = requests.filter(r => r.method === 'PUT');
+      assert.equal(puts.length, 2);
+      assert.equal(puts[0].data.requestId, puts[1].data.requestId);
+    }
+    assert.equal(writes, 1);
+    assert.equal(page.data.draftSummary.knownTotalCents, 1760);
+    assert.equal(page.data.refreshFailed, false);
+  }
+});
+
+test('price voice cannot confirm while recording and ignores delayed transcripts outside their original context', async t => {
+  for (const interrupt of ['preview', 'close', 'all', 'hide', 'revision', 'party', 'trip', 'turn', 'none']) {
+    const d = order(), line = d.customers[0].items[0];
+    line.price = null;
+    const { page, requests, setDraft, setTurns, event, handle, card } = setup(t, d);
+    const turn = { id: 'chat', text: '预览', materialIds: [], revision: 1, status: 'completed',
+      events: [event('preview', { preview: card }), event('end', { revision: 1, status: 'completed' })] };
+    setTurns([turn]);
+    await page.login();
+    page.openOrderSheet(tap({ tab: 'pending' }));
+    page.selectPriceDrawerRow(tap({ line: line.id }));
+    let reply, start, stop;
+    Object.assign(wx, {
+      authorize: o => o.success(),
+      getRecorderManager: () => ({
+        onStart(f) { start = f; }, onStop(f) { stop = f; }, onError() {}, onInterruptionBegin() {},
+        start() { start(); }, stop() { stop({ tempFilePath: 'voice.pcm', duration: 1000 }); },
+      }),
+      getFileSystemManager: () => ({ readFile: o => o.success({ data: new ArrayBuffer(32000) }) }),
+      arrayBufferToBase64: b => Buffer.from(b).toString('base64'),
+    });
+    handle(r => {
+      if (r.path !== '/agent/transcription') return false;
+      reply = () => r.ok({ draftId: d.id, revision: 1, text: '水饺32.50元' });
+      return true;
+    });
+    page.toggleBatchVoicePrice();
+    assert.equal(page.data.drawerVoicePhase, '录音中');
+    await page.confirm(tap({ id: card.previewId }));
+    await page.previewInSheet();
+    assert.equal(page.data.orderSheetStep, 'list');
+    page.setData({ busy: true });
+    page.toggleBatchVoicePrice();
+    page.setData({ busy: false });
+    await settle();
+    assert.equal(page.data.drawerVoicePhase, '正在识别');
+    await page.confirm(tap({ id: card.previewId }));
+    if (interrupt === 'preview') page.setData({ orderSheetStep: 'preview', sheetPreview: { id: 'stale' } });
+    if (interrupt === 'close') page.closeOrderSheet();
+    if (interrupt === 'all') page.openOrderSheet(tap({ tab: 'all' }));
+    if (interrupt === 'hide') page.onHide();
+    if (['revision', 'party', 'trip', 'turn'].includes(interrupt)) {
+      const next = structuredClone(d);
+      if (interrupt === 'revision') next.revision++;
+      if (interrupt === 'party') next.customers[0].partyId = 'different';
+      if (interrupt === 'trip') next.id = 'other';
+      if (interrupt === 'turn') setTurns([turn, { ...turn, id: 'new' }]);
+      setDraft(next);
+      await page.reload();
+    }
+    await page.confirmSheetPreview();
+    reply();
+    await settle();
+    assert.equal(page.data.priceDrawerDirty, interrupt === 'none', interrupt);
+    if (interrupt === 'none') {
+      assert.equal(page.data.activePriceInput, '32.5');
+      assert.equal(page.data.turns[0].preview, null);
+      await page.confirm(tap({ id: card.previewId }));
+    }
+    assert.equal(page.data.drawerVoicePhase, '');
+    assert.equal(requests.filter(r => r.path === '/trips/confirm' || r.method === 'PUT').length, 0);
+  }
+});
+
+test('individual quote confirmation restores 2850 cents after catalog reassessment, with no batch replay', async t => {
+  const d = order(), shop = d.customers[0];
+  const { page, setDraft, handle, requests } = setup(t, d);
+  const plain = { ...shop.items[0], unit: '', price: null, product: '虾丸' };
+  const quoted = { ...plain, id: 'quote', product: '海螺', price: '28.50', priceSource: 'spoken' };
+  shop.items = [plain, { ...plain, id: 'b', product: '蟹棒' }, quoted];
+  let current = d;
+  handle(r => {
+    if (r.method === 'PUT') {
+      const customers = structuredClone(r.data.customers);
+      if (r.data.revision === 1) assert.deepEqual(customers[0].items[2], quoted);
+      else Object.assign(customers[0].items[2], { price: '13.80', priceSource: 'catalog' });
+      current = { ...current, revision: current.revision + 1, customers };
+      setDraft(current);
+      r.ok({ draft: current });
+    } else if (r.path === '/agent/customer-price') {
+      assert.equal(r.data.revision, 3);
+      assert.equal(r.data.lineId, quoted.id);
+      assert.equal(r.data.unitPriceCents, 2850);
+      assert.ok(!r.data.rememberRegular);
+      Object.assign(current.customers[0].items[2], { price: '28.50', priceSource: 'manual' });
+      current.revision++;
+      setDraft(current);
+      r.ok({});
+    } else return false;
+    return true;
+  });
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  assert.equal(page.data.flow.batch, 2);
+  const first = tap({ key: page.data.flow.key, unit: '袋', batch: 1 });
+  await page.batchSetMissingUnit(first);
+  await page.batchSetMissingUnit(first);
+  await page.batchSetMissingUnit(tap({ key: page.data.flow.key, unit: '袋', batch: 1 }));
+  assert.equal(requests.filter(r => r.method === 'PUT').length, 1);
+  assert.equal(page.data.flow.batch, 0);
+  assert.equal(page.data.flow.quote, '28.50');
+  await page.batchSetMissingUnit(tap({ key: page.data.flow.key, unit: '袋' }));
+  assert.equal(previewTrip(current, true).totalCents, 5700);
+  assert.equal(page.data.draftSummary.knownTotalCents, 5700);
+});
+
+function interruptedQuote(t, source, fault) {
+  const draft = order(), ctx = setup(t, draft);
+  const shop = draft.customers[0], line = shop.items[0];
+  Object.assign(line, { product: '海螺', unit: '', price: '28.50', priceSource: source });
+  shop.items.push({ ...line, id: 'other', product: '虾丸', price: null, priceSource: null, unit: '袋' });
+  let puts = 0, prices = 0, issued = 0, preview;
+  const failOnce = cause => {
+    if (fault !== cause) return false;
+    fault = '';
+    return true;
+  };
+  ctx.handle(r => {
+    if (r.method === 'PUT') {
+      const saved = wx.getStorageSync('dispatch.agent.quote');
+      assert.equal(saved.draftId, draft.id);
+      assert.equal(saved.priceSource, source);
+      assert.equal(saved.price, '28.50');
+      assert.equal(saved.lineId, line.id);
+      assert.equal(saved.targetUnit, '袋');
+      assert.equal(r.data.revision, draft.revision);
+      assert.equal(r.data.customers[0].items[0].unit, '袋');
+      assert.deepEqual(r.data.customers[0].items[1], shop.items[1]);
+      if (failOnce('putOffline')) { r.fail(); return true; }
+      puts++;
+      Object.assign(line, { unit: '袋', price: '13.80', priceSource: 'catalog' });
+      draft.revision++;
+      if (failOnce('putLost')) r.fail();
+      else r.ok({ draft: structuredClone(draft) });
+    } else if (r.path === '/agent/customer-price') {
+      assert.equal(r.data.draftCustomerId, shop.id);
+      assert.equal(r.data.lineId, line.id);
+      assert.equal(r.data.revision, draft.revision);
+      assert.equal(r.data.unitPriceCents, 2850);
+      assert.ok(!r.data.rememberRegular);
+      if (failOnce('priceOffline') || failOnce('retry')) r.fail();
+      else if (failOnce('409')) {
+        shop.items[1].quantity = '5';
+        draft.revision++;
+        r.ok({ error: 'draft_changed', message: '草稿已变化' }, 409);
+      } else if (failOnce('500')) r.ok({ error: 'unavailable', message: '服务中断' }, 500);
+      else {
+        prices++;
+        Object.assign(line, { price: '28.50', priceSource: 'manual' });
+        draft.revision++;
+        if (failOnce('priceLost')) r.fail();
+        else r.ok({});
+      }
+    } else if (r.path === '/trips/preview') {
+      preview = { ...previewTrip(draft, true), draftId: draft.id, revision: draft.revision, previewId: 'final', choices: [null] };
+      r.ok({ preview });
+    } else if (r.path === '/trips/confirm') {
+      assert.equal(r.data.previewId, preview.previewId);
+      issued = preview.totalCents;
+      ctx.setConfirmed(true, preview.previewId);
+      r.ok({ picking: [] });
+    } else return false;
+    return true;
+  });
+  return { ...ctx, draft, shop, line, result: () => ({ puts, prices, issued }) };
+}
+
+async function startQuote(ctx) {
+  const { page } = ctx;
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  const original = tap({ key: page.data.flow.key, unit: '袋' });
+  await page.batchSetMissingUnit(original);
+  return original;
+}
+
+async function assertIssueBlocked(page, requests, id) {
+  assert.equal(page.data.draftSummary.queue.primary.stage, 1);
+  await page.previewShortcut();
+  await page.previewInSheet();
+  await page.confirm(tap({ id }));
+  page.setData({ sheetPreview: { id }, orderSheetStep: 'preview' });
+  await page.confirmSheetPreview();
+  assert.ok(!requests.some(r => ['/agent/turns', '/trips/preview', '/trips/confirm'].includes(r.path)));
+  page.backToSheetList();
+}
+
+for (const source of ['spoken', 'manual']) for (const fault of [
+  'putOffline', 'putLost', 'priceOffline', '409', '500', 'priceLost', 'retry',
+]) test('quoted unit reconciles ' + source + ' after ' + fault + ' before either confirmation', async t => {
+  const ctx = interruptedQuote(t, source, fault);
+  const { draft, requests, pageFor, event, setTurns, result } = ctx;
+  let { page } = ctx;
+  const original = await startQuote(ctx);
+  assert.equal(page.data.flow.task.kind, 'quote');
+  assert.match(page.data.flow.task.message, /恢复 ¥28.50\/袋/);
+  if (!fault.startsWith('put')) assert.equal(wx.getStorageSync('dispatch.agent.quote').revision, 2);
+  await assertIssueBlocked(page, requests, 'old');
+  if (fault === 'retry') {
+    const before = requests.length;
+    await page.batchSetMissingUnit(original);
+    assert.equal(requests[before].path, '/agent/conversation');
+  } else {
+    page.onHide();
+    page = pageFor('agent');
+    t.after(() => page.onHide());
+    if (ctx.line.unit) {
+      const preview = { ...previewTrip(draft, true), draftId: draft.id, revision: draft.revision, previewId: 'old', choices: [null] };
+      setTurns([{ id: 'chat', revision: draft.revision, text: '帮我预览一下', status: 'completed', materialIds: [],
+        events: [event('preview', { preview }), event('end', { revision: draft.revision, status: 'completed' })] }]);
+    }
+    await page.onShow();
+    if (fault !== 'priceLost') {
+      await page.reload();
+      if (ctx.line.unit) assert.equal(page.data.turns[0].preview.active, false);
+      page.openOrderSheet(tap({ tab: 'pending' }));
+      await assertIssueBlocked(page, requests, 'old');
+      assert.equal(page.data.flow.task.kind, 'quote');
+      const before = requests.length;
+      await page.batchSetMissingUnit(tap({ key: page.data.flow.key }));
+      assert.equal(requests[before].path, '/agent/conversation');
+    }
+  }
+  assert.ok(!wx.getStorageSync('dispatch.agent.quote'));
+  assert.equal(page.data.draftSummary.queue.blockerCount, 0);
+  assert.equal(page.data.draftSummary.knownTotalCents, 5700);
+  if (fault === '409') assert.equal(ctx.shop.items[1].quantity, '5');
+  if (!page.data.orderSheetOpen) page.openOrderSheet(tap({ tab: 'all' }));
+  await page.previewInSheet();
+  await page.confirmSheetPreview();
+  assert.deepEqual(result(), { puts: 1, prices: 1, issued: 5700 });
+  assert.equal(requests.filter(r => r.path === '/trips/confirm').length, 1);
+  assert.equal(requests.filter(r => r.path.startsWith('/customers')).length, 0);
+});
+
+test('quote retry requires explicit review after reassignment, product changes or a new human price', async t => {
+  const render = fs.existsSync(wcc) && compileAgentTemplate();
+  for (const source of ['manual', 'spoken']) for (const change of [
+    ({ shop }) => { shop.partyId = '北店'; }, ({ shop }) => { shop.customer = '北店'; },
+    ({ line }) => { line.brand = '新品牌'; }, ({ line }) => { line.specification = '500g'; },
+    ({ line }) => { line.product = '虾饼'; }, ({ line }) => { line.unit = '箱'; },
+    ({ line }) => Object.assign(line, { price: '45.50', priceSource: 'manual' }),
+    ({ line }) => Object.assign(line, { price: '45.50', priceSource: 'spoken' }),
+    ({ shop }) => { shop.items.shift(); },
+  ]) {
+    const ctx = interruptedQuote(t, source, 'priceOffline'), { page, requests, draft } = ctx;
+    await startQuote(ctx);
+    if (render) assert.match(render(page.data).text, /恢复 ¥28.50\/袋/);
+    change(ctx); draft.revision++;
+    let confirm = false;
+    wx.showModal = spec => spec.success({ confirm });
+    const retry = () => page.batchSetMissingUnit(tap({ key: page.data.flow.key }));
+    await retry();
+    await page.reload();
+    assert.equal(page.data.flow.task.kind, 'quote');
+    if (render) assert.match(render(page.data).text, /重新核对报价/);
+    await assertIssueBlocked(page, requests, 'old');
+    confirm = true;
+    await retry();
+    assert.equal(page.quote, null);
+    assert.equal(requests.filter(r => r.path === '/agent/customer-price').length, 1);
+    assert.equal(ctx.result().prices, 0);
+  }
+});
+
+test('quote fence cannot start without durable storage and never follows a confirmed or replaced trip', async t => {
+  for (const state of ['storage', 'confirmed', 'replaced']) {
+    const ctx = interruptedQuote(t, 'spoken', 'priceOffline');
+    if (state === 'storage') wx.setStorageSync = () => { throw Error('storage full'); };
+    await startQuote(ctx);
+    if (state === 'storage') {
+      assert.equal(ctx.requests.filter(r => r.method === 'PUT').length, 0);
+      assert.equal(ctx.page.data.flow.task.kind, 'measure');
+    } else {
+      if (state === 'confirmed') ctx.setConfirmed(true, 'issued');
+      else ctx.setDraft({ ...order(), id: 'next' });
+      await ctx.page.reload();
+      assert.equal(ctx.page.quote, null);
+      assert.ok(!wx.getStorageSync('dispatch.agent.quote'));
+    }
+  }
+});
+
+test('a third-turn new line reopens the same customer question at all four entry points after review and restart', async t => {
+  const draft = order(), { page, pageFor, requests, event, setTurns } = bookFixture(t, draft);
+  const shop = draft.customers[0];
+  shop.customer = '甲店';
+  shop.items[0].product = '豆皮';
+  const q = { text: '客户名称应为甲店还是甲店南店？', customer: '甲店', options: ['甲店', '甲店南店'] };
+  const ask = () => event('questions', { questions: [{ ...q }] });
+  const turn = (id, text, ...events) => ({ id, text, materialIds: [], status: 'completed', revision: draft.revision,
+    events: [...events, event('end', { revision: draft.revision, status: 'completed' })] });
+  const turns = [turn('first', '甲店豆皮2箱', ask()), turn('read', '查一下取货情况')];
+  setTurns(turns);
+  wx.showModal = spec => spec.success({ confirm: true });
+  await page.login();
+  page.openOrderSheet(tap({ tab: 'pending' }));
+  const old = tap({ key: page.data.flow.key });
+  page.reviewPending(old);
+  assert.equal(page.data.draftSummary.queue.blockerCount, 0);
+  page.onHide();
+  draft.revision++;
+  shop.items.push({ ...shop.items[0], id: 'shrimp', product: '虾丸', unit: '袋' });
+  turns.push(turn('third', '甲店虾丸2袋，这次也可能是甲店南店。', event('change', { lines: ['新增虾丸'] }), ask()));
+  const next = pageFor('agent');
+  t.after(() => next.onHide());
+  await next.onShow();
+  await next.reload();
+  assert.equal(next.data.pendingQuestions.length, 1);
+  assert.equal(next.data.pendingQuestions[0].turnId, 'third');
+  assert.equal(next.data.pendingQuestions[0].canAnswer, true);
+  assert.equal(next.data.draftSummary.queue.blockers[0].turnId, 'third');
+  await next.answer(tap({ turn: 'first', option: '甲店' }));
+  next.reviewPending(old);
+  next.openOrderSheet(tap({ action: 'openPending', tab: 'pending' }));
+  await assertIssueBlocked(next, requests, 'old');
+  const preview = { ...previewTrip(draft, true), draftId: draft.id, revision: draft.revision, previewId: 'chat', choices: [null] };
+  turns.push(turn('preview', '帮我预览一下', event('preview', { preview })));
+  await next.reload();
+  next.openOrderSheet(tap({ tab: 'all' }));
+  assert.equal(next.data.turns.at(-1).preview.active, false);
+  await next.answer(tap({ turn: 'third', option: '甲店' }));
+  await assertIssueBlocked(next, requests, 'chat');
+  assert.equal(next.data.flow.task.turnId, 'third');
+  next.reviewPending(tap({ key: next.data.flow.key }));
+  await next.reload();
+  assert.equal(next.data.draftSummary.queue.primary.stage, 3);
+  await next.previewInSheet();
+  await next.confirmSheetPreview();
+  assert.equal(requests.filter(r => r.path === '/trips/confirm').length, 1);
+});
+
+test('empty state A: frameless upload, hidden empty top bar, image-left mic-right composer, and WCC render tree', { skip: !fs.existsSync(wcc) }, async t => {
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const wxss = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxss'), 'utf8');
+  assert.ok(wxml.includes('<text class="welcome-title">直接传截图，剩下交给我</text>'));
+  assert.equal(wxml.includes('嗨！老白'), false, '不保留按昵称拼接的问候前缀');
+  assert.equal(wxml.includes('发微信订单截图、直接说话或打字，自动匹配货品库原价并整理出单。'), false, '删除标题下灰字说明');
+  assert.equal(wxml.includes('直接说话报单'), false, '删除欢迎卡次按钮');
+  assert.equal(wxml.includes('批量传订单截图'), false, '主按钮使用新文案');
+  assert.ok(wxml.includes('上传截图（最多 9 张）'));
+  for (const banned of ['sample-chips', 'sample-chip', 'samplePrompts', 'fillSamplePrompt', 'startVoiceFromWelcome',
+    'toggleInputMode', 'voice-wrap', 'voice-pad', 'keyboard.svg']) {
+    assert.equal(wxml.includes(banned), false, `欢迎页/输入栏旧结构应移除 ${banned}`);
+  }
+  for (const banned of ['.sample-chip', '.sample-chips', '.voice-wrap', '.voice-pad', '.voice-icon', '.welcome-head']) {
+    assert.equal(wxss.includes(banned), false, `旧欢迎页/语音样式应移除 ${banned}`);
+  }
+  assert.ok(wxml.includes('memoryFailed || deliverySummary || (draftSummary && (draftSummary.hasLines || draftSummary.reportTurnId || draftSummary.pendingTabCount || draftSummary.queue.blockerCount))'),
+    '空状态隐藏顶栏，但记忆读取失败保留重试入口');
+  assert.ok(wxml.includes('aria-label="上传订单图片"') && wxml.includes('aria-label="语音输入"') && wxml.includes('aria-label="发送"'));
+  assert.ok(wxml.includes('aria-label="停止录音"') && wxml.includes('bindtap="stopRecording"'));
+  assert.ok(wxss.includes('.welcome-card') && wxss.includes('.welcome-title') && wxss.includes('font-size:42rpx'));
+  const stage = wxssRule(wxss, '.welcome-stage');
+  assert.ok(stage.includes('height:calc(100% - var(--chat-tail))'), '空态扣除滚动锚点高度，避免出现多余滚动条');
+  assert.match(stage, /min-height:\s*330rpx/, '保留徽标、标题、间距和按钮的完整高度');
+  assert.match(wxssRule(wxss, '.welcome-stage::before'), /flex:\s*1.25 1 /, '键盘压缩视口时上方留白先收缩');
+  assert.match(stage, /align-items:\s*center/);
+  assert.doesNotMatch(stage, /background|box-shadow|border|100vh/);
+  assert.match(wxssRule(wxss, '.welcome-stage .welcome-title'), /font-size:\s*38rpx.*white-space:\s*nowrap/);
+  assert.match(wxssRule(wxss, '.welcome-stage .welcome-upload'), /width:\s*420rpx.*height:\s*92rpx.*border-radius:\s*999rpx/);
+  assert.ok(wxss.includes('.send-button.voice') && wxss.includes('.send-button.ready') && wxss.includes('.send-button.recording'));
+
+  const render = compileAgentTemplate();
+  const blank = emptyTrip(() => 'empty-v4');
+  const { page, setDraft } = setup(t, order());
+  setDraft(blank);
+  await page.login();
+  assert.equal(page.data.draftSummary.hasLines, false);
+  assert.equal(page.data.turns.length, 0);
+  let tree = render(page.data);
+  assert.match(tree.text, /直接传截图，剩下交给我/);
+  assert.match(tree.text, /上传截图（最多 9 张）/);
+  const stageCount = t => t.attr('class', 'welcome-stage').length;
+  const upload = t => t.attr('class', 'btn-primary welcome-upload')[0];
+  assert.equal(stageCount(tree), 1);
+  assert.equal(tree.attr('class', 'welcome-mark').length, 1);
+  assert.equal(tree.nodes.some(n => n.attr?.class?.split(' ').includes('welcome-card')), false);
+  assert.equal(upload(tree).attr.bindtap, 'openImageMenu');
+  assert.equal(upload(tree).attr.disabled, false);
+  for (const guard of [{ busy: true }, { polling: true }, { refreshFailed: true }, { draftsAvailable: false }]) {
+    assert.equal(upload(render({ ...page.data, ...guard })).attr.disabled, true);
+  }
+  for (const outside of [{ turns: [{ id: 'query', text: '查询' }] }, { confirmed: true },
+    { receipt: 'issued' }, { uploadQueue: [{ id: 'upload' }] }, { draftSummary: { hasTodo: true } }]) {
+    assert.equal(stageCount(render({ ...page.data, ...outside })), 0, JSON.stringify(outside));
+  }
+  assert.equal(tree.text.includes('本趟还没记货'), false, '正常空状态完全不渲染顶栏');
+  assert.equal(tree.text.includes('订单本 ›'), false, '正常空状态不渲染订单本入口');
+  assert.equal(tree.text.includes('直接说话报单'), false);
+  assert.equal(tree.text.includes('发微信订单截图'), false);
+  assert.equal(tree.text.includes('把缺单位的全按袋'), false);
+  assert.equal(tree.nodes.filter(n => n.attr?.class === 'dock-btn').length, 1, '输入栏左侧只留图片按钮');
+  assert.ok(tree.srcs().includes('/pages/agent/icons/image.svg'));
+  assert.equal(tree.srcs().includes('/pages/agent/icons/keyboard.svg'), false);
+  const emptyDock = tree.attr('ariaLabel', '语音输入');
+  assert.equal(emptyDock.length, 1, '无字时右侧圆形按钮为话筒');
+  assert.equal(emptyDock[0].attr.bindtap, 'voiceTap');
+  assert.equal(tree.srcs().includes('/pages/agent/icons/send.svg'), false);
+
+  page.setData({ text: '老王家两箱水饺' });
+  tree = render(page.data);
+  assert.equal(stageCount(tree), 1);
+  assert.equal(tree.attr('ariaLabel', '语音输入').length, 0);
+  const sendDock = tree.attr('ariaLabel', '发送');
+  assert.equal(sendDock.length, 1, '有字时右侧圆形按钮切为发送');
+  assert.equal(sendDock[0].attr.bindtap, 'send');
+  assert.ok(tree.srcs().includes('/pages/agent/icons/send.svg'));
+
+  page.setData({ text: '', attachments: [{ id: 'pending-image', name: '订单截图' }] });
+  tree = render(page.data);
+  assert.equal(stageCount(tree), 0);
+  assert.ok(tree.srcs().includes('/pages/agent/icons/send.svg'), '有待发图时同样显示发送箭头');
+  page.setData({ attachments: [], voicePhase: '录音中', busy: true });
+  tree = render(page.data);
+  const stopDock = tree.attr('ariaLabel', '停止录音');
+  assert.equal(stopDock.length, 1, '录音中右侧按钮给出停止反馈');
+  assert.equal(stopDock[0].attr.bindtap, 'stopRecording');
+  assert.equal(stopDock[0].attr.disabled, undefined, '录音中 busy 不得禁用停止按钮');
+  assert.ok(tree.srcs().includes('/pages/agent/icons/stop.svg'));
+  page.setData({ voicePhase: '正在转写', busy: true });
+  tree = render(page.data);
+  const transcribingDock = tree.attr('ariaLabel', '正在转写');
+  assert.equal(transcribingDock.length, 1, '识别中右侧按钮保持清晰状态反馈');
+  assert.equal(transcribingDock[0].attr.bindtap, 'voiceTap');
+  assert.equal(transcribingDock[0].attr.disabled, undefined);
+  assert.match(tree.text, /正在转写/);
+
+  const withLines = order();
+  const live = setup(t, withLines);
+  await live.page.login();
+  tree = render(live.page.data);
+  assert.match(tree.text, /1 家 · 1 样/);
+  assert.equal(stageCount(tree), 0);
+  assert.match(tree.text, /打开订单本/);
+  assert.match(tree.text, /订单本 ›/);
+  assert.equal(tree.nodes.filter(n => n.attr?.class === 'dock-btn').length, 1);
+  assert.ok(tree.srcs().includes('/pages/agent/icons/mic.svg'));
+
+  const failed = setup(t, order());
+  failed.setDraft(emptyTrip(() => 'empty-v4-error'));
+  failed.handle(request => {
+    if (request.path === '/agent/memory') { request.fail(); return true; }
+    return false;
+  });
+  await failed.page.login();
+  assert.equal(failed.page.data.memoryFailed, true);
+  tree = render(failed.page.data);
+  assert.match(tree.text, /本趟还没记货/);
+  assert.match(tree.text, /订单本 ›/);
+  assert.equal(tree.count('openOrderSheet') >= 1, true, '记忆读取失败仍保留顶栏重试入口');
 });

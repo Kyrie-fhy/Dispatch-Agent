@@ -12172,7 +12172,7 @@ test('a third-turn new line reopens the same customer question at all four entry
   assert.equal(requests.filter(r => r.path === '/trips/confirm').length, 1);
 });
 
-test('empty state v4: minimal welcome, hidden empty top bar, image-left mic-right composer, and WCC render tree', { skip: !fs.existsSync(wcc) }, async t => {
+test('empty state A: frameless upload, hidden empty top bar, image-left mic-right composer, and WCC render tree', { skip: !fs.existsSync(wcc) }, async t => {
   const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
   const wxss = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxss'), 'utf8');
   assert.ok(wxml.includes('<text class="welcome-title">直接传截图，剩下交给我</text>'));
@@ -12193,6 +12193,14 @@ test('empty state v4: minimal welcome, hidden empty top bar, image-left mic-righ
   assert.ok(wxml.includes('aria-label="上传订单图片"') && wxml.includes('aria-label="语音输入"') && wxml.includes('aria-label="发送"'));
   assert.ok(wxml.includes('aria-label="停止录音"') && wxml.includes('bindtap="stopRecording"'));
   assert.ok(wxss.includes('.welcome-card') && wxss.includes('.welcome-title') && wxss.includes('font-size:42rpx'));
+  const stage = wxssRule(wxss, '.welcome-stage');
+  assert.ok(stage.includes('height:calc(100% - var(--chat-tail))'), '空态扣除滚动锚点高度，避免出现多余滚动条');
+  assert.match(stage, /min-height:\s*330rpx/, '保留徽标、标题、间距和按钮的完整高度');
+  assert.match(wxssRule(wxss, '.welcome-stage::before'), /flex:\s*1.25 1 /, '键盘压缩视口时上方留白先收缩');
+  assert.match(stage, /align-items:\s*center/);
+  assert.doesNotMatch(stage, /background|box-shadow|border|100vh/);
+  assert.match(wxssRule(wxss, '.welcome-stage .welcome-title'), /font-size:\s*38rpx.*white-space:\s*nowrap/);
+  assert.match(wxssRule(wxss, '.welcome-stage .welcome-upload'), /width:\s*420rpx.*height:\s*92rpx.*border-radius:\s*999rpx/);
   assert.ok(wxss.includes('.send-button.voice') && wxss.includes('.send-button.ready') && wxss.includes('.send-button.recording'));
 
   const render = compileAgentTemplate();
@@ -12205,6 +12213,20 @@ test('empty state v4: minimal welcome, hidden empty top bar, image-left mic-righ
   let tree = render(page.data);
   assert.match(tree.text, /直接传截图，剩下交给我/);
   assert.match(tree.text, /上传截图（最多 9 张）/);
+  const stageCount = t => t.attr('class', 'welcome-stage').length;
+  const upload = t => t.attr('class', 'btn-primary welcome-upload')[0];
+  assert.equal(stageCount(tree), 1);
+  assert.equal(tree.attr('class', 'welcome-mark').length, 1);
+  assert.equal(tree.nodes.some(n => n.attr?.class?.split(' ').includes('welcome-card')), false);
+  assert.equal(upload(tree).attr.bindtap, 'openImageMenu');
+  assert.equal(upload(tree).attr.disabled, false);
+  for (const guard of [{ busy: true }, { polling: true }, { refreshFailed: true }, { draftsAvailable: false }]) {
+    assert.equal(upload(render({ ...page.data, ...guard })).attr.disabled, true);
+  }
+  for (const outside of [{ turns: [{ id: 'query', text: '查询' }] }, { confirmed: true },
+    { receipt: 'issued' }, { uploadQueue: [{ id: 'upload' }] }, { draftSummary: { hasTodo: true } }]) {
+    assert.equal(stageCount(render({ ...page.data, ...outside })), 0, JSON.stringify(outside));
+  }
   assert.equal(tree.text.includes('本趟还没记货'), false, '正常空状态完全不渲染顶栏');
   assert.equal(tree.text.includes('订单本 ›'), false, '正常空状态不渲染订单本入口');
   assert.equal(tree.text.includes('直接说话报单'), false);
@@ -12220,6 +12242,7 @@ test('empty state v4: minimal welcome, hidden empty top bar, image-left mic-righ
 
   page.setData({ text: '老王家两箱水饺' });
   tree = render(page.data);
+  assert.equal(stageCount(tree), 1);
   assert.equal(tree.attr('ariaLabel', '语音输入').length, 0);
   const sendDock = tree.attr('ariaLabel', '发送');
   assert.equal(sendDock.length, 1, '有字时右侧圆形按钮切为发送');
@@ -12228,6 +12251,7 @@ test('empty state v4: minimal welcome, hidden empty top bar, image-left mic-righ
 
   page.setData({ text: '', attachments: [{ id: 'pending-image', name: '订单截图' }] });
   tree = render(page.data);
+  assert.equal(stageCount(tree), 0);
   assert.ok(tree.srcs().includes('/pages/agent/icons/send.svg'), '有待发图时同样显示发送箭头');
   page.setData({ attachments: [], voicePhase: '录音中', busy: true });
   tree = render(page.data);
@@ -12249,6 +12273,8 @@ test('empty state v4: minimal welcome, hidden empty top bar, image-left mic-righ
   await live.page.login();
   tree = render(live.page.data);
   assert.match(tree.text, /1 家 · 1 样/);
+  assert.equal(stageCount(tree), 0);
+  assert.match(tree.text, /打开订单本/);
   assert.match(tree.text, /订单本 ›/);
   assert.equal(tree.nodes.filter(n => n.attr?.class === 'dock-btn').length, 1);
   assert.ok(tree.srcs().includes('/pages/agent/icons/mic.svg'));

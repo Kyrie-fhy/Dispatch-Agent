@@ -4,7 +4,7 @@
 .pill-btn,.bubble-pic-skeleton,.copy-bubble-btn,.delta-undo,.focus-text-btn,.unnamed-thumb,.link-btn,.choice-select,.option-btn,.recording-stop,.dock-btn,.retry-button,.send-button,.thumb-row-btn,.thumb-placeholder,.sheet-close-icon,.order-sheet-primary,.line-step-btn,.sheet-clear-btn,.undo-delete-btn {display:flex;align-items:center;justify-content:center}
 page {height:100%;background:var(--canvas);color:var(--ink);font-size:30rpx}
 .agent {height:100%}
-.conversation {flex:1;height:0}
+.conversation {flex:1;height:0;--chat-tail:20rpx}
 .guest-card {gap:20rpx;margin:32rpx 22rpx;padding:32rpx 28rpx}
 .guest-card .title {margin-bottom:0}
 .guest-card .btn-primary, .guest-card .btn-danger-ghost {margin-top:8rpx}
@@ -145,6 +145,14 @@ page {height:100%;background:var(--canvas);color:var(--ink);font-size:30rpx}
 .welcome-card {gap:32rpx;margin:28rpx 0 0;padding:38rpx 32rpx}
 .welcome-title {display:block;color:var(--ink);font-size:42rpx;font-weight:700;line-height:1.35;letter-spacing:0}
 .welcome-card .card-btn-primary {height: 92rpx;font-size:32rpx}
+.welcome-stage {display:flex;flex-direction:column;align-items:center;height:calc(100% - var(--chat-tail));min-height:330rpx}
+.welcome-stage::before {content:"";flex:1.25 1 calc(var(--row-min) + env(safe-area-inset-bottom))}
+.welcome-stage::after {content:"";flex:1}
+.welcome-mark {flex:none;width:96rpx;height:96rpx;border-radius:28rpx;background:#E6F3EE url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke='%230F6E52' stroke-linejoin='round' stroke-linecap='round' stroke-width='1.65'%3E%3Cpath d='M7 27V6a2 2 0 0 1 2-2h10l6 6v17l-3-2-3 2-3-2-3 2-3-2-3 2Z' fill='white' fill-opacity='.54'/%3E%3Cpath d='M19 4v4a2 2 0 0 0 2 2h4M11.5 10h3.7m-3.7 5h9m-9 5h6'/%3E%3C/svg%3E") center/64% no-repeat}
+.welcome-stage .welcome-title {margin:40rpx 0 var(--space-5);font-size:38rpx;font-weight:600;line-height:54rpx;text-align:center;white-space:nowrap}
+.welcome-stage .welcome-upload {flex:none;width:420rpx;height:92rpx;gap:var(--space-2);padding:0 0 0 10rpx;border-radius:999rpx;white-space:nowrap}
+.welcome-upload:not([disabled]) {box-shadow:0 6rpx 16rpx rgba(15,110,82,.08)}
+.welcome-upload .dock-icon {filter:brightness(0) invert(1)}
 .card-title {display:block;font-size:34rpx;font-weight:650;line-height:1.35;color:var(--ink)}
 .starter-hint {color:var(--ink-2);font-size:30rpx;line-height:1.55}
 .starter-actions {display:flex;flex-wrap:wrap;gap:16rpx}
@@ -255,7 +263,7 @@ page {height:100%;background:var(--canvas);color:var(--ink);font-size:30rpx}
 .thumb-add-icon {color:var(--ink-3);font-size:40rpx;line-height:1;}
 .thumb-add-count {color:var(--ink-3);font-size:22rpx;line-height:1.2}
 .model-fallback-hint {flex:1 1 100%;color:var(--ink-3);font-size:26rpx;line-height:1.45}
-#latest {height:20rpx}
+#latest {height:var(--chat-tail)}
 @keyframes sheet-mask-in {from {opacity:0;} to {opacity:1;}}
 @keyframes sheet-mask-out {from {opacity:1;} to {opacity:0;}}
 @keyframes sheet-slide-up {from {transform:translateY(100%);} to {transform:translateY(0);}}

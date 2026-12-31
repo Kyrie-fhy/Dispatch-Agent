@@ -4,7 +4,6 @@
 .session-actions button { margin: 0; }
 .session-actions button::after { border: 0; }
 .sheet-metrics { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10rpx 16rpx; margin-top: 16rpx; }
-.order-text { box-sizing: border-box; width: 100%; height: 172rpx; padding: 16rpx; border: 1px solid #cbd8d1; border-radius: 12rpx; }
 .selected-order-image {
   display: block;
   width: 100%;
@@ -15,6 +14,23 @@
 .price-input-box > input {
   box-sizing: border-box;
   width: 100%;
-  height: 88rpx;
+  height: var(--tap-min);
   padding: 0 156rpx 0 20rpx;
 }
+
+/* 手动改订单，S5 的分段与旧表单沿用原布局。 */
+.manual-form { padding: var(--space-3) var(--page-x) calc(var(--space-5) + env(safe-area-inset-bottom)); overflow-wrap: anywhere; }
+.manual-form .card { padding: var(--space-3); }
+.manual-form .card > button, .manual-form > button { margin-top: var(--space-2); }
+.manual-form .workspace-actions, .form-tools { display: flex; gap: var(--space-2); margin: var(--space-2) 0; }
+.manual-form .workspace-actions button, .form-tools button { flex: 1 1 220rpx; min-width: 0; height: var(--tap-min); padding: 0 var(--space-2); white-space: normal; }
+.form-tools { margin: 0; }
+.manual-form .option { width: auto; min-height: var(--tap-card-btn); height: auto; padding: var(--space-2); }
+.manual-form .link { display: flex; align-items: center; min-height: var(--tap-min); margin: 0; }
+.manual-form .edit-line { margin-top: var(--space-3); padding-top: var(--space-3); }
+.manual-form .edit-line button { height: var(--tap-card-btn); margin-top: var(--space-2); }
+.manual-form .field-grid { gap: 0 var(--space-2); }
+.wide-field { grid-column: 1 / -1; }
+.order-text { box-sizing: border-box; width: 100%; height: 172rpx; padding: var(--space-2); background: var(--surface-sunken); border: 1rpx solid var(--hairline-strong); border-radius: var(--radius-sm); font-size: 30rpx; }
+.order-text:focus { border-color: var(--primary); }
+.preview-due { color: var(--danger); }

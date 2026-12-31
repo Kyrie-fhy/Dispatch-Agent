@@ -1,28 +1,9 @@
-.delivery-page {
-  padding: 32rpx var(--page-x) 60rpx;
-}
-.empty-title {
-  font-size: 34rpx;
-  font-weight: 700;
-  color: var(--ink);
-  margin-bottom: 8rpx;
-}
-
-/* ---- 门店列表 · 进度总览 ---- */
-.progress-card {
-  background: var(--surface);
-  border: 1rpx solid var(--hairline);
-  border-radius: var(--radius-lg);
-  padding: 28rpx;
-  margin: 8rpx 0 24rpx;
-  box-shadow: var(--shadow-card);
-  animation: dp-fade-up var(--dur-base) var(--ease-out);
-}
 .progress-head {
   display: flex;
   align-items: flex-start;
+  flex-wrap: wrap;
   justify-content: space-between;
-  gap: 20rpx;
+  gap: var(--space-2);
 }
 .progress-left {
   min-width: 0;
@@ -36,9 +17,11 @@
   font-weight: 700;
   line-height: 1.2;
   color: var(--ink);
-  margin-top: 4rpx;
+  margin-top: var(--space-1);
 }
 .progress-right {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   flex: none;
   text-align: right;
 }
@@ -50,323 +33,53 @@
   font-size: 38rpx;
   font-weight: 700;
   line-height: 1.2;
-  margin-top: 4rpx;
-}
-.progress-track {
-  height: 14rpx;
-  margin-top: 22rpx;
-  border-radius: 999rpx;
-  background: var(--canvas-sub);
-  overflow: hidden;
-}
-.progress-fill {
-  height: 100%;
-  border-radius: inherit;
-  background: var(--primary);
-  transition: width 360ms var(--ease-out);
-}
-.progress-pending-note {
-  margin-top: 14rpx;
-  font-size: 26rpx;
-  color: var(--warning);
+  margin-top: var(--space-1);
 }
 
-/* ---- 门店卡片 ---- */
-.shop-card {
-  display: flex;
-  align-items: center;
-  gap: 16rpx;
-  min-height: 116rpx;
-  padding: 24rpx 26rpx;
-  margin: 16rpx 0;
-  background: var(--surface);
-  border: 1rpx solid var(--hairline);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-card);
-  transition: transform var(--dur-press) var(--ease-out), background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out), opacity var(--dur-base) var(--ease-out);
-  animation: dp-fade-up var(--dur-base) var(--ease-out);
-}
-.shop-card:active {
-  background: var(--surface-sunken);
-  transform: scale(0.986);
-}
-.shop-card:active .shop-arrow {
-  transform: translateX(4rpx);
-}
-.shop-card-done {
-  background: rgba(255, 255, 255, 0.72);
-  border-color: rgba(15, 23, 42, 0.06);
-  box-shadow: none;
-}
-.shop-main {
-  flex: 1;
-  min-width: 0;
-}
-.shop-title-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 12rpx;
-}
-.shop-name {
-  font-size: 34rpx;
-  font-weight: 700;
-  color: var(--ink);
-  overflow-wrap: anywhere;
-}
-.shop-card-done .shop-name {
-  color: var(--ink-3);
-}
-.shop-meta {
-  font-size: 26rpx;
-  color: var(--ink-3);
-  margin-top: 8rpx;
-}
-.shop-pending {
-  color: var(--warning);
-}
-.shop-right {
-  flex: none;
-  text-align: right;
-}
-.shop-amount {
-  font-size: 34rpx;
-  font-weight: 700;
-  color: var(--ink);
-}
-.shop-card-done .shop-amount {
-  color: var(--ink-2);
-}
-.shop-hint {
-  font-size: 24rpx;
-  color: var(--ink-3);
-  margin-top: 4rpx;
-}
-.shop-arrow {
-  flex: none;
-  font-size: 38rpx;
-  color: var(--ink-3);
-  transition: transform var(--dur-press) var(--ease-out);
-}
-.shop-next-btn {
-  margin-top: 28rpx;
-}
-.shop-next-btn-idle {
-  height: 88rpx;
-  background: var(--surface);
-  border: 1rpx solid var(--hairline-strong);
-}
+.shop-next-btn { margin-top: var(--space-3); }
+.sheet-line-head-editable { transition: background-color var(--dur-press) var(--ease-out); }
+.sheet-line-head-editable:active { background: var(--surface-sunken); }
+.sheet-line-action { font-size: 26rpx; color: var(--primary); margin-top: var(--space-1); }
 
-/* ---- 状态徽章 ---- */
-.status-pill {
-  flex: none;
-  font-size: 24rpx;
-  font-weight: 600;
-  line-height: 1.3;
-  padding: 4rpx 14rpx;
-  border-radius: var(--radius-sm);
-  white-space: nowrap;
-}
-.status-done {
-  background: var(--primary-weak);
-  color: var(--primary);
-}
-.status-pending {
-  background: var(--warning-weak);
-  color: var(--warning);
-}
-
-/* ---- 门店详情 · 返回条 ---- */
-.sheet-top-bar {
-  margin: 4rpx 0 16rpx;
-}
-.sheet-back-btn {
-  display: inline-flex;
-  align-items: center;
-  width: auto;
-  height: 80rpx;
-  margin: 0;
-  padding: 0 26rpx;
-  background: var(--surface);
-  border: 1rpx solid var(--hairline);
-  border-radius: var(--radius-pill);
-  font-size: 30rpx;
-  font-weight: 600;
-  color: var(--ink-2);
-  transition: transform var(--dur-press) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
-}
-.sheet-back-btn::after {
-  border: 0;
-}
-.sheet-back-btn:active {
-  background: var(--surface-sunken);
-  transform: translateX(-4rpx) scale(0.975);
-}
-.sheet-skeleton {
-  display: flex;
-  flex-direction: column;
-  gap: 18rpx;
-}
-
-/* ---- 门店详情 · 应收抬头 ---- */
-.sheet-hero-card {
-  background: var(--surface);
-  border: 1rpx solid var(--hairline);
-  border-radius: var(--radius-lg);
-  padding: 28rpx;
-  margin: 8rpx 0 24rpx;
-  box-shadow: var(--shadow-card);
-  animation: dp-fade-up var(--dur-base) var(--ease-out);
-}
-.sheet-hero-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16rpx;
-}
-.sheet-shop-name {
-  min-width: 0;
-  font-size: 42rpx;
-  font-weight: 700;
-  line-height: 1.2;
-  color: var(--ink);
-  overflow-wrap: anywhere;
-}
-.sheet-due-label {
-  font-size: 26rpx;
-  color: var(--ink-3);
-  margin-top: 24rpx;
-}
-.sheet-due-amount {
-  font-size: 58rpx;
-  font-weight: 800;
-  line-height: 1.15;
-  color: var(--ink);
-  margin-top: 4rpx;
-}
-.sheet-pending-tip {
-  margin-top: 18rpx;
-  padding: 12rpx 16rpx;
-  background: var(--warning-weak);
-  border: 1rpx solid var(--warning-line);
-  border-radius: var(--radius-md);
-  font-size: 26rpx;
-  line-height: 1.45;
-  color: var(--warning);
-}
-
-/* ---- 门店详情 · 货品明细 ---- */
-.sheet-lines-card {
-  background: var(--surface);
-  border: 1rpx solid var(--hairline);
-  border-radius: var(--radius-lg);
-  padding: 0 28rpx;
-  margin: 0 0 24rpx;
-  box-shadow: var(--shadow-card);
-  animation: dp-fade-up var(--dur-base) var(--ease-out);
-}
-.sheet-line {
-  border-bottom: 1rpx solid var(--hairline);
-  transition: background-color var(--dur-fast) var(--ease-out), border-color var(--dur-fast) var(--ease-out);
-}
-.sheet-line:last-child {
-  border-bottom: 0;
-}
-.sheet-line-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20rpx;
-  min-height: 104rpx;
-  padding: 22rpx 0;
-  transition: opacity var(--dur-press) var(--ease-out), background-color var(--dur-fast) var(--ease-out);
-}
-.sheet-line-head-editable:active {
-  background: var(--surface-sunken);
-  opacity: 0.85;
-}
-.sheet-line-main {
-  flex: 1;
-  min-width: 0;
-}
-.sheet-line-name {
-  font-size: 32rpx;
-  font-weight: 650;
-  line-height: 1.35;
-  color: var(--ink);
-  overflow-wrap: anywhere;
-}
-.sheet-line-meta {
-  font-size: 26rpx;
-  line-height: 1.45;
-  color: var(--ink-3);
-  margin-top: 8rpx;
-}
-.qty-changed {
-  color: var(--warning);
-  font-weight: 700;
-}
-.qty-same {
-  color: var(--ink-2);
-}
-.sheet-line-right {
-  flex: none;
-  text-align: right;
-}
-.sheet-line-subtotal {
-  font-size: 32rpx;
-  font-weight: 700;
-  color: var(--ink);
-}
-.sheet-line-action {
-  font-size: 24rpx;
-  color: var(--primary);
-  margin-top: 6rpx;
-}
-.sheet-line-status {
-  font-size: 24rpx;
-  color: var(--ink-3);
-  margin-top: 6rpx;
-}
 .sheet-line-editing {
   background: var(--surface-sunken);
   border-radius: var(--radius-md);
-  margin: 0 -16rpx 16rpx;
-  padding: 0 16rpx;
+  margin: 0 -16rpx var(--space-2);
+  padding: 0 var(--space-2);
 }
 .sheet-editor {
-  background: var(--surface-sunken);
-  border-radius: var(--radius-md);
-  padding: 20rpx;
-  margin-bottom: 20rpx;
+  padding: 0 0 var(--space-2);
+  margin-bottom: var(--space-2);
   animation: dp-fade-up var(--dur-fast) var(--ease-out);
 }
 .editor-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20rpx;
+  gap: var(--space-2);
 }
 .editor-row + .editor-row {
-  margin-top: 16rpx;
+  margin-top: var(--space-2);
 }
 .editor-label {
-  flex: none;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: 28rpx;
   color: var(--ink-2);
 }
 .stepper {
+  flex: none;
   display: flex;
   align-items: center;
-  gap: 12rpx;
+  gap: var(--space-1);
 }
 .stepper-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 80rpx;
-  min-width: 80rpx;
-  height: 80rpx;
+  width: var(--tap-card-btn);
+  flex: none;
+  height: var(--tap-card-btn);
   margin: 0;
   padding: 0;
   background: var(--surface);
@@ -396,11 +109,11 @@
 .stepper-input {
   box-sizing: border-box;
   width: 140rpx;
-  height: 80rpx;
-  padding: 0 12rpx;
+  height: var(--tap-card-btn);
+  padding: 0 var(--space-1);
   background: var(--surface);
   border: 1rpx solid var(--hairline-strong);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   text-align: center;
   font-size: 38rpx;
   font-weight: 700;
@@ -408,12 +121,12 @@
 }
 .price-input {
   box-sizing: border-box;
-  width: 260rpx;
-  height: 80rpx;
-  padding: 0 20rpx;
+  width: 100%;
+  height: var(--tap-card-btn);
+  padding: 0 var(--space-2);
   background: var(--surface);
   border: 1rpx solid var(--hairline-strong);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
   text-align: right;
   font-size: 34rpx;
   font-weight: 700;
@@ -428,10 +141,10 @@
 .editor-remember {
   display: flex;
   align-items: center;
-  gap: 14rpx;
-  min-height: 76rpx;
-  margin-top: 16rpx;
-  padding: 0 16rpx;
+  gap: var(--space-2);
+  min-height: var(--tap-card-btn);
+  margin-top: var(--space-2);
+  padding: 0 var(--space-2);
   background: var(--surface);
   border: 1rpx solid var(--hairline-strong);
   border-radius: var(--radius-md);
@@ -470,50 +183,27 @@
 .editor-actions {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 14rpx;
-  margin-top: 20rpx;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
 }
 .editor-btn {
-  height: 84rpx;
+  height: var(--tap-card-btn);
   margin: 0;
 }
 
 /* ---- 门店详情 · 吸底动作区 ---- */
 .sheet-footer-actions {
   position: sticky;
+  z-index: 3;
   bottom: 0;
   display: flex;
   flex-direction: column;
-  gap: 14rpx;
-  margin-top: 28rpx;
-  padding: 20rpx 0 calc(20rpx + env(safe-area-inset-bottom));
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+  padding: var(--space-2) 0 calc(var(--space-2) + env(safe-area-inset-bottom));
   background: var(--canvas);
 }
-.sheet-lock-hint {
-  font-size: 26rpx;
-  line-height: 1.45;
-  text-align: center;
-  color: var(--warning);
-  padding: 8rpx 16rpx;
-  background: var(--warning-weak);
-  border: 1rpx solid var(--warning-line);
-  border-radius: var(--radius-sm);
-  animation: dp-fade-up var(--dur-fast) var(--ease-out);
-}
-.sheet-lock-btn {
-  height: 96rpx;
-  margin: 0;
-}
-.sheet-voice-btn {
-  height: 88rpx;
-  margin: 0;
-  background: var(--surface);
-  border: 1rpx solid var(--hairline-strong);
-}
 
-.text-warning {
-  color: var(--warning);
-}
-.text-primary {
-  color: var(--primary);
-}
+.sheet-lock-hint { text-align: center; margin: 0; }
+/* 编辑时让出键盘上方的空间，避免锁账区盖住输入及保存操作。 */
+.sheet-footer-editing { position: static; }

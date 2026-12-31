@@ -853,3 +853,68 @@ test('delivery MVP shows unpriced totals and edits existing lines with a retry b
   assert.ok(sheetWxml.includes('bindconfirm="saveFieldEdit"'));
   assertIdle();
 });
+
+test('手动改订单只在配送 MVP 清空明确选中的字段，计价单位变更时清掉旧价', async () => {
+  for (const mvp of [true, false]) {
+    const { page, login, assertIdle } = setup(mvp);
+    const workspace = data('王记');
+    const { id, unit } = workspace.draft.customers[0].items[0];
+    await login('manual-form', tokenA, workspace);
+    const line = () => page.data.active.items[0];
+    page.setData({ busy: true });
+    page.clearManualField(tap({ id, field: 'price' }));
+    assert.equal(line().price, '82');
+    assert.equal(page.data.dirty, false);
+    page.setData({ busy: false });
+    page.editItem(input({ id, field: 'unit' }, unit));
+    assert.equal(line().price, '82', '同单位不应清价');
+    page.editItem(input({ id, field: 'unit' }, '袋'));
+    assert.equal(line().price, mvp ? '' : '82');
+    assert.equal(page.data.form[0].pendingPrice, mvp);
+    page.editItem(input({ id, field: 'price' }, '6.5'));
+    page.clearManualField(tap({ id, field: 'unit' }));
+    assert.equal(line().price, mvp ? '' : '6.5');
+    assert.equal(line().unit, mvp ? '' : '袋');
+    assert.equal(line().quantity, '2');
+    page.clearManualField(tap({ id: page.data.active.id, field: 'customer' }));
+    assert.equal(page.data.active.customer, mvp ? '' : '王记');
+    assertIdle();
+  }
+});
+
+test('手动表单全缺价只显示待补价，预览中清除键不能修改草稿', async () => {
+  const { previewTrip } = require('../code/dist/core/trips');
+  const { page, take, login, assertIdle } = setup(true);
+  const workspace = data('王记');
+  const line = workspace.draft.customers[0].items[0];
+  line.price = null;
+  await login('unpriced', tokenA, workspace);
+  const showing = page.showPreview();
+  const preview = { ...previewTrip(workspace.draft, true), previewId: 'unpriced', choices: [null] };
+  (await take('POST', '/trips/preview', tokenA)).respond(200, { preview });
+  await showing;
+  assert.equal(page.data.preview.totalLabel, '待补价');
+  assert.equal(page.data.preview.customers[0].totalLabel, '待补价');
+  assert.equal(page.data.preview.customers[0].pendingPrices, 1);
+  assert.equal(page.data.preview.customers[0].allPending, true);
+  page.clearManualField(tap({ id: line.id, field: 'quantity' }));
+  assert.equal(page.data.active.items[0].quantity, '2');
+  assert.equal(page.data.dirty, false);
+  assertIdle();
+});
+
+test('配送 MVP 使用全局按钮、等宽数字、独立清空热区和令牌描边，S5 保留旧模板', () => {
+  const read = file => require('node:fs').readFileSync(require.resolve('../code/dist/pages/workspace/' + file), 'utf8');
+  const form = read('index.wxml');
+  assert.match(form, /wx:elif="\{\{!deliveryMvp\}\}" class="session-actions"/);
+  assert.match(form, /wx:else is="edit-lines"/);
+  assert.match(form, /deliveryMvp \? 'btn-primary' : 'primary'[^>]+bindtap="confirmTrip"/);
+  assert.match(form, /deliveryMvp \? 'btn-secondary' : ''[^>]+bindtap="backToEdit"/);
+  assert.match(form, /field-input [^>]*field.type !== 'text' \? 'num'/);
+  assert.match(form, /class="subtotal num"/);
+  assert.match(form, /catchtap="clearManualField"\s+class="[^"]*input-clear-pill[^"]*input-clear-btn/);
+  assert.doesNotMatch(read('voice.wxml'), /size="mini"|class="primary"/);
+  const styles = read('index.wxss');
+  assert.match(styles, /\.order-text \{[^}]*var\(--hairline-strong\)[^}]*var\(--radius-sm\)/);
+  assert.match(styles, /\.price-input-box > input \{[^}]*padding: 0 156rpx/);
+});

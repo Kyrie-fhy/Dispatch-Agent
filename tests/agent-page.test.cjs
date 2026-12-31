@@ -2247,8 +2247,8 @@ test('6.5-10 keeps the new sheets native, equal-width and reachable', () => {
   for (const token of ['bindtap="retryLoad"', 'aliasError', 'catalogError', 'signedIn && !loaded && error']) {
     assert.ok(profileWxml.includes(token), `缺少就地重试入口 ${token}`);
   }
-  for (const token of ['.retry-inline-btn', 'height: 80rpx', '.error-row']) {
-    assert.ok(profileWxss.includes(token), `缺少重试样式 ${token}`);
+  for (const token of ['.retry-inline-btn', 'height: var(--tap-card-btn)', '.error-row']) {
+    assert.ok(read('app.wxss').includes(token), `缺少重试样式 ${token}`);
   }
 });
 
@@ -2608,7 +2608,10 @@ test('6.6-3 builds the cold-storage picking summary with box and bag separation'
   for (const banned of ['<checkbox', 'openSheet', 'size="mini"', 'cover-view', 'safe-area-inset-top', '¥']) {
     assert.equal(wxml.includes(banned), false, `取货单不得出现 ${banned}`);
   }
-  assert.ok(wxss.includes('--primary-weak') && wxss.includes('--canvas-sub'), '箱袋底色复用全局令牌');
+  const common = fs.readFileSync(require.resolve('../code/dist/app.wxss'), 'utf8');
+  assert.match(wxssRule(common, '.picking-qty-box'), /background: var\(--primary-weak\)/);
+  assert.match(wxssRule(common, '.picking-qty-other'), /background: var\(--canvas-sub\)/);
+  assert.match(wxssRule(wxss, '.picking-page .picking-qty-num'), /font-size: 52rpx/);
   assert.equal(wxss.includes('@import'), false, '取货页不再引入旧 S5 样式');
   assert.equal(wxss.includes('safe-area-inset-top'), false, '页面根节点不得叠加顶部安全区');
   const emoji = /[\u{1F000}-\u{1FAFF}\u{2600}-\u{26FF}\u{FE0F}]/u;
@@ -2957,9 +2960,9 @@ test('6.7-1 history archive ships the v2.0 read-only visual and honest trip tota
     assert.equal(wxml.includes(banned), false, `历史页只读红线被破坏：${banned}`);
   }
   assert.equal(emoji.test(wxml) || emoji.test(wxss), false, '历史页零 Emoji');
-  for (const token of ['.history-page', 'padding: 24rpx var(--page-x) calc(48rpx + env(safe-area-inset-bottom))',
-    '--primary-weak', '--warning-weak', 'height: 80rpx', '.trip-progress-fill']) {
-    assert.ok(wxss.includes(token), `历史页缺少 v2.0 样式 ${token}`);
+  for (const token of ['.history-page', 'padding: var(--space-3) var(--page-x) calc(var(--space-5) + env(safe-area-inset-bottom))',
+    '--primary-weak', '--warning-weak', 'height: var(--tap-card-btn)', '.trip-progress-fill']) {
+    assert.ok((read('app.wxss') + wxss).includes(token), `历史页缺少 v2.0 样式 ${token}`);
   }
 
   const draft = order();
@@ -3048,9 +3051,9 @@ test('6.7-1 profile ships the trip status bar, side-by-side metrics and full-wid
   }
   assert.equal(emoji.test(wxml) || emoji.test(wxss), false, '我的页零 Emoji');
   for (const token of ['grid-template-columns: repeat(2, minmax(0, 1fr))', '.retry-banner',
-    'height: 80rpx', 'width: 148rpx', 'height: 88rpx', 'var(--hairline-strong)', '.identity-card',
+    'height: var(--tap-card-btn)', 'width: 148rpx', 'height: var(--tap-min)', 'var(--hairline-strong)', '.identity-card',
     '.trip-status-dot']) {
-    assert.ok(wxss.includes(token), `我的页缺少 v2.0 样式 ${token}`);
+    assert.ok((read('app.wxss') + wxss).includes(token), `我的页缺少 v2.0 样式 ${token}`);
   }
 });
 
@@ -3223,9 +3226,11 @@ test('6.8-3 gate pages keep the cold-chain v2.0 high-contrast native baseline', 
       '当前账号已暂停使用', '重新登录', 'bindtap="submitActivation"', 'bindtap="cancelActivation"']) {
       assert.ok(wxml.includes(token), `${name} 缺少门禁结构 ${token}`);
     }
-    for (const token of ['.gate-card', '.gate-input', '.gate-error', '.gate-card-disabled',
-      'height: 96rpx', 'height: 88rpx', 'var(--primary)']) {
-      assert.ok(wxss.includes(token), `${name} 缺少门禁样式 ${token}`);
+    assert.ok(wxml.includes('gate-card-disabled'));
+    assert.doesNotMatch(wxss, /\.gate-(badge|title)\s*\{/);
+    for (const token of ['.gate-card', '.gate-input', '.gate-error',
+      'height: var(--action-h)', 'height: var(--tap-min)', 'var(--primary)']) {
+      assert.ok(read('app.wxss').includes(token), `${name} 缺少门禁样式 ${token}`);
     }
   }
 });
@@ -5006,7 +5011,7 @@ test('7.1-fix-4B remembers a delivery price without rolling back the saved sheet
   assert.ok(wxml.includes('toggleDeliveryRememberPrice'));
   assert.ok(wxml.includes('同时记住为「{{sheet.customer}}」的熟客价'));
   assert.ok(wxss.includes('.editor-remember'));
-  assert.ok(wxss.includes('min-height: 76rpx'));
+  assert.match(wxssRule(wxss, '.editor-remember'), /min-height: var\(--tap-card-btn\)/);
 });
 
 // ---- 7.1-fix-5 补店名截图溯源与撞店防呆 ----
@@ -5448,12 +5453,12 @@ test('7.1-polish-2A centers the three buttons, adds keyboard spacing and hides t
     /<input[^>]*class="line-edit-input line-edit-qty-input num"[^>]*type="number"[^>]*placeholder="数量"[^>]*cursor-spacing="28"/,
     /<input[^>]*class="drawer-field-input"[^>]*value="\{\{index \? row\.inputSpecification : row\.inputUnit\}\}"[^>]*placeholder="[^"]*单位（如 箱）[^"]*"[^>]*cursor-spacing="28"/,
     /<input[^>]*class="drawer-price-input sheet-name-input"[^>]*cursor-spacing="28"/,
-    /<input[^>]*class="gate-input num"[^>]*value="\{\{activationCode\}\}"[^>]*maxlength="40"[^>]*placeholder="输入开通码"[^>]*cursor-spacing="28"/,
+    /<input[^>]*class="gate-input num"[^>]*cursor-spacing="120"[^>]*value="\{\{activationCode\}\}"[^>]*maxlength="40"[^>]*placeholder="输入开通码"/,
   ]) {
     assert.match(agentWxml, pattern, `缺少键盘间距结构 ${pattern}`);
   }
   assert.ok(agentWxml.includes('cursor-spacing="28"', '订单本补充输入框设置 cursor-spacing=28'));
-  assert.ok(deliveryWxml.includes('class="stepper-input num" type="number" maxlength="16" value="{{fieldEdit.receivedQuantity}}" cursor-spacing="28"'));
+  assert.ok(deliveryWxml.includes('class="stepper-input num" type="number" maxlength="16" value="{{fieldEdit.receivedQuantity}}" cursor-spacing="194"'));
   assert.ok(deliveryWxml.includes('class="price-input num" type="digit" maxlength="18" value="{{fieldEdit.price}}" cursor-spacing="120"'),
     '7.1-r3-3 送货行内单价要给下方记住熟客价与收口按钮留出键盘空间');
   assert.ok(deliveryWxss.includes('.price-input-box'));
@@ -5642,11 +5647,11 @@ test('7.1-polish-2A clears stale notice on confirm and lets temporary notices ex
 test('7.1-polish-2B guards button centering and digit input spacing across delivery MVP pages', () => {
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pages = ['agent', 'customers', 'trip-delivery', 'trip-picking', 'history', 'profile'];
+  const pages = ['agent', 'customers', 'trip-delivery', 'trip-picking', 'history', 'profile', 'catalog', 'workspace'];
   const violations = [];
   for (const name of pages) {
     const wxml = read(`pages/${name}/index.wxml`).replace(/<!--[\s\S]*?-->/g, '');
-    const wxss = read(`pages/${name}/index.wxss`);
+    const wxss = read('app.wxss') + read(`pages/${name}/index.wxss`);
     const staticButtonClasses = new Set();
     for (const tag of wxml.match(/<button\b[^>]*>/g) ?? []) {
       const attribute = /class\s*=\s*["']([^"']*)["']/.exec(tag);
@@ -5725,7 +5730,9 @@ test('7.1-polish-2B clears the regular price input and keeps the keyboard open',
   assert.ok(pageWxml.includes('catchtap="clearPriceValue"'));
   assert.ok(pageWxml.includes('bindconfirm="savePrice"'));
   assert.ok(pageWxml.includes('focus="{{priceValueFocus}}"'));
-  assert.match(pageWxss, /\.modal-close\s*\{[^}]*display:\s*flex\s*;/);
+  assert.match(pageWxml, /class="btn-secondary modal-close"/);
+  assert.match(appWxss, /\.btn-primary, \.btn-secondary,[^{]+\{[^}]*display: flex;[^}]*align-items: center;[^}]*justify-content: center;/);
+  assert.match(wxssRule(appWxss, '.modal-close'), /width: 128rpx; height: var\(--tap-card-btn\)/);
   assert.match(appWxss, /\.input-clear-btn\s*\{[^}]*width:\s*72rpx[^}]*height:\s*72rpx/);
   assert.equal(/\.input-clear-btn\s*\{/.test(pageWxss), false, '熟客页不再局部重复定义旧 .input-clear-btn');
 });
@@ -6008,11 +6015,11 @@ test('7.1-r3-3 moves the remember row above the price input and dodges the keybo
 test('7.1-r3-3 guards every btn-* flex:none class with an explicit width across delivery MVP pages', () => {
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const escape = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pages = ['agent', 'trip-picking', 'trip-delivery', 'history', 'profile', 'customers', 'catalog'];
+  const pages = ['agent', 'trip-picking', 'trip-delivery', 'history', 'profile', 'customers', 'catalog', 'workspace'];
   const violations = [];
   for (const name of pages) {
     const wxml = read(`pages/${name}/index.wxml`).replace(/<!--[\s\S]*?-->/g, '');
-    const wxss = read(`pages/${name}/index.wxss`);
+    const wxss = read('app.wxss') + read(`pages/${name}/index.wxss`);
     const rules = [...wxss.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map(match => ({ selector: match[1], body: match[2] }));
     for (const tag of wxml.match(/<button\b[^>]*>/g) ?? []) {
       const attribute = /class\s*=\s*["']([^"']*)["']/.exec(tag);
@@ -6034,9 +6041,10 @@ test('7.1-r3-3 guards every btn-* flex:none class with an explicit width across 
 
   const customersWxss = read('pages/customers/index.wxss');
   assert.equal(/\.head-create\b/.test(customersWxss), false, '熟客档案页已移除顶部重复新建按钮样式');
-  assert.match(wxssRule(customersWxss, '.bottom-create'), /width:\s*100%/);
-  assert.match(wxssRule(customersWxss, '.bottom-action-bar'), /safe-area-inset-bottom/);
-  assert.match(wxssRule(customersWxss, '.section-add'), /width:\s*auto/);
+  assert.match(read('pages/customers/index.wxml'), /class="btn-primary bottom-create"/);
+  assert.match(read('app.wxss'), /\.btn-primary, [^{]+\{[^}]*width:\s*100%/);
+  assert.match(wxssRule(read('app.wxss'), '.bottom-action-bar'), /safe-area-inset-bottom/);
+  assert.match(wxssRule(customersWxss, '.section-add'), /width:\s*232rpx/);
   assert.match(wxssRule(customersWxss, '.section-add'), /white-space:\s*nowrap/);
 });
 
@@ -11499,11 +11507,11 @@ test('focus stage 2: report, flow progress, measure controls and recount copy fo
   assert.ok(wxss.includes('.flow-progress') && wxss.includes('.flow-shop') && wxss.includes('.quick-price-bar') && wxss.includes('.issued-receipt'));
   const stages = wxml.slice(wxml.indexOf('class="battle-report"'), wxml.indexOf('class="card-btn-primary" disabled="{{busy || polling}}" data-draft-id'));
   assert.equal((stages.match(/class="focus-head"/g) || []).length, 2, '两步标题与状态共用两端对齐行');
-  assert.ok(wxml.includes('<view class="flow-shop"><text>客户 {{activePriceRow.customerName}}</text><text>{{shopProgress}}</text></view>'));
+  assert.ok(wxml.includes('<view class="flow-shop"><text>客户 {{activePriceRow.customerName}}</text><text class="num">{{shopProgress}}</text></view>'));
   assert.ok(wxml.includes('<text class="muted">¥</text>') && wxml.includes('元 / {{activePriceRow.inputUnit}}'), '单价输入带前缀与单位后缀');
   assert.ok(wxss.includes('.rc {align-items:center;text-align:center;padding:22rpx 0;border:0;box-shadow:none}'), '复盘卡无黄边');
   assert.ok(wxss.includes('.quick-price-bar {margin:0 var(--page-x);padding: 16rpx 16rpx 22rpx;border:2rpx solid var(--primary);border-radius:24rpx;overflow:hidden}'));
-  assert.ok(wxss.includes('.flow-shop {display:flex;align-items:center;justify-content:space-between;margin:-16rpx -16rpx 12rpx;padding:16rpx 20rpx;background:var(--primary);border-radius:22rpx 22rpx 0 0;color:#fff;font-weight:700}'));
+  assert.ok(wxss.includes('.flow-shop {display:flex;align-items:center;justify-content:space-between;margin:-16rpx -16rpx 12rpx;padding:16rpx 20rpx;background:var(--primary);border-radius:22rpx 22rpx 0 0;color:var(--on-primary);overflow-wrap:anywhere;gap:var(--space-2);font-weight:700}'));
   assert.ok(wxss.includes('.ir {flex:none;width:100%;height: 96rpx;justify-content:space-between;padding:0 24rpx}'));
   assert.ok(wxss.includes('.pending-stage {display:flex;gap:12rpx;padding:12rpx 14rpx;border-radius:16rpx;color:var(--ink-3)}'), '两步状态行同内边距保证右对齐');
 
@@ -12291,4 +12299,92 @@ test('empty state A: frameless upload, hidden empty top bar, image-left mic-righ
   assert.match(tree.text, /本趟还没记货/);
   assert.match(tree.text, /订单本 ›/);
   assert.equal(tree.count('openOrderSheet') >= 1, true, '记忆读取失败仍保留顶栏重试入口');
+});
+
+test('历史保留已读记录，按失败的分页或对话原位重试，区分真实零元与待补价', async t => {
+  const draft = order();
+  draft.customers[0].items[0].price = null;
+  const summary = previewTrip(draft, true);
+  const row = { id: 'trip-a', issuedAt: '2026-12-31T00:00:00Z', customers: 1, lines: 1,
+    totalCents: 0, pendingPrices: 1, delivered: 0, current: false };
+  const { page, pageFor, handle, titles } = setup(t, draft);
+  const more = [];
+  let turns = 0;
+  handle(request => {
+    if (request.path === '/trips') {
+      const before = request.query.get('before');
+      if (!before) request.ok({ trips: [row], nextBefore: 'cursor' });
+      else if (more.push(before) === 1) request.fail();
+      else request.ok({ trips: [{ ...row, id: 'trip-b', pendingPrices: 0 }], nextBefore: null });
+      return true;
+    }
+    if (request.path === '/trips/trip-a') {
+      request.ok({ trip: { id: row.id, versions: [{ ...summary, version: 1, savedAt: row.issuedAt }],
+        statuses: statusesFor(summary.customers, 'pending') }, picking: pickingList(summary.customers) });
+      return true;
+    }
+    if (request.path === '/trips/trip-a/turns') {
+      if (++turns === 1) request.fail();
+      else request.ok({ turns: [[0, ['水饺']], [125, ['水饺']], [0, []]].map(([totalCents, pendingPriceNames], i) => ({
+        id: 't' + i, text: '本趟订单', materialIds: [], events: [
+          { kind: 'preview', payload: { preview: summary } },
+          { kind: 'delivery_proposal', payload: { customer: '老王', edits: [], totalCents, pendingPriceNames } },
+        ],
+      })) });
+      return true;
+    }
+    return false;
+  });
+  await page.login();
+  const history = pageFor('history');
+  await history.onShow();
+  await history.loadMore();
+  assert.ok(history.data.error);
+  assert.deepEqual(history.data.trips.map(trip => trip.total), ['待补价']);
+  await history.retryHistory();
+  assert.deepEqual(more, ['cursor', 'cursor']);
+  assert.equal(history.data.error, '');
+  assert.deepEqual(history.data.trips.map(trip => trip.amountDisplay), ['待补价', '¥0.00']);
+  await history.openTrip(tap({ id: row.id }));
+  history.openHistoryShop(tap({ sheetId: draft.customers[0].id }));
+  history.switchHistoryTab(tap({ tab: 'picking' }));
+  assert.equal(titles.at(-1), '趟次档案');
+  history.switchHistoryTab(tap({ tab: 'delivery' }));
+  assert.equal(titles.at(-1), '门店送货单');
+  await history.switchHistoryTab(tap({ tab: 'turns' }));
+  assert.ok(history.data.error);
+  assert.equal(history.data.formal.id, row.id);
+  await history.retryHistory();
+  assert.equal(turns, 2);
+  const [pending, partial, zero] = history.data.tripTurns;
+  assert.equal(pending.previewLabel, '送货单预览 · 待补价');
+  assert.equal(pending.deliverySummary.totalLabel, '待补价');
+  assert.match(partial.deliverySummary.totalLabel, /已算金额 ¥1.25.*1 项待补价/);
+  assert.equal(zero.deliverySummary.totalLabel, '¥0.00');
+  await history.retryHistory();
+  assert.equal(turns, 2, '恢复后不得重复读取');
+});
+
+test('四页受限卡共用危险色和标题，送货提示、历史占位与助手填价预览遵循 DESIGN.md', () => {
+  const read = file => fs.readFileSync(require.resolve('../code/dist/' + file), 'utf8');
+  const common = read('app.wxss');
+  assert.match(wxssRule(common, '.gate-badge'), /background: var\(--danger-weak\); color: var\(--danger\)/);
+  assert.match(wxssRule(common, '.gate-title'), /font-size: 38rpx/);
+  for (const name of ['agent', 'profile', 'customers', 'catalog']) {
+    const wxml = read('pages/' + name + '/index.wxml');
+    const gate = wxml.slice(wxml.indexOf('gate-card-disabled')).split('</button>')[0];
+    assert.match(gate, /gate-badge">账号受限[\s\S]*gate-title">当前账号已暂停使用/);
+    assert.match(gate, ['agent', 'profile'].includes(name) ? /重新登录/ : /bindtap="goAssistant"/);
+    assert.doesNotMatch(read('pages/' + name + '/index.wxss'), /\.gate-(badge|title)\s*\{/);
+  }
+  const history = read('pages/history/index.wxml');
+  assert.doesNotMatch(history, /稍等一下|马上就好/);
+  assert.match(history, /busy && !trips.length[^>]+skeleton-card[\s\S]*wx:elif="\{\{!trips.length && !error\}\}"/);
+  assert.match(history, /bindtap="retryHistory"/);
+  assert.match(common, /\.shop-hint[^{]*\{[^}]*font-size: 26rpx/);
+  assert.match(wxssRule(read('pages/trip-delivery/index.wxss'), '.sheet-line-action'), /font-size: 26rpx/);
+  const agent = read('pages/agent/index.wxss');
+  assert.match(wxssRule(agent, '.quick-price-bar .focus-head'), /align-items:center/);
+  assert.doesNotMatch(wxssRule(agent, '.sheet-shop-due-label'), /display:\s*none/);
+  assert.match(wxssRule(agent, '.sheet-shop-amount'), /flex-wrap:wrap/);
 });

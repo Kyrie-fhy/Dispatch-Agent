@@ -307,20 +307,23 @@ Page({
     });
   },
 
+  editFormField(field: keyof FormState, value: string) {
+    if (this.data.busy || !field) return;
+    const form = { ...this.data.form, [field]: value };
+    if (field === 'unit' && this.data.form.unit !== value) form.price = '';
+    this.setData({ form, modalError: '' });
+  },
+
   onFormInput(event: WechatMiniprogram.Input) {
-    const field = String(event.currentTarget.dataset.field ?? '') as keyof FormState;
-    if (field) this.setData({ form: { ...this.data.form, [field]: event.detail.value }, modalError: '' });
+    this.editFormField(event.currentTarget.dataset.field, event.detail.value);
   },
 
   clearFormField(event: WechatMiniprogram.TouchEvent) {
-    const field = String(event.currentTarget.dataset.field ?? '') as keyof FormState;
-    if (!this.data.busy && field) this.setData({ form: { ...this.data.form, [field]: '' }, modalError: '' });
+    this.editFormField(event.currentTarget.dataset.field, '');
   },
 
   pickFormValue(event: WechatMiniprogram.TouchEvent) {
-    const field = String(event.currentTarget.dataset.field ?? '') as keyof FormState;
-    const value = String(event.currentTarget.dataset.value ?? '');
-    if (!this.data.busy && field) this.setData({ form: { ...this.data.form, [field]: value }, modalError: '' });
+    this.editFormField(event.currentTarget.dataset.field, String(event.currentTarget.dataset.value ?? ''));
   },
 
   toggleWarningAck() { if (!this.data.busy) this.setData({ warningAcked: !this.data.warningAcked, modalError: '' }); },

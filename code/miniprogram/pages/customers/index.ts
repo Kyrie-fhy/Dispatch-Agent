@@ -430,8 +430,9 @@ Page({
 
   switchPriceMode(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
     const mode = event.currentTarget.dataset.mode === 'external' ? 'external' : 'catalog';
-    if (this.data.priceMode === mode) return;
-    this.setData({ priceMode: mode, priceError: '' });
+    if (this.data.busy || this.data.priceMode === mode) return;
+    const sameUnit = this.data.selectedVariant?.unit === this.data.priceUnit;
+    this.setData({ priceMode: mode, priceValue: sameUnit ? this.data.priceValue : '', priceError: '' });
     if (mode === 'catalog' && !this.data.priceResults.length) return this.searchCatalog(this.data.priceSearch);
   },
 
@@ -471,12 +472,12 @@ Page({
   selectPriceVariant(event: WechatMiniprogram.TouchEvent): void {
     const variantId = String(event.currentTarget.dataset.variant ?? '');
     const variant = this.data.priceResults.find(entry => entry.variantId === variantId);
-    if (!variant) return;
+    if (!variant || this.data.busy) return;
     this.setData({ selectedVariant: {
       variantId: variant.variantId, product: variant.product, brand: variant.brand,
       specification: variant.specification, unit: variant.unit,
       label: [variant.brand, variant.product, variant.specification].filter(Boolean).join(' '),
-    }, priceError: '' });
+    }, priceValue: this.data.selectedVariant?.unit === variant.unit ? this.data.priceValue : '', priceError: '' });
   },
 
   inputPriceProduct(event: WechatMiniprogram.Input) {
@@ -492,14 +493,16 @@ Page({
   },
 
   inputPriceUnit(event: WechatMiniprogram.Input) {
-    this.setData({ priceUnit: event.detail.value, priceError: '' });
+    if (this.data.busy) return;
+    const priceUnit = event.detail.value;
+    this.setData({ priceUnit, priceValue: priceUnit === this.data.priceUnit ? this.data.priceValue : '', priceError: '' });
   },
 
   clearPriceField(event: WechatMiniprogram.TouchEvent): void {
     if (this.data.busy) return;
     const field = String(event.currentTarget.dataset.field ?? '');
     if (field !== 'priceProduct' && field !== 'priceBrand' && field !== 'priceSpecification' && field !== 'priceUnit') return;
-    this.setData({ [field]: '', priceError: '' });
+    this.setData({ [field]: '', ...(field === 'priceUnit' ? { priceValue: '' } : {}), priceError: '' });
   },
 
   inputPriceValue(event: WechatMiniprogram.Input) {

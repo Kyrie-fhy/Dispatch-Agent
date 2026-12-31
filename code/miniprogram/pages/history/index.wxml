@@ -1,5 +1,9 @@
 <view class="history-page">
-  <view wx:if="{{error}}" class="error">{{error}}</view>
+  <view wx:if="{{error && signedIn}}" class="retry-banner error-row">
+    <text class="retry-text">{{error}}</text>
+    <button class="btn-ghost retry-inline-btn" bindtap="retryHistory" disabled="{{busy}}">重试</button>
+  </view>
+  <view wx:elif="{{error}}" class="error">{{error}}</view>
 
   <view wx:if="{{!signedIn}}" class="card">
     <view class="empty-title">微信登录后回看趟次</view>
@@ -9,7 +13,7 @@
 
   <block wx:elif="{{formal}}">
     <view class="back-bar">
-      <button class="back-pill" bindtap="backToList" disabled="{{busy}}">‹ 全部趟次</button>
+      <button class="btn-ghost back-pill" bindtap="backToList" disabled="{{busy}}">‹ 全部趟次</button>
     </view>
 
     <view class="trip-hero-card">
@@ -22,14 +26,14 @@
           <view class="trip-hero-count num">{{formal.deliveredCount}} / {{formal.deliveryRows.length}} 家已送达</view>
         </view>
         <view class="trip-hero-right">
-          <view class="trip-hero-amount-label">{{formal.deliveryTotalTitle}}</view>
+          <view wx:if="{{!formal.deliveryAllPending}}" class="trip-hero-amount-label">{{formal.deliveryTotalTitle}}</view>
           <view class="trip-hero-amount num {{formal.deliveryAllPending ? 'text-warning' : 'text-primary'}}">{{formal.deliveryTotalAmount}}</view>
         </view>
       </view>
       <view class="trip-progress-track">
         <view class="trip-progress-fill" style="width: {{formal.deliveryProgressPercent}}%;"></view>
       </view>
-      <view wx:if="{{formal.deliveryPendingCount > 0 && !formal.deliveryAllPending}}" class="trip-pending-note">另有 {{formal.deliveryPendingCount}} 样待补单价</view>
+      <view wx:if="{{formal.deliveryPendingCount > 0 && !formal.deliveryAllPending}}" class="trip-pending-note num">另有 {{formal.deliveryPendingCount}} 样待补单价</view>
     </view>
 
     <view class="history-tabs">
@@ -41,7 +45,7 @@
     <block wx:if="{{historyTab === 'delivery'}}">
       <block wx:if="{{selectedShop}}">
         <view class="back-bar">
-          <button class="back-pill" bindtap="closeHistoryShop" disabled="{{busy}}">‹ 全部门店</button>
+          <button class="btn-ghost back-pill" bindtap="closeHistoryShop" disabled="{{busy}}">‹ 全部门店</button>
         </view>
         <view class="sheet-hero-card">
           <view class="sheet-hero-top">
@@ -50,7 +54,7 @@
           </view>
           <view class="sheet-due-label">{{selectedShop.amountTitle}}</view>
           <view class="sheet-due-amount num {{selectedShop.pendingPriceOnly ? 'text-warning' : ''}}">{{selectedShop.dueLabel}}</view>
-          <view wx:if="{{selectedShop.pendingPrices > 0}}" class="sheet-pending-tip">本单有 {{selectedShop.pendingPrices}} 样未补单价（只读档案）</view>
+          <view wx:if="{{selectedShop.pendingPrices > 0}}" class="sheet-pending-tip num">本单有 {{selectedShop.pendingPrices}} 样未补单价（只读档案）</view>
         </view>
         <view class="sheet-lines-card">
           <view wx:for="{{selectedShop.lines}}" wx:for-item="line" wx:key="id" class="sheet-line">
@@ -100,18 +104,18 @@
         <view class="picking-count-pill num">{{formal.pickingKindCount}} 种 · {{formal.pickingTotalQty}} 件</view>
       </view>
       <view wx:if="{{formal.version > 1}}" class="card">
-        <view class="section-title">第 {{formal.version}} 版取货变化</view>
+        <view class="section-title num">第 {{formal.version}} 版取货变化</view>
         <view wx:if="{{!formal.changes.length}}" class="hint">本次取货数量无变化</view>
         <view wx:for="{{formal.changes}}" wx:key="id" class="line">
           <view>{{item.brand ? item.brand + ' ' : ''}}{{item.product}}{{item.specification ? ' · ' + item.specification : ''}}</view>
           <view class="num">{{item.before}} → {{item.after}} {{item.unit}}</view>
         </view>
       </view>
-      <view class="picking-card">
+      <view class="picking-card cold-list">
         <view wx:for="{{formal.pickingRows}}" wx:key="id" class="picking-row">
           <view class="picking-info">
             <view class="picking-name">{{item.title}}</view>
-            <view wx:if="{{item.specMeta}}" class="picking-spec">{{item.specMeta}}</view>
+            <view wx:if="{{item.specMeta}}" class="picking-spec num">{{item.specMeta}}</view>
           </view>
           <view class="picking-qty-badge {{item.isBox ? 'picking-qty-box' : 'picking-qty-other'}}">
             <text class="picking-qty-num num">{{item.quantity}}</text>
@@ -122,12 +126,12 @@
     </block>
 
     <block wx:else>
-      <view wx:if="{{turnsLoading || (busy && turnsLoadedId !== formal.id)}}" class="skeleton-card" aria-label="正在读取当趟对话记录">
+      <view wx:if="{{(turnsLoading || busy) && turnsLoadedId !== formal.id}}" class="skeleton-card" aria-label="正在读取当趟对话记录">
         <view class="skeleton-line skeleton-line-lg"></view>
         <view class="skeleton-line skeleton-line-md"></view>
         <view class="skeleton-line skeleton-line-sm"></view>
       </view>
-      <view wx:elif="{{!tripTurns.length}}" class="card">
+      <view wx:elif="{{!tripTurns.length && !error}}" class="card">
         <view class="hint">这一趟没有对话记录（通过手动表单出单）。</view>
       </view>
       <view wx:else>
@@ -149,7 +153,7 @@
               <text class="turn-line num">{{item.deliverySummary.totalLabel}} · {{item.deliverySummary.outcome}}</text>
             </view>
             <view wx:if="{{item.previewLabel}}" class="turn-section">
-              <text class="turn-preview-pill">{{item.previewLabel}}</text>
+              <text class="turn-preview-pill num">{{item.previewLabel}}</text>
             </view>
             <view wx:if="{{item.questions.length}}" class="turn-questions">
               <text class="turn-label">当时的待确认</text>
@@ -164,16 +168,21 @@
   </block>
 
   <block wx:else>
-    <view wx:if="{{!trips.length}}" class="card">
-      <view class="empty-title">{{busy ? '正在读取趟次' : '还没有正式送货单'}}</view>
-      <view class="hint">{{busy ? '稍等一下，马上就好。' : '确认出单后，往期趟次会保存在这里，随时回看。'}}</view>
-      <button wx:if="{{!busy}}" class="btn-primary" bindtap="goAssistant">去助手录单</button>
+    <view wx:if="{{busy && !trips.length}}" class="skeleton-card" aria-label="正在读取趟次">
+      <view class="skeleton-line skeleton-line-lg"></view>
+      <view class="skeleton-line skeleton-line-md"></view>
+      <view class="skeleton-line skeleton-line-sm"></view>
+    </view>
+    <view wx:elif="{{!trips.length && !error}}" class="card">
+      <view class="empty-title">还没有正式送货单</view>
+      <view class="hint">确认出单后，往期趟次会保存在这里，随时回看。</view>
+      <button class="btn-primary" bindtap="goAssistant">去助手录单</button>
     </view>
     <view wx:for="{{trips}}" wx:key="id" class="trip-card" bindtap="openTrip" data-id="{{item.id}}">
       <view class="trip-main">
         <view class="trip-head">
           <text class="trip-time num">{{item.time}}</text>
-          <text class="status-pill {{item.statusTone === 'pending' ? 'status-pending' : 'status-done'}}">{{item.statusLabel}}</text>
+          <text class="status-pill status-{{item.statusTone}}">{{item.statusLabel}}</text>
         </view>
         <view class="trip-meta num">{{item.customers}} 家门店 · {{item.lines}} 样货 · {{item.delivered}}/{{item.customers}} 已送达</view>
       </view>

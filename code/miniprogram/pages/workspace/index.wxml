@@ -1,22 +1,45 @@
 <import src="../order-templates.wxml" />
-<view class="container">
-  <view class="title">配送工作区</view>
+<template name="form-orders">
+  <view wx:for="{{summary.customers}}" wx:key="id" class="card">
+    <view class="section-title">{{item.customer}}</view>
+    <view wx:for="{{item.items}}" wx:for-item="line" wx:key="id" class="line num">
+      <view class="product">{{line.productLabel}}</view>
+      <view>{{line.quantity}} {{line.unit}}<text wx:if="{{line.amountCents === null}}" class="text-warning"> · 待补价</text><text wx:else> × {{line.priceLabel}} = {{line.amountLabel}}</text></view>
+    </view>
+    <view wx:if="{{item.allPending}}" class="subtotal text-warning">待补价</view>
+    <view wx:else class="subtotal num">
+      <text class="{{previewing ? 'preview-due' : ''}}">{{previewing ? '应收金额' : '订单金额'}} ¥{{item.total}}</text>
+      <text wx:if="{{item.pendingPrices}}" class="text-warning"> · {{item.pendingPrices}} 项待补价</text>
+    </view>
+  </view>
+</template>
+<view class="container {{deliveryMvp ? 'manual-form' : ''}}">
+  <view wx:if="{{!deliveryMvp}}" class="title">配送工作区</view>
   <view wx:if="{{error}}" class="error" role="alert">{{error}}</view>
 
   <view wx:if="{{!signedIn}}" class="card">
     <view class="section-title">微信登录</view>
     <view class="hint">登录后可继续上次保存的本趟订单，并查看本趟正式单。</view>
-    <button class="primary" bindtap="login" disabled="{{busy}}" loading="{{busy}}">微信登录</button>
-    <button wx:if="{{revokeFailed}}" bindtap="retryLogout" disabled="{{busy}}">重试撤销上次会话</button>
+    <button class="{{deliveryMvp ? 'btn-primary' : 'primary'}}" bindtap="login" disabled="{{busy}}" loading="{{busy}}">微信登录</button>
+    <button wx:if="{{revokeFailed}}" class="{{deliveryMvp ? 'btn-secondary' : ''}}" bindtap="retryLogout" disabled="{{busy}}">重试撤销上次会话</button>
   </view>
   <block wx:else>
-    <view class="session-actions">
+    <view wx:if="{{deliveryMvp && draft && !sheetTarget && !preview}}" class="form-tools">
+      <button wx:if="{{!dirty}}" class="btn-ghost" bindtap="reload" disabled="{{busy}}">刷新工作区</button>
+      <button wx:if="{{section === 'draft'}}" class="btn-secondary" data-section="materials" bindtap="selectSection" disabled="{{busy}}">图片材料</button>
+      <button wx:elif="{{section === 'materials'}}" class="btn-secondary" data-section="draft" bindtap="selectSection" disabled="{{busy}}">返回录单</button>
+    </view>
+    <view wx:elif="{{!deliveryMvp}}" class="session-actions">
       <button wx:if="{{draft && !dirty && !sheetTarget}}" size="mini" bindtap="reload" disabled="{{busy}}">刷新工作区</button>
       <button wx:if="{{!deliveryMvp}}" size="mini" bindtap="logout">退出登录</button>
     </view>
-    <view wx:if="{{!draft}}" class="card">
+    <view wx:if="{{deliveryMvp && !draft && busy}}" class="skeleton-card" aria-label="正在读取本趟订单">
+      <view class="skeleton-line skeleton-line-lg"></view>
+      <view class="skeleton-line skeleton-line-md"></view>
+    </view>
+    <view wx:elif="{{!draft}}" class="card">
       <view wx:if="{{busy}}">正在恢复工作区…</view>
-      <button wx:else class="primary" bindtap="reload">重试恢复</button>
+      <button wx:else class="{{deliveryMvp ? 'btn-primary' : 'primary'}}" bindtap="reload">重试恢复</button>
     </view>
     <block wx:else>
       <view class="workspace-actions" wx:if="{{!sheetTarget && !deliveryMvp}}">
@@ -31,40 +54,41 @@
       </block>
 
       <block wx:elif="{{section === 'draft'}}">
-        <button wx:if="{{deliveryMvp && !preview}}" size="mini" data-section="materials" bindtap="selectSection" disabled="{{busy}}">图片材料</button>
         <block wx:if="{{draftConfirmed && formal}}">
           <view class="card">
-            <view class="section-title">已出单 · 第 {{formal.version}} 版</view>
-            <view class="amount">{{formal.totalLabel}}</view>
+            <view class="section-title num">已出单 · 第 {{formal.version}} 版</view>
+            <view class="amount num {{deliveryMvp && formal.allPending ? 'text-warning' : ''}}">{{formal.totalLabel}}</view>
             <button wx:if="{{!deliveryMvp}}" class="primary" bindtap="nextTrip" disabled="{{busy}}" loading="{{busy}}">开始下一趟</button>
           </view>
-          <template is="trip-customers" data="{{summary: formal}}" />
+          <template wx:if="{{deliveryMvp}}" is="form-orders" data="{{summary: formal, previewing: false}}" />
+          <template wx:else is="trip-customers" data="{{summary: formal}}" />
         </block>
 
         <block wx:elif="{{preview}}">
           <view class="section-title">整趟预览</view>
           <view wx:for="{{preview.identities}}" wx:key="*this" class="hint">{{index + 1}}. {{item}}</view>
-          <template is="trip-customers" data="{{summary: preview}}" />
-          <view class="amount">{{preview.totalLabel}}</view>
-          <button class="primary" bindtap="confirmTrip" disabled="{{busy}}" loading="{{busy}}">确认生成正式单</button>
-          <button bindtap="backToEdit" disabled="{{busy}}">返回修改</button>
+          <template wx:if="{{deliveryMvp}}" is="form-orders" data="{{summary: preview, previewing: true}}" />
+          <template wx:else is="trip-customers" data="{{summary: preview}}" />
+          <view class="amount num {{deliveryMvp && preview.allPending ? 'text-warning' : ''}}">{{preview.totalLabel}}</view>
+          <button class="{{deliveryMvp ? 'btn-primary' : 'primary'}}" bindtap="confirmTrip" disabled="{{busy}}" loading="{{busy}}">确认生成正式单</button>
+          <button class="{{deliveryMvp ? 'btn-secondary' : ''}}" bindtap="backToEdit" disabled="{{busy}}">返回修改</button>
         </block>
 
         <block wx:else>
           <view wx:if="{{deliveryMvp}}" class="card">
             <view class="section-title">文字录单</view>
             <include src="./voice.wxml" />
-            <textarea class="order-text" value="{{orderText}}" maxlength="{{textOrderLimit}}" bindinput="editOrderText"
+            <textarea class="order-text" cursor-spacing="108" value="{{orderText}}" maxlength="{{textOrderLimit}}" bindinput="editOrderText"
               disabled="{{busy || !!conflict}}" placeholder="例如：老王要两箱安井水饺 500g" />
             <view wx:if="{{textNotice}}" class="hint" role="status">{{textNotice}}</view>
-            <view wx:elif="{{orderText}}" class="hint">整理后才会进入订单本；也可以在下方手动填写。</view>
-            <button class="primary" bindtap="organizeText" disabled="{{busy || !!conflict || !orderText}}"
+            <view wx:elif="{{orderText}}" class="hint">整理后才会进入订单本，也可以在下方手动填写。</view>
+            <button class="btn-primary" bindtap="organizeText" disabled="{{busy || !!conflict || !orderText}}"
               loading="{{organizingText}}">{{organizingText ? '正在整理文字' : '整理到订单本'}}</button>
             <view wx:if="{{textQuestions.length}}" class="section-title">待补齐</view>
             <view wx:for="{{textQuestions}}" wx:for-item="question" wx:key="id" class="line">
               <view class="product">{{question.name}}</view>
               <view wx:for="{{question.issues}}" wx:key="*this" class="hint">{{item}}</view>
-              <button size="mini" data-id="{{question.id}}" bindtap="selectCustomer" disabled="{{busy}}">编辑该客户</button>
+              <button class="btn-secondary" data-id="{{question.id}}" bindtap="selectCustomer" disabled="{{busy}}">编辑该客户</button>
             </view>
           </view>
           <view class="card" wx:if="{{conflict}}">
@@ -73,37 +97,66 @@
             <view class="hint">服务端订单本 · 修订 {{conflict.draft.revision}}{{conflict.draftConfirmed ? ' · 已出单' : ''}}</view>
             <view class="line" wx:for="{{conflict.draft.customers}}" wx:for-item="customer" wx:key="id">
               <view class="product">{{customer.customer || '未命名客户'}}</view>
-              <view wx:for="{{deliveryMvp ? formal.deliveryRows[index].lines : customer.items}}" wx:for-item="line" wx:key="id">
+              <view class="num" wx:for="{{customer.items}}" wx:for-item="line" wx:key="id">
                 {{line.brand}} {{line.product}} {{line.specification}} · {{line.quantity}}{{line.unit}} · 单价 {{line.price || '待补价'}}
               </view>
             </view>
-            <button class="primary" bindtap="useSavedDraft" disabled="{{busy}}">使用服务端版本</button>
-            <button wx:if="{{!conflict.draftConfirmed && draft.id === conflict.draft.id}}" bindtap="keepLocalDraft" disabled="{{busy}}">用我的修改覆盖并保存</button>
+            <button class="{{deliveryMvp ? 'btn-primary' : 'primary'}}" bindtap="useSavedDraft" disabled="{{busy}}">使用服务端版本</button>
+            <button wx:if="{{!conflict.draftConfirmed && draft.id === conflict.draft.id}}" class="{{deliveryMvp ? 'btn-secondary' : ''}}" bindtap="keepLocalDraft" disabled="{{busy}}">用我的修改覆盖并保存</button>
           </view>
           <view class="card">
             <view class="section-title">本趟客户</view>
             <view class="hint">{{dirty ? '有修改待保存' : '已保存 · 修订 ' + draft.revision}}</view>
             <view class="customer-options">
               <button wx:for="{{draft.customers}}" wx:key="id" data-id="{{item.id}}" bindtap="selectCustomer"
-                class="option {{item.id === active.id ? 'option-active' : ''}}">{{index + 1}}. {{item.customer || '未命名客户'}}</button>
+                class="option {{deliveryMvp ? 'btn-secondary num' : ''}} {{item.id === active.id ? 'option-active' : ''}}">{{index + 1}}. {{item.customer || '未命名客户'}}</button>
             </view>
-            <button bindtap="addCustomer" disabled="{{busy || !!conflict}}">添加客户</button>
+            <button class="{{deliveryMvp ? 'btn-secondary' : ''}}" bindtap="addCustomer" disabled="{{busy || !!conflict}}">添加客户</button>
           </view>
           <view class="card" wx:if="{{active}}">
             <picker wx:if="{{parties.length}}" range="{{parties}}" range-key="label" bindchange="chooseExisting" disabled="{{busy || !!conflict}}">
               <view class="link">{{partyLabel || '选择已有客户'}}</view>
             </picker>
-            <button wx:if="{{active.partyId}}" bindtap="chooseNew" disabled="{{busy || !!conflict}}">改为新客户</button>
+            <button wx:if="{{active.partyId}}" class="{{deliveryMvp ? 'btn-secondary' : ''}}" bindtap="chooseNew" disabled="{{busy || !!conflict}}">改为新客户</button>
             <block wx:else>
               <label for="customer-name">新客户名称</label>
-              <input id="customer-name" value="{{active.customer}}" maxlength="100" data-id="{{active.id}}"
+              <view wx:if="{{deliveryMvp}}" class="input-clear-wrap">
+                <input id="customer-name" cursor-spacing="120" class="field-input" value="{{active.customer}}" maxlength="100" data-id="{{active.id}}"
+                  disabled="{{busy || !!conflict}}" bindinput="editCustomer" placeholder="例如：王记餐饮" />
+                <view wx:if="{{active.customer && !busy && !conflict}}" class="input-clear-btn" aria-label="清空客户名称"
+                  catchtap="clearManualField" data-id="{{active.id}}" data-field="customer"><text class="input-clear-icon">×</text></view>
+              </view>
+              <input wx:else id="customer-name" value="{{active.customer}}" maxlength="100" data-id="{{active.id}}"
                 disabled="{{busy || !!conflict}}" bindinput="editCustomer" placeholder="例如：王记餐饮" />
             </block>
-            <template is="edit-lines" data="{{form: form, locked: busy || !!conflict, showPendingPrice: true}}" />
-            <button wx:if="{{draft.customers.length > 1}}" bindtap="removeCustomer" disabled="{{busy || !!conflict}}">移除此客户</button>
+            <block wx:if="{{deliveryMvp}}">
+              <view wx:for="{{form}}" wx:key="id" class="edit-line">
+                <view class="section-title num">货品 {{index + 1}}</view>
+                <view class="field-grid">
+                  <view wx:for="{{item.fields}}" wx:for-item="field" wx:key="key" class="{{field.key === 'product' || field.key === 'price' ? 'wide-field' : ''}}">
+                    <label for="{{item.id}}-{{field.key}}">{{field.label}}{{field.key === 'brand' || field.key === 'specification' ? '（选填）' : ''}}</label>
+                    <view class="{{field.key === 'price' ? 'price-input-box' : 'input-clear-wrap'}}">
+                      <input class="field-input {{field.type !== 'text' ? 'num' : ''}}" id="{{item.id}}-{{field.key}}" value="{{field.value}}"
+                        type="{{field.type}}" maxlength="{{field.max}}" data-id="{{item.id}}" data-field="{{field.key}}"
+                        cursor-spacing="120" disabled="{{busy || !!conflict}}" bindinput="editItem" />
+                      <view wx:if="{{field.value && !busy && !conflict}}" data-id="{{item.id}}" data-field="{{field.key}}" catchtap="clearManualField"
+                        class="{{field.key === 'price' ? 'input-clear-pill' : 'input-clear-btn'}}" aria-label="清空{{field.label}}">
+                        <block wx:if="{{field.key === 'price'}}"><text class="input-clear-pill-x">×</text>清空</block>
+                        <text wx:else class="input-clear-icon">×</text>
+                      </view>
+                    </view>
+                  </view>
+                </view>
+                <view wx:if="{{item.pendingPrice}}" class="hint text-warning">待补价 · 可送货时补填</view>
+                <button wx:if="{{form.length > 1}}" class="btn-danger-ghost" data-id="{{item.id}}" disabled="{{busy || !!conflict}}" bindtap="removeItem">移除此货品</button>
+              </view>
+              <button class="btn-secondary" disabled="{{busy || !!conflict}}" bindtap="addItem">添加货品</button>
+            </block>
+            <template wx:else is="edit-lines" data="{{form: form, locked: busy || !!conflict, showPendingPrice: true}}" />
+            <button wx:if="{{draft.customers.length > 1}}" class="{{deliveryMvp ? 'btn-danger-ghost' : ''}}" bindtap="removeCustomer" disabled="{{busy || !!conflict}}">移除此客户</button>
           </view>
-          <button bindtap="saveDraft" disabled="{{busy || !dirty || !!conflict}}">保存本趟订单</button>
-          <button class="primary" bindtap="showPreview" disabled="{{busy || !!conflict}}" loading="{{busy}}">预览整趟</button>
+          <button class="{{deliveryMvp ? 'btn-secondary' : ''}}" bindtap="saveDraft" disabled="{{busy || !dirty || !!conflict}}">保存本趟订单</button>
+          <button class="{{deliveryMvp ? 'btn-primary' : 'primary'}}" bindtap="showPreview" disabled="{{busy || !!conflict}}" loading="{{busy}}">预览整趟</button>
         </block>
       </block>
 
@@ -112,7 +165,6 @@
       </block>
 
       <block wx:elif="{{section === 'materials'}}">
-        <button wx:if="{{deliveryMvp}}" size="mini" data-section="draft" bindtap="selectSection" disabled="{{busy}}">返回录单</button>
         <include src="./materials.wxml" />
       </block>
 

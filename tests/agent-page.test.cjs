@@ -341,7 +341,7 @@ test('A1 restores failed messages, renders revision-safe undo and only confirms 
   assert.ok(requests.filter(r => r.path === '/trips/confirm').every(r => r.data.requestId));
 });
 
-test('Agent composer routes image picks, toggles voice input, and stays quiet after confirmation', async t => {
+test('Agent composer routes image picks, starts voice from the right dock, and stays quiet after confirmation', async t => {
   const draft = order();
   const { page, requests, handle, setConfirmed } = setup(t, draft);
   const menuCalls = [];
@@ -393,16 +393,10 @@ test('Agent composer routes image picks, toggles voice input, and stays quiet af
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(picked, ['chat', 'album']);
 
-  page.toggleInputMode();
-  assert.equal(page.data.inputMode, 'voice');
-  page.toggleInputMode();
-  assert.equal(page.data.inputMode, 'text');
-  page.toggleInputMode();
-  const recording = page.record();
+  const recording = page.voiceTap();
   assert.equal(page.data.voicePhase, '录音中');
   page.stopRecording();
   await recording;
-  assert.equal(page.data.inputMode, 'text');
   assert.equal(page.data.voicePhase, '');
   assert.match(page.data.text, /明天加两箱水饺/);
 
@@ -1832,10 +1826,9 @@ test('6.5-8 copies a user bubble back into the composer and asks before replacin
   await page.onShow();
   await page.login();
 
-  page.setData({ text: '', inputMode: 'voice' });
+  page.setData({ text: '' });
   page.copyTurnText(tap({ turn: 'turn-copy' }));
   assert.equal(page.data.text, '老王两箱水饺');
-  assert.equal(page.data.inputMode, 'text');
   assert.equal(page.data.focusInput, true);
   assert.equal(page.data.voiceCorrectionHint, '');
   assert.deepEqual(writes, ['老王两箱水饺']);
@@ -3247,8 +3240,8 @@ test('UX & Motion: order sheet guards unsaved prices, voice pad explains tap flo
   const appWxssNoComments = appWxss.replace(/\/\*[\s\S]*?\*\//g, '');
   assert.equal(/\*/.test(appWxssNoComments), false, 'WXSS 不支持通配符 * 选择器，会导致微信开发者工具编译报错');
   const agentWxml = read('pages/agent/index.wxml');
-  for (const token of ['scroll-with-animation="{{true}}"', 'confirm-type="done"', 'voice-pad-text',
-    'orderSheetMounted', 'customerSheetRender', 'requestCloseOrderSheet', '点一下开始说', '点一下结束']) {
+  for (const token of ['scroll-with-animation="{{true}}"', 'confirm-type="done"', 'composer-dock',
+    'orderSheetMounted', 'customerSheetRender', 'requestCloseOrderSheet', 'aria-label="语音输入"', 'aria-label="发送"']) {
     assert.ok(agentWxml.includes(token), `助手页缺少体验/动效结构 ${token}`);
   }
   const deliveryWxml = read('pages/trip-delivery/index.wxml');
@@ -3365,12 +3358,15 @@ test('7.1-3 removes manual form shortcuts, personalizes the welcome and keeps th
   }
   assert.ok(profileWxml.includes('bindtap="openWorkspace"') && profileWxml.includes('打开表单手动改订单'),
     '「我的」页保留唯一应急手动表单入口');
-  for (const token of ['点一下开始说', '点一下结束', '嗨！老白，直接传截图，剩下交给我',
-    '批量传订单截图（一次最多 9 张）', '直接说话报单', '继续跟助手说', 'fillSamplePrompt', 'previewThumb',
-    'thumb-strip', 'model-fallback-hint', '模型暂不可用，可去「我的」页用应急表单']) {
+  for (const token of ['直接传截图，剩下交给我', '上传截图（最多 9 张）', '继续跟助手说', 'previewThumb',
+    'thumb-strip', 'model-fallback-hint', '模型暂不可用，可去「我的」页用应急表单',
+    'aria-label="语音输入"', 'aria-label="发送"']) {
     assert.ok(agentWxml.includes(token), `缺少 7.1-3 结构 ${token}`);
   }
-  assert.equal(/点一下开始说[（(]/.test(agentWxml), false, '语音按钮文案不得带括号补充');
+  for (const banned of ['嗨！老白', '发微信订单截图、直接说话或打字', '直接说话报单', '批量传订单截图',
+    'sample-chips', 'samplePrompts', 'fillSamplePrompt', 'startVoiceFromWelcome']) {
+    assert.equal(agentWxml.includes(banned), false, `旧欢迎页元素应移除 ${banned}`);
+  }
   assert.equal(agentWxml.includes('size="mini"'), false, '不得使用 mini 按钮');
   assert.equal(agentWxml.includes('cover-view'), false, '不得使用 cover-view');
   assert.equal(emoji.test(agentWxml) || emoji.test(agentWxss), false, '助手页零 Emoji');
@@ -3380,7 +3376,7 @@ test('7.1-3 removes manual form shortcuts, personalizes the welcome and keeps th
   assert.equal(/\*/.test(wxssNoComments), false, 'WXSS 不得使用通配符 * 选择器');
 });
 
-test('7.1-3 greets by remark name, fills sample prompts and hands the order book back to the agent', async t => {
+test('7.1-3 keeps the welcome copy static, hands the order book to the composer, and starts voice from the dock', async t => {
   const draft = order();
   const { page, handle, event } = setup(t, draft);
   handle(request => {
@@ -3395,20 +3391,15 @@ test('7.1-3 greets by remark name, fills sample prompts and hands the order book
   });
   await page.onShow();
   assert.equal(page.data.greetingName, undefined, '欢迎语不再依赖登录态或备注名');
+  assert.equal(page.data.samplePrompts, undefined, '示例语料数据已移除');
   await page.login();
   assert.equal(page.data.greetingName, undefined, '登录后也不再动态拼欢迎语');
-
-  page.fillSamplePrompt(tap({ sample: '“看看还差什么没填”' }));
-  assert.equal(page.data.text, '看看还差什么没填', '示范语料点按后填入输入框');
-  assert.equal(page.data.inputMode, 'text');
-  assert.equal(page.data.focusInput, true);
 
   page.openOrderSheet(tap({ tab: 'all' }));
   assert.equal(page.data.orderSheetOpen, true);
   page.continueWithAgent();
   assert.equal(page.data.orderSheetOpen, false, '「继续跟助手说」关闭订单本');
   assert.equal(page.data.focusInput, true, '并把焦点交回助手输入框');
-  assert.equal(page.data.inputMode, 'text');
 
   const recorder = {};
   Object.assign(global.wx, {
@@ -3421,9 +3412,8 @@ test('7.1-3 greets by remark name, fills sample prompts and hands the order book
     getFileSystemManager: () => ({ readFile: ({ success }) => success({ data: new ArrayBuffer(32000) }) }),
     arrayBufferToBase64: bytes => Buffer.from(bytes).toString('base64'),
   });
-  const recording = page.startVoiceFromWelcome();
-  assert.equal(page.data.inputMode, 'voice', '欢迎页「直接说话报单」切到语音态');
-  assert.equal(page.data.voicePhase, '录音中', '并直接开始录音');
+  const recording = page.voiceTap();
+  assert.equal(page.data.voicePhase, '录音中', '右侧话筒按钮直接开始录音');
   page.stopRecording();
   await recording;
   assert.match(page.data.text, /老王两箱水饺/);
@@ -3920,7 +3910,7 @@ test('7.1-4 keeps the cold-chain v2.0 baseline and removes the old long todo tex
   for (const token of ['draftSummary.currentItem', 'batchSetMissingUnit', 'openLineEditor', 'openPriceEditSheet',
     'price-tag-manual', '点任意单价可改熟客价并记住，下次自动带出', '货品库挂牌原价',
     '记住为「{{priceEditSheetRender.customerName}}」的熟客价', '保存单价', '保存这一行',
-    '点一下开始说', '点一下结束']) {
+    'aria-label="语音输入"', 'aria-label="发送"']) {
     assert.ok(agentWxml.includes(token), `缺少 7.1-4 结构 ${token}`);
   }
   for (const token of ['.battle-report', '.pending-stage', '.price-guide', '.line-edit', '.price-edit-panel', '.price-edit-input']) {
@@ -4261,7 +4251,7 @@ test('7.1-5 keeps the cold-chain v2.0 baseline for drawer voice and swipe delete
   for (const token of ['confirmClearDraft', 'deleteDraftLine', 'undoDeleteLine', 'toggleRowVoicePrice',
     'toggleBatchVoicePrice', 'onLineTouchStart', 'onLineTouchMove', 'onLineTouchEnd', 'swipedLineId',
     '语音连报', 'drawerVoicePhase', '正在填价', '保存并下一条',
-    '撤销', '点一下开始说', '点一下结束']) {
+    '撤销', 'aria-label="语音输入"', 'aria-label="发送"']) {
     assert.ok(agentWxml.includes(token), `缺少 7.1-5 结构 ${token}`);
   }
   for (const token of ['.sheet-clear-btn', '.drawer-mic-btn', '.batch-voice-bar', '.swipe-row',
@@ -4610,7 +4600,10 @@ test('7.1-fix-2 hardcodes the welcome copy without runtime greeting state', () =
   const read = file => fs.readFileSync(require.resolve(`../code/dist/${file}`), 'utf8');
   const agentWxml = read('pages/agent/index.wxml');
   const agentJs = read('pages/agent/index.js');
-  assert.ok(agentWxml.includes('嗨！老白，直接传截图，剩下交给我'));
+  assert.ok(agentWxml.includes('<text class="welcome-title">直接传截图，剩下交给我</text>'));
+  assert.equal(agentWxml.includes('嗨！老白'), false, '不得保留昵称问候前缀');
+  assert.equal(agentWxml.includes('发微信订单截图、直接说话或打字'), false, '不得保留旧灰字说明');
+  assert.equal(agentWxml.includes('直接说话报单'), false, '不得保留重复语音次按钮');
   assert.equal(agentWxml.includes('greetingName'), false);
   assert.equal(agentJs.includes('greetingName'), false);
   assert.equal(agentJs.includes('syncGreeting'), false);
@@ -10343,7 +10336,6 @@ test('P0 #6: direct speak closes the drawer, stop transcribes into the composer,
   await started;
   assert.equal(counters1.transcription, 1, '立即停止仍转写回填');
   assert.equal(first.page.data.text, '老王两箱水饺');
-  assert.equal(first.page.data.inputMode, 'text');
   assert.equal(first.page.data.voicePhase, '');
   assert.equal(counters1.turns, 0, '只回填输入框，不自动发送');
 
@@ -10409,7 +10401,6 @@ test('P0 #7: continue-to-assistant confirms before discarding 9.50 and programma
   modals[2].success({ confirm: true });
   assert.equal(page.data.orderSheetOpen, false, '确认后才关闭');
   assert.equal(page.data.focusInput, true, '确认后才聚焦输入框');
-  assert.equal(page.data.inputMode, 'text');
 
   const timers = installFakeTimers(t);
   const undoDraft = order();
@@ -11630,7 +11621,12 @@ function compileAgentTemplate() {
       return (n.children || []).map(walk).join('');
     }
     const text = walk(render(JSON.parse(JSON.stringify(data))));
-    return { text, count: method => nodes.filter(n => [n.attr?.bindtap, n.attr?.catchtap].includes(method)).length };
+    return {
+      text, nodes,
+      count: method => nodes.filter(n => [n.attr?.bindtap, n.attr?.catchtap].includes(method)).length,
+      attr: (name, value) => nodes.filter(n => n.attr && (value === undefined ? n.attr[name] !== undefined : n.attr[name] === value)),
+      srcs: () => nodes.map(n => n.attr && n.attr.src).filter(Boolean),
+    };
   };
 }
 
@@ -12174,4 +12170,99 @@ test('a third-turn new line reopens the same customer question at all four entry
   await next.previewInSheet();
   await next.confirmSheetPreview();
   assert.equal(requests.filter(r => r.path === '/trips/confirm').length, 1);
+});
+
+test('empty state v4: minimal welcome, hidden empty top bar, image-left mic-right composer, and WCC render tree', { skip: !fs.existsSync(wcc) }, async t => {
+  const wxml = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxml'), 'utf8');
+  const wxss = fs.readFileSync(require.resolve('../code/dist/pages/agent/index.wxss'), 'utf8');
+  assert.ok(wxml.includes('<text class="welcome-title">直接传截图，剩下交给我</text>'));
+  assert.equal(wxml.includes('嗨！老白'), false, '不保留按昵称拼接的问候前缀');
+  assert.equal(wxml.includes('发微信订单截图、直接说话或打字，自动匹配货品库原价并整理出单。'), false, '删除标题下灰字说明');
+  assert.equal(wxml.includes('直接说话报单'), false, '删除欢迎卡次按钮');
+  assert.equal(wxml.includes('批量传订单截图'), false, '主按钮使用新文案');
+  assert.ok(wxml.includes('上传截图（最多 9 张）'));
+  for (const banned of ['sample-chips', 'sample-chip', 'samplePrompts', 'fillSamplePrompt', 'startVoiceFromWelcome',
+    'toggleInputMode', 'voice-wrap', 'voice-pad', 'keyboard.svg']) {
+    assert.equal(wxml.includes(banned), false, `欢迎页/输入栏旧结构应移除 ${banned}`);
+  }
+  for (const banned of ['.sample-chip', '.sample-chips', '.voice-wrap', '.voice-pad', '.voice-icon', '.welcome-head']) {
+    assert.equal(wxss.includes(banned), false, `旧欢迎页/语音样式应移除 ${banned}`);
+  }
+  assert.ok(wxml.includes('memoryFailed || deliverySummary || (draftSummary && (draftSummary.hasLines || draftSummary.reportTurnId || draftSummary.pendingTabCount || draftSummary.queue.blockerCount))'),
+    '空状态隐藏顶栏，但记忆读取失败保留重试入口');
+  assert.ok(wxml.includes('aria-label="上传订单图片"') && wxml.includes('aria-label="语音输入"') && wxml.includes('aria-label="发送"'));
+  assert.ok(wxml.includes('aria-label="停止录音"') && wxml.includes('bindtap="stopRecording"'));
+  assert.ok(wxss.includes('.welcome-card') && wxss.includes('.welcome-title') && wxss.includes('font-size:42rpx'));
+  assert.ok(wxss.includes('.send-button.voice') && wxss.includes('.send-button.ready') && wxss.includes('.send-button.recording'));
+
+  const render = compileAgentTemplate();
+  const blank = emptyTrip(() => 'empty-v4');
+  const { page, setDraft } = setup(t, order());
+  setDraft(blank);
+  await page.login();
+  assert.equal(page.data.draftSummary.hasLines, false);
+  assert.equal(page.data.turns.length, 0);
+  let tree = render(page.data);
+  assert.match(tree.text, /直接传截图，剩下交给我/);
+  assert.match(tree.text, /上传截图（最多 9 张）/);
+  assert.equal(tree.text.includes('本趟还没记货'), false, '正常空状态完全不渲染顶栏');
+  assert.equal(tree.text.includes('订单本 ›'), false, '正常空状态不渲染订单本入口');
+  assert.equal(tree.text.includes('直接说话报单'), false);
+  assert.equal(tree.text.includes('发微信订单截图'), false);
+  assert.equal(tree.text.includes('把缺单位的全按袋'), false);
+  assert.equal(tree.nodes.filter(n => n.attr?.class === 'dock-btn').length, 1, '输入栏左侧只留图片按钮');
+  assert.ok(tree.srcs().includes('/pages/agent/icons/image.svg'));
+  assert.equal(tree.srcs().includes('/pages/agent/icons/keyboard.svg'), false);
+  const emptyDock = tree.attr('ariaLabel', '语音输入');
+  assert.equal(emptyDock.length, 1, '无字时右侧圆形按钮为话筒');
+  assert.equal(emptyDock[0].attr.bindtap, 'voiceTap');
+  assert.equal(tree.srcs().includes('/pages/agent/icons/send.svg'), false);
+
+  page.setData({ text: '老王家两箱水饺' });
+  tree = render(page.data);
+  assert.equal(tree.attr('ariaLabel', '语音输入').length, 0);
+  const sendDock = tree.attr('ariaLabel', '发送');
+  assert.equal(sendDock.length, 1, '有字时右侧圆形按钮切为发送');
+  assert.equal(sendDock[0].attr.bindtap, 'send');
+  assert.ok(tree.srcs().includes('/pages/agent/icons/send.svg'));
+
+  page.setData({ text: '', attachments: [{ id: 'pending-image', name: '订单截图' }] });
+  tree = render(page.data);
+  assert.ok(tree.srcs().includes('/pages/agent/icons/send.svg'), '有待发图时同样显示发送箭头');
+  page.setData({ attachments: [], voicePhase: '录音中', busy: true });
+  tree = render(page.data);
+  const stopDock = tree.attr('ariaLabel', '停止录音');
+  assert.equal(stopDock.length, 1, '录音中右侧按钮给出停止反馈');
+  assert.equal(stopDock[0].attr.bindtap, 'stopRecording');
+  assert.equal(stopDock[0].attr.disabled, undefined, '录音中 busy 不得禁用停止按钮');
+  assert.ok(tree.srcs().includes('/pages/agent/icons/stop.svg'));
+  page.setData({ voicePhase: '正在转写', busy: true });
+  tree = render(page.data);
+  const transcribingDock = tree.attr('ariaLabel', '正在转写');
+  assert.equal(transcribingDock.length, 1, '识别中右侧按钮保持清晰状态反馈');
+  assert.equal(transcribingDock[0].attr.bindtap, 'voiceTap');
+  assert.equal(transcribingDock[0].attr.disabled, undefined);
+  assert.match(tree.text, /正在转写/);
+
+  const withLines = order();
+  const live = setup(t, withLines);
+  await live.page.login();
+  tree = render(live.page.data);
+  assert.match(tree.text, /1 家 · 1 样/);
+  assert.match(tree.text, /订单本 ›/);
+  assert.equal(tree.nodes.filter(n => n.attr?.class === 'dock-btn').length, 1);
+  assert.ok(tree.srcs().includes('/pages/agent/icons/mic.svg'));
+
+  const failed = setup(t, order());
+  failed.setDraft(emptyTrip(() => 'empty-v4-error'));
+  failed.handle(request => {
+    if (request.path === '/agent/memory') { request.fail(); return true; }
+    return false;
+  });
+  await failed.page.login();
+  assert.equal(failed.page.data.memoryFailed, true);
+  tree = render(failed.page.data);
+  assert.match(tree.text, /本趟还没记货/);
+  assert.match(tree.text, /订单本 ›/);
+  assert.equal(tree.count('openOrderSheet') >= 1, true, '记忆读取失败仍保留顶栏重试入口');
 });

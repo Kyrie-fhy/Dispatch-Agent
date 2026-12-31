@@ -90,7 +90,6 @@ const catalogConflicts = ['draft_changed', 'draft_confirmed', 'draft_not_found',
   'catalog_choice_changed', 'draft_line_not_found'];
 const imageLimit = 9;
 const uploadConcurrency = 3;
-const samplePrompts = ['“把缺单位的全按袋”', '“老王的虾丸改成180”', '“看看还差什么没填”'];
 const commonUnits = ['箱', '袋', '包', '盒', '件', '斤'];
 const previewCommand = '生成送货单';
 const quoteKey = 'dispatch.agent.quote';
@@ -166,11 +165,10 @@ function applyNavTitle(title: string) {
 Page({
   data: {
     signedIn: false, busy: false, polling: false, refreshFailed: false, confirmed: false, error: '', text: '', textOrderLimit,
-    samplePrompts,
     authGate: '' as '' | 'activation' | 'disabled', activationCode: '', disabledMessage: '',
     turns: [] as ReturnType<typeof view>[], attachments: [] as Attachment[], uploadQueue: [] as UploadQueueItem[],
     materialThumbs: {} as Record<string, string>, pendingMaterial: '', uploadLabel: '',
-    draftsAvailable: false, scrollTo: '', voicePhase: '', voiceRetry: false, inputMode: 'text' as 'text' | 'voice',
+    draftsAvailable: false, scrollTo: '', voicePhase: '', voiceRetry: false,
     readyImages: [] as Attachment[], uploadRows: [] as (MaterialSource & { id?: string; local: boolean })[],
     flow: null as Focus | null, shopProgress: '', receipt: '', receiptPending: false, receiptAt: -1,
     draftSummary: null as ReturnType<typeof draftSummary> | null, issuedCard: false, revokeFailed: false,
@@ -404,7 +402,7 @@ Page({
       readyImages: [], uploadRows: [], pendingMaterial: '', canClearTrip: false,
       authGate: '', activationCode: '', disabledMessage: '',
       scrollTo: '', flow: null, receipt: '', receiptPending: false, draftSummary: null, deliverySummary: null, navTitle: '录单助手', focusInput: false,
-      issuedCard: false, voiceRetry: false, inputMode: 'text', revokeFailed: !!this.retiredToken,
+      issuedCard: false, voiceRetry: false, revokeFailed: !!this.retiredToken,
       voiceCorrectionHint: '', choices: [], memoryNames: [], rememberOff: {}, memoryFailed: false, notice: '', priceHints: {}, adoptableCount: 0,
       catalogChoices: [], memoryCustomers: [], quickCustomers: [],
       ...this.overlays().resetImmediatePatch(),
@@ -603,11 +601,11 @@ Page({
       ...(changedMode || !sameTrip ? { flow: null, text: '', attachments: [], uploadQueue: [],
         materialThumbs: sameTrip && changedMode ? this.data.materialThumbs : {},
         readyImages: [], uploadRows: [],
-        pendingMaterial: '', voiceRetry: false, inputMode: 'text', voiceCorrectionHint: '',
+        pendingMaterial: '', voiceRetry: false, voiceCorrectionHint: '',
         ...this.overlays().resetImmediatePatch(),
         ...this.quickPriceResetPatch(),
         expandedQuestions: {}, expandedChangeTurns: {}, expandedPictureTurns: {}, expandedReceiptTurns: {} } : {}),
-      ...(prefill ? { text: `${target.name}：`, focusInput: !active, inputMode: 'text' } : { focusInput: false }) });
+      ...(prefill ? { text: `${target.name}：`, focusInput: !active } : { focusInput: false }) });
     await this.loadMemory(draft, draftConfirmed, generation, token);
     if (generation !== this.generation || token !== agentSession.token) return;
     this.render(scrollToLatest ?? (!hadDraft || !sameTrip || changedMode));
@@ -908,7 +906,7 @@ Page({
     if (!text || this.data.busy) return;
     const apply = () => {
       this.voiceMeta = null;
-      this.setData({ text, inputMode: 'text', focusInput: true, voiceCorrectionHint: '' });
+      this.setData({ text, focusInput: true, voiceCorrectionHint: '' });
       if (typeof wx.setClipboardData === 'function') wx.setClipboardData({ data: text, fail: () => {} });
       this.notify('已放回输入框，改完即可发');
     };
@@ -2105,7 +2103,7 @@ Page({
     this.confirmDiscardPrices(() => {
       this.closeOrderSheet();
       if (this.data.confirmed) return;
-      this.setData({ inputMode: 'text', focusInput: !this.data.busy, voiceCorrectionHint: '' });
+      this.setData({ focusInput: !this.data.busy, voiceCorrectionHint: '' });
     });
   },
 
@@ -2971,7 +2969,7 @@ Page({
     const apply = () => {
       this.card('retry');
       this.voiceMeta = null;
-      this.setData({ text: turn.text, inputMode: 'text', focusInput: true, voiceCorrectionHint: '',
+      this.setData({ text: turn.text, focusInput: true, voiceCorrectionHint: '',
         attachments: turn.materialIds.map((id, index) => ({ id, name: `图片 ${index + 1}`,
           thumbPath: this.data.materialThumbs[id] })) });
       this.loadThumbs();
@@ -3512,27 +3510,10 @@ Page({
     this.syncCanClearTrip();
   },
 
-  toggleInputMode() {
-    if (this.data.voicePhase === '录音中') {
-      this.discardVoice = true;
-      this.voiceCapture?.cancel();
-    }
-    const inputMode = this.data.inputMode === 'text' ? 'voice' : 'text';
-    this.voiceMeta = null;
-    this.setData({ inputMode, voiceCorrectionHint: '',
-      ...(inputMode === 'text' ? { focusInput: !this.data.busy } : { focusInput: false }) });
-  },
-
   voiceTap() {
-    if (this.data.voicePhase === '录音中') this.stopRecording();
-    else this.record();
-  },
-
-  startVoiceFromWelcome(): Promise<void> | undefined {
-    if (this.locked() || this.data.confirmed || !this.data.draftsAvailable) return;
-    if (this.data.voicePhase === '录音中') return;
-    this.voiceMeta = null;
-    this.setData({ inputMode: 'voice', focusInput: false, voiceCorrectionHint: '' });
+    if (this.data.voicePhase === '录音中') { this.stopRecording(); return; }
+    if (this.data.voicePhase === '准备录音') { this.cancelRecording(); return; }
+    if (this.data.voicePhase) return;
     return this.record();
   },
 
@@ -3553,7 +3534,7 @@ Page({
   beginVoiceFromTodo(): Promise<void> | undefined {
     if (this.data.orderSheetOpen) this.closeOrderSheet();
     this.voiceMeta = null;
-    this.setData({ inputMode: 'voice', focusInput: false, voiceCorrectionHint: '' });
+    this.setData({ focusInput: false, voiceCorrectionHint: '' });
     return this.record();
   },
 
@@ -3561,14 +3542,6 @@ Page({
     if (!this.voiceCapture) return;
     this.discardVoice = true;
     this.voiceCapture.cancel();
-  },
-
-  fillSamplePrompt(event: WechatMiniprogram.TouchEvent) {
-    if (this.data.busy || this.data.confirmed) return;
-    const sample = dataText(event, 'sample').replace(/[“”"]/g, '').trim();
-    if (!sample) return;
-    this.voiceMeta = null;
-    this.setData({ text: sample, inputMode: 'text', focusInput: true, voiceCorrectionHint: '' });
   },
 
   record() {
@@ -3615,11 +3588,11 @@ Page({
         ? result.corrections.filter(item => item && item.from && item.to) : [];
       if (corrections.length) {
         this.voiceMeta = { rawText: result.rawText || result.text, corrections };
-        this.setData({ text, inputMode: 'text',
+        this.setData({ text,
           voiceCorrectionHint: `已自动纠正：${corrections.map(item => `${item.from}→${item.to}`).join('、')}` });
       } else {
         this.voiceMeta = null;
-        this.setData({ text, inputMode: 'text', voiceCorrectionHint: '' });
+        this.setData({ text, voiceCorrectionHint: '' });
       }
       this.voiceFile = null;
     } catch (error) {

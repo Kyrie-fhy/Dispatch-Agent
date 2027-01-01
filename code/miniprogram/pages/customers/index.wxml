@@ -8,24 +8,24 @@
 <button class="btn-primary" bindtap="goAssistant">回助手页</button>
 </view>
 <view wx:else class="card">
-<view class="empty-title">微信登录后管理熟客档案</view>
-<view class="hint">登录后可以新建熟客、维护微信群名与叫法、设置熟客专属价。</view>
+<view class="empty-title">微信登录后管理客户档案</view>
+<view class="hint">登录后可以新建客户、维护微信群名与叫法、设置商品价格。</view>
 <button class="btn-primary" bindtap="goAssistant">去助手登录</button>
 </view>
 </block>
 <block wx:else>
 <block wx:if="{{!selectedCustomer}}">
-<view wx:if="{{customersLoaded}}" class="page-sub num">{{customers.length}} 家熟客</view>
+<view wx:if="{{customersLoaded}}" class="page-sub num">{{customers.length}} 家客户</view>
 <view class="search-row">
 <view class="input-clear-wrap">
-<input class="search-input" value="{{search}}" placeholder="按店名搜索熟客" maxlength="40"
+<input class="search-input" value="{{search}}" placeholder="按店名或叫法搜索" maxlength="40"
 cursor-spacing="28" confirm-type="search" bindinput="onSearchInput" disabled="{{busy}}" />
 <view wx:if="{{search && !busy}}" class="input-clear-btn" aria-label="清空搜索" catchtap="clearSearch">
 <text class="input-clear-icon">×</text>
 </view>
 </view>
 </view>
-<view wx:if="{{busy && !customersLoaded}}" class="skeleton-card" aria-label="正在读取熟客档案">
+<view wx:if="{{busy && !customersLoaded}}" class="skeleton-card" aria-label="正在读取客户档案">
   <view class="skeleton-line skeleton-line-lg"></view>
   <view class="skeleton-line skeleton-line-md"></view>
   <view class="skeleton-line skeleton-line-sm"></view>
@@ -34,36 +34,35 @@ cursor-spacing="28" confirm-type="search" bindinput="onSearchInput" disabled="{{
 <text class="retry-text">{{listError}}</text>
 <button class="btn-ghost retry-inline-btn" bindtap="retryLoad" disabled="{{busy}}">重试</button>
 </view>
+<view wx:if="{{aliasError}}" class="retry-banner error-row">
+<text class="retry-text">{{aliasError}}{{customers.length ? '，仍可按店名搜索' : ''}}</text>
+<button class="btn-ghost retry-inline-btn" bindtap="retryAliases" disabled="{{busy}}">重试</button>
+</view>
 <view wx:if="{{detailError && failedDetailId}}" class="retry-banner error-row">
-<text class="retry-text">熟客详情读取失败，{{detailError}}</text>
+<text class="retry-text">客户详情读取失败，{{detailError}}</text>
 <button class="btn-ghost retry-inline-btn" bindtap="retryDetail" disabled="{{busy}}">重试</button>
 </view>
 <view wx:if="{{customersLoaded && !customers.length && !listError}}" class="card">
-<view class="empty-title">还没有熟客档案</view>
-<view class="hint">建档后可以记住微信群名与叫法，下次报单直接带出熟客价。</view>
-<button class="btn-primary" bindtap="openCreate" disabled="{{busy}}">+ 新建第一位熟客</button>
+<view class="empty-title">还没有客户档案</view>
+<view class="hint">建档后可记住群名和叫法，报单时带出客户价格。</view>
+<button class="btn-primary" bindtap="openCreate" disabled="{{busy}}">+ 新建第一位客户</button>
 </view>
 <view wx:elif="{{customersLoaded && customers.length && !filteredCustomers.length && !listError}}" class="empty-note">
-没有匹配「{{search}}」的熟客
+没有匹配「{{search}}」的客户
 </view>
-<view wx:if="{{filteredCustomers.length}}" class="customer-list">
-<view wx:for="{{filteredCustomers}}" wx:key="id" class="customer-card" data-id="{{item.id}}"
-bindtap="openCustomer">
-<view class="customer-main">
-<view class="customer-name">{{item.name}}</view>
-<view class="customer-meta num">{{item.meta}}</view>
-<view wx:if="{{item.deliveredText}}" class="customer-delivered num">{{item.deliveredText}}</view>
-</view>
-<view class="customer-arrow">›</view>
-</view>
+<view wx:if="{{filteredCustomers.length}}" class="card customer-list">
+  <button wx:for="{{filteredCustomers}}" wx:key="id" class="customer-row" hover-class="customer-pressed"
+    data-id="{{item.id}}" bindtap="openCustomer" disabled="{{busy}}">
+    <text class="customer-main">{{item.name}}</text><text class="customer-arrow" aria-hidden="true">›</text>
+  </button>
 </view>
 <view wx:if="{{customers.length}}" class="bottom-action-bar">
-<button class="btn-primary bottom-create" bindtap="openCreate" disabled="{{busy}}">+ 新建熟客</button>
+<button class="btn-primary bottom-create" bindtap="openCreate" disabled="{{busy}}">+ 新建客户</button>
 </view>
 <view wx:if="{{createOpen}}" class="modal-mask" bindtap="closeCreate">
 <view class="modal-panel" catchtap="noop">
 <view class="modal-head">
-<text class="modal-title">新建熟客</text>
+<text class="modal-title">新建客户</text>
 <button class="btn-secondary modal-close" bindtap="closeCreate" disabled="{{busy}}">关闭</button>
 </view>
 <text class="field-label">正式店名</text>
@@ -80,16 +79,16 @@ maxlength="400" auto-height bindinput="inputCreateAliases" disabled="{{busy}}" /
 <text wx:if="{{createError}}" class="field-error">{{createError}}</text>
 <view class="modal-actions">
 <button class="btn-ghost modal-btn" bindtap="closeCreate" disabled="{{busy}}">取消</button>
-<button class="btn-primary modal-btn" bindtap="submitCreate" loading="{{busy}}" disabled="{{busy}}">保存熟客</button>
+<button class="btn-primary modal-btn" bindtap="submitCreate" loading="{{busy}}" disabled="{{busy}}">保存客户</button>
 </view>
 </view>
 </view>
 </block>
 <block wx:else>
-<view class="back-bar"><button class="btn-ghost back-pill" bindtap="backToList" disabled="{{busy}}">‹ 全部熟客</button></view>
+<view class="back-bar"><button class="btn-ghost back-pill" bindtap="backToList" disabled="{{busy}}">‹ 全部客户</button></view>
 <view class="detail-hero">
 <view class="detail-name">{{selectedCustomer.name}}</view>
-<view class="detail-sub num">{{detailAliases.length}} 条叫法 · {{detailPrices.length}} 个熟客价</view>
+<view class="detail-sub num">{{detailAliases.length}} 条叫法 · {{detailPrices.length}} 项商品价格</view>
 </view>
 <view wx:if="{{detailError}}" class="retry-banner error-row">
 <text class="retry-text">{{detailError}}</text>
@@ -118,12 +117,12 @@ maxlength="40" cursor-spacing="28" bindinput="inputNewAlias" disabled="{{busy}}"
 </view>
 <button class="btn-secondary inline-btn" bindtap="addAlias" disabled="{{busy}}">添加叫法</button>
 </view>
-<text wx:if="{{aliasError}}" class="field-error">{{aliasError}}</text>
+<text wx:if="{{aliasInputError}}" class="field-error">{{aliasInputError}}</text>
 </view>
 <view class="card section">
 <view class="section-head">
-<view class="section-title">熟客专属价</view>
-<button class="btn-secondary section-add" bindtap="openAddPrice" disabled="{{busy}}">+ 添加熟客价</button>
+<view class="section-title">商品价格</view>
+<button class="btn-secondary section-add" bindtap="openAddPrice" disabled="{{busy}}">+ 添加客户价格</button>
 </view>
 <view wx:if="{{detailPrices.length}}" class="price-list">
 <view wx:for="{{detailPrices}}" wx:key="id" class="price-row">
@@ -143,7 +142,7 @@ data-label="{{item.product}}" bindtap="deletePrice" disabled="{{busy}}">删除</
 </view>
 </view>
 </view>
-<view wx:else class="section-empty">还没有设置熟客价，添加后报单会自动带出。</view>
+<view wx:else class="section-empty">还没有设置客户价格，添加后报单会自动带出。</view>
 </view>
 <view wx:if="{{detailHistory.length}}" class="card section">
 <view class="section-head">
@@ -156,14 +155,14 @@ data-label="{{item.product}}" bindtap="deletePrice" disabled="{{busy}}">删除</
 <view class="history-meta num">{{item.brand ? item.brand + ' · ' : ''}}{{item.specification ? item.specification + ' · ' : ''}}{{item.unit}} · {{item.priceText}}{{item.dateText ? ' · ' + item.dateText : ''}}</view>
 </view>
 <button class="btn-secondary history-btn" data-key="{{item.key}}" bindtap="useHistoryPrice"
-disabled="{{busy}}">设为熟客价</button>
+disabled="{{busy}}">设为客户价格</button>
 </view>
 </view>
 </view>
 <view wx:if="{{priceModalOpen}}" class="modal-mask" bindtap="closePriceModal">
 <view class="modal-panel price-panel" catchtap="noop">
 <view class="modal-head">
-<text class="modal-title">{{editingPriceId ? '改熟客价' : '添加熟客价'}}</text>
+<text class="modal-title">{{editingPriceId ? '改客户价格' : '添加客户价格'}}</text>
 <button class="btn-secondary modal-close" bindtap="closePriceModal" disabled="{{busy}}">关闭</button>
 </view>
 <view class="mode-seg">
@@ -236,7 +235,7 @@ data-field="priceUnit" catchtap="clearPriceField">
 </view>
 </view>
 </block>
-<text class="field-label">熟客单价（元）</text>
+<text class="field-label">单价（元）</text>
 <view class="price-input-box">
 <input class="field-input price-input-field num" type="digit" value="{{priceValue}}" placeholder="例如 12.50"
 maxlength="18" cursor-spacing="108" focus="{{priceValueFocus}}" confirm-type="done"
@@ -249,7 +248,7 @@ bindinput="inputPriceValue" bindconfirm="savePrice" bindblur="onPriceValueBlur" 
 <text wx:if="{{priceError}}" class="field-error">{{priceError}}</text>
 <view class="modal-actions">
 <button class="btn-ghost modal-btn" bindtap="closePriceModal" disabled="{{busy}}">取消</button>
-<button class="btn-primary modal-btn" bindtap="savePrice" loading="{{busy}}" disabled="{{busy}}">保存熟客价</button>
+<button class="btn-primary modal-btn" bindtap="savePrice" loading="{{busy}}" disabled="{{busy}}">保存客户价格</button>
 </view>
 </view>
 </view>

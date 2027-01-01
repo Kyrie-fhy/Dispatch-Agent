@@ -1,183 +1,145 @@
 import type {
-  CatalogCandidateItem, CustomerAliasItem, CustomerHistoryPriceItem, CustomerRegularPriceItem, CustomerSummary,
+  AliasListItem, CustomerAliasItem, CustomerRef,
 } from '../../core/api-types';
-import { money, validTextPrice, yuanToCents } from '../../core/orders';
+import { normalizeMemoryText, type CustomerAlias } from '../../core/memory';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import { newId } from '../../services/ids';
 import { WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage } from '../order-view';
+import { priceData, priceEditor, priceRow, historyRow } from './prices';
 
-type CustomerRow = CustomerSummary & { meta: string; deliveredText: string };
-type AliasView = CustomerAliasItem;
-type RegularPrice = CustomerRegularPriceItem;
-type PriceRow = { id: string; catalogVariantId: string | null; product: string; brand: string;
-  specification: string; unit: string; priceCents: number; priceText: string; priceValue: string;
-  metaLabel: string; catalogPriceText: string; warn: boolean };
-type HistoryPrice = CustomerHistoryPriceItem;
-type HistoryRow = { key: string; productName: string; brand: string; specification: string; unit: string;
-  unitPriceCents: number; priceText: string; dateText: string; catalogVariantId: string | null };
-type CatalogVariant = CatalogCandidateItem;
-type CatalogRow = CatalogVariant & { label: string; metaLabel: string; priceLabel: string };
-type SelectedVariant = { variantId: string; product: string; brand: string; specification: string;
-  unit: string | null; label: string };
-
-function shortDate(value: string): string {
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return '';
-  return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+function authError(error: unknown) {
+  return error instanceof WorkspaceError && (error.status === 401 || error.status === 403 && error.code === 'account_disabled');
 }
 
-function customerRow(customer: CustomerSummary): CustomerRow {
+function initialData() {
   return {
-    ...customer,
-    meta: `已记 ${customer.aliasCount} 条叫法 · ${customer.regularPriceCount} 个熟客价`,
-    deliveredText: customer.lastDeliveredAt ? `${shortDate(customer.lastDeliveredAt)} 送过` : '',
-  };
-}
-
-function priceRow(price: RegularPrice): PriceRow {
-  const metaLabel = [price.brand, price.specification].filter(Boolean).join(' ');
-  return {
-    id: price.id, catalogVariantId: price.catalogVariantId, product: price.product, brand: price.brand,
-    specification: price.specification, unit: price.unit, priceCents: price.priceCents,
-    priceText: `¥${money(price.priceCents)}`, priceValue: money(price.priceCents),
-    metaLabel: metaLabel ? `${metaLabel} · ${price.unit}` : price.unit,
-    catalogPriceText: price.catalogPriceCents === null ? '' : `原价 ¥${money(price.catalogPriceCents)}`,
-    warn: price.catalogStatus === 'discontinued',
-  };
-}
-
-function historyRow(entry: HistoryPrice): HistoryRow {
-  return {
-    key: entry.catalogVariantId || JSON.stringify([entry.productName, entry.brand, entry.spec, entry.unit]),
-    productName: entry.productName, brand: entry.brand, specification: entry.spec, unit: entry.unit,
-    unitPriceCents: entry.unitPriceCents, priceText: `¥${money(entry.unitPriceCents)}`,
-    dateText: shortDate(entry.issuedAt), catalogVariantId: entry.catalogVariantId,
-  };
-}
-
-function catalogRow(variant: CatalogVariant): CatalogRow {
-  const name = [variant.brand, variant.product, variant.specification].filter(Boolean).join(' ');
-  return {
-    ...variant,
-    label: name || '未命名货品',
-    metaLabel: variant.unit ? `规格单位：${variant.unit}` : '该规格未标计价单位，请按库外货品定价',
-    priceLabel: `挂牌价 ¥${money(variant.priceCents)}`,
-  };
-}
-
-Page({
-  data: {
     signedIn: false,
     busy: false,
     error: '',
     authGate: '' as '' | 'disabled',
     disabledMessage: '',
-    customers: [] as CustomerRow[],
-    filteredCustomers: [] as CustomerRow[],
+    customers: [] as CustomerRef[],
+    filteredCustomers: [] as CustomerRef[],
     search: '',
     customersLoaded: false,
-    listError: '',
+    listError: '', aliasError: '',
     createOpen: false,
     createName: '',
     createAliases: '',
     createError: '',
-    selectedCustomer: null as { id: string; name: string } | null,
-    detailAliases: [] as AliasView[],
-    detailPrices: [] as PriceRow[],
-    detailHistory: [] as HistoryRow[],
+    selectedCustomer: null as CustomerRef | null,
+    detailAliases: [] as CustomerAliasItem[],
+    ...priceData,
     detailLoaded: false,
     failedDetailId: '',
     detailError: '',
     newAlias: '',
-    aliasError: '',
-    priceModalOpen: false,
-    priceMode: 'catalog' as 'catalog' | 'external',
-    editingPriceId: '',
-    priceSearch: '',
-    priceSearching: false,
-    priceResults: [] as CatalogRow[],
-    selectedVariant: null as SelectedVariant | null,
-    priceProduct: '',
-    priceBrand: '',
-    priceSpecification: '',
-    priceUnit: '',
-    priceValue: '',
-    priceError: '',
-    priceValueFocus: false,
-  },
+    aliasInputError: '',
+  };
+}
+
+Page({
+  data: initialData(),
+  aliases: [] as AliasListItem[],
+  session: '',
   generation: 0,
+  unloaded: false,
   searchRun: 0,
 
+  resetAccount() {
+    this.generation++;
+    this.searchRun++;
+    this.session = agentSession.token;
+    this.aliases = [];
+    const disabledMessage = agentSession.disabledMessage;
+    this.setData({ ...initialData(), authGate: disabledMessage ? 'disabled' : '', disabledMessage });
+  },
+
+  onUnload() {
+    this.unloaded = true;
+    this.generation++;
+    this.searchRun++;
+    this.aliases = [];
+  },
+
   onShow(): Promise<void> | undefined {
-    if (!agentSession.token) {
-      const disabledMessage = agentSession.disabledMessage;
-      this.generation += 1;
-      this.setData({ signedIn: false, busy: false, failedDetailId: '', detailError: '', authGate: disabledMessage ? 'disabled' : '',
-        disabledMessage });
-      return;
-    }
+    if (this.unloaded) return;
+    if (agentSession.token !== this.session || !agentSession.token) this.resetAccount();
+    if (!agentSession.token) return;
     this.setData({ signedIn: true, authGate: '', disabledMessage: '', error: '' });
     if (!this.data.busy) return this.run(() => this.loadList());
   },
 
+  // 读写链和原生确认回调共用发起时的归属，不能在等待后重新借用当前账号。
+  current(checkTarget = true) {
+    const { generation, session } = this;
+    const id = this.data.selectedCustomer?.id;
+    return () => !!session && !this.unloaded && generation === this.generation && session === agentSession.token &&
+      (!checkTarget || id === this.data.selectedCustomer?.id);
+  },
+
   async run(action: () => Promise<void>) {
-    if (this.data.busy) return;
-    const generation = this.generation;
+    const current = this.current(!!this.data.selectedCustomer);
+    if (this.data.busy || !current()) return;
     this.setData({ busy: true, error: '' });
     try { await action(); }
-    catch (error) { if (generation === this.generation) this.showError(error); }
-    finally { if (generation === this.generation) this.setData({ busy: false }); }
+    catch (error) { if (current()) this.showError(error); }
+    finally { if (current()) this.setData({ busy: false }); }
   },
 
   showError(error: unknown) {
     if (error instanceof WorkspaceError && error.status === 403 && error.code === 'account_disabled') {
       const disabledMessage = error.message || '当前账号已暂停使用，请联系管理员';
       clearAgentSession(disabledMessage);
-      this.generation += 1;
-      this.setData({ signedIn: false, busy: false, authGate: 'disabled', disabledMessage,
-        selectedCustomer: null, detailLoaded: false, failedDetailId: '', detailError: '', createOpen: false, priceModalOpen: false,
-        error: '' });
+      this.resetAccount();
       if (typeof wx.switchTab === 'function') wx.switchTab({ url: '/pages/agent/index' });
       return;
     }
     if (error instanceof WorkspaceError && error.status === 401) {
       clearAgentSession();
-      this.generation += 1;
-      this.setData({ signedIn: false, busy: false, selectedCustomer: null, detailLoaded: false, failedDetailId: '', detailError: '',
-        createOpen: false, priceModalOpen: false, error: '登录已失效，请重新登录。' });
+      this.resetAccount();
+      this.setData({ error: '登录已失效，请重新登录。' });
       return;
     }
     this.setData({ error: errorMessage(error) });
   },
 
-  applyFilter(customers: CustomerRow[], search: string): CustomerRow[] {
-    const term = search.trim().toLowerCase();
-    return term ? customers.filter(customer => customer.name.toLowerCase().includes(term)) : customers;
-  },
-
-  async loadList(): Promise<void> {
-    const token = agentSession.token;
-    if (!token) return;
-    const generation = this.generation;
-    try {
-      const result = await workspaceRequest('GET', '/customers', token);
-      if (generation !== this.generation || token !== agentSession.token) return;
-      const customers = (result.customers ?? []).map(customerRow);
-      this.setData({ customers, filteredCustomers: this.applyFilter(customers, this.data.search),
-        customersLoaded: true, listError: '' });
-    } catch (error) {
-      if (generation !== this.generation || token !== agentSession.token) return;
-      if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
-        throw error;
-      }
-      this.setData({ listError: errorMessage(error) });
+  applyFilter(customers: CustomerRef[], search: string): CustomerRef[] {
+    const term = normalizeMemoryText(search);
+    if (!term) return customers;
+    const matches = new Set<string>();
+    for (const { customerId, alias } of this.aliases) {
+      if (normalizeMemoryText(alias).includes(term)) matches.add(customerId);
     }
+    return customers.filter(({ id, name }) => matches.has(id) || normalizeMemoryText(name).includes(term));
   },
 
-  retryLoad(): Promise<void> | undefined {
-    if (!agentSession.token || this.data.busy) return;
-    return this.run(() => this.loadList());
+  async loadList(only?: 'customers' | 'aliases'): Promise<void> {
+    const current = this.current();
+    if (!current()) return;
+    const [list, aliases] = await Promise.all([
+      only === 'aliases' ? null : workspaceRequest('GET', '/customers', this.session).catch(error => ({ error })),
+      only === 'customers' ? null : workspaceRequest('GET', '/customer-aliases', this.session).catch(error => ({ error })),
+    ]);
+    if (!current()) return;
+    for (const result of [list, aliases]) {
+      if (result && 'error' in result && authError(result.error)) throw result.error;
+    }
+    if (aliases && 'aliases' in aliases) this.aliases = aliases.aliases;
+    const customers = list && 'customers' in list ? list.customers.map(({ id, name }) => ({ id, name })) : this.data.customers;
+    this.setData({ customers, filteredCustomers: this.applyFilter(customers, this.data.search),
+      customersLoaded: this.data.customersLoaded || !!list && 'customers' in list,
+      listError: !list ? this.data.listError : 'error' in list ? errorMessage(list.error) : '',
+      aliasError: !aliases ? this.data.aliasError : 'error' in aliases ? '叫法没加载出来' : '' });
+  },
+
+  retryLoad() {
+    return this.run(() => this.loadList(this.data.listError ? 'customers' : undefined));
+  },
+
+  retryAliases() {
+    return this.run(() => this.loadList('aliases'));
   },
 
   onSearchInput(event: WechatMiniprogram.Input) {
@@ -226,39 +188,39 @@ Page({
   },
 
   submitCreate(): Promise<void> | undefined {
-    if (this.data.busy) return;
+    const current = this.current();
+    if (this.data.busy || !current()) return;
     const name = this.data.createName.trim();
     if (!name) {
-      this.setData({ createError: '请输入熟客正式店名' });
+      this.setData({ createError: '请输入正式店名' });
       return;
     }
     const aliases = this.splitAliases(this.data.createAliases);
-    const token = agentSession.token;
-    if (!token) return;
     return this.run(async () => {
-      const generation = this.generation;
       try {
         const result = await workspaceRequest('POST', '/customers',
-          token, { requestId: newId(), name, ...(aliases.length ? { aliases } : {}) });
-        if (generation !== this.generation || token !== agentSession.token) return;
+          this.session, { requestId: newId(), name, ...(aliases.length ? { aliases } : {}) });
+        if (!current()) return;
+        for (const item of result.aliases || []) this.updateAlias(item.alias, item, result.customer.name);
         this.setData({ createOpen: false, createName: '', createAliases: '', createError: '' });
         await this.loadList();
-        await this.readDetail(result.customer.id);
+        if (current()) await this.readDetail(result.customer.id);
       } catch (error) {
+        if (!current()) return;
         if (error instanceof WorkspaceError && error.code === 'customer_already_exists') {
           await this.loadList();
-          if (generation !== this.generation || token !== agentSession.token) return;
-          const term = name.toLowerCase();
-          const existing = this.data.customers.find(customer => customer.name.toLowerCase() === term);
+          if (!current()) return;
+          const term = normalizeMemoryText(name);
+          const existing = this.data.customers.find(customer => normalizeMemoryText(customer.name) === term);
           if (existing) {
             this.setData({ createOpen: false, createName: '', createAliases: '', createError: '' });
             await this.readDetail(existing.id);
             return;
           }
-          this.setData({ createError: error.message || '已有同名熟客，请直接打开维护' });
+          this.setData({ createError: error.message || '已有同名客户，请直接打开维护' });
           return;
         }
-        if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
+        if (authError(error)) {
           throw error;
         }
         this.setData({ createError: errorMessage(error) });
@@ -273,22 +235,22 @@ Page({
   },
 
   async readDetail(id: string): Promise<void> {
-    const token = agentSession.token;
-    if (!token) return;
-    const generation = this.generation;
+    const current = this.current();
+    if (!current() || this.data.selectedCustomer && this.data.selectedCustomer.id !== id) return;
     try {
-      const detail = await workspaceRequest('GET', `/customers/${encodeURIComponent(id)}`, token);
-      if (generation !== this.generation || token !== agentSession.token) return;
+      const detail = await workspaceRequest('GET', `/customers/${encodeURIComponent(id)}`, this.session);
+      if (!current()) return;
+      if (detail.customer.id !== id) throw new Error('客户资料有变动，请重试');
       this.setData({
         selectedCustomer: detail.customer,
         detailAliases: (detail.aliases ?? []).map(alias => ({ ...alias })),
         detailPrices: (detail.regularPrices ?? []).map(priceRow),
         detailHistory: (detail.recentHistory ?? []).map(historyRow),
-        detailLoaded: true, failedDetailId: '', detailError: '', newAlias: '', aliasError: '',
+        detailLoaded: true, failedDetailId: '', detailError: '', newAlias: '', aliasInputError: '',
       });
     } catch (error) {
-      if (generation !== this.generation || token !== agentSession.token) return;
-      if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
+      if (!current()) return;
+      if (authError(error)) {
         throw error;
       }
       this.setData({ failedDetailId: id, detailError: errorMessage(error) });
@@ -297,9 +259,10 @@ Page({
 
   backToList(): void {
     if (this.data.busy) return;
-    this.setData({ selectedCustomer: null, detailLoaded: false, failedDetailId: '', detailError: '', newAlias: '', aliasError: '',
-      detailAliases: [], detailPrices: [], detailHistory: [], priceModalOpen: false, priceError: '',
-      priceValueFocus: false });
+    this.generation++;
+    this.searchRun++;
+    this.setData({ selectedCustomer: null, detailLoaded: false, failedDetailId: '', detailError: '', newAlias: '', aliasInputError: '',
+      detailAliases: [], ...priceData });
   },
 
   goAssistant(): void {
@@ -317,58 +280,77 @@ Page({
   },
 
   inputNewAlias(event: WechatMiniprogram.Input) {
-    this.setData({ newAlias: event.detail.value, aliasError: '' });
+    this.setData({ newAlias: event.detail.value, aliasInputError: '' });
   },
 
   clearNewAlias(): void {
     if (this.data.busy) return;
-    this.setData({ newAlias: '', aliasError: '' });
+    this.setData({ newAlias: '', aliasInputError: '' });
   },
 
   addAlias(): Promise<void> | undefined {
     const customer = this.data.selectedCustomer;
     const alias = this.data.newAlias.trim();
-    if (!customer || this.data.busy) return;
+    const current = this.current();
+    if (!customer || this.data.busy || !current()) return;
     if (!alias) {
-      this.setData({ aliasError: '请先输入微信群名或常用叫法' });
+      this.setData({ aliasInputError: '请先输入微信群名或常用叫法' });
       return;
     }
     return this.run(() => this.bindAlias(customer.id, alias, false));
   },
 
+  updateAlias(raw: string, item?: CustomerAlias, name?: string) {
+    const key = normalizeMemoryText(raw);
+    this.aliases = this.aliases.filter(a => normalizeMemoryText(a.alias) !== key);
+    if (item) this.aliases.push({ ...item, canonicalName: name || this.data.selectedCustomer?.name || '' });
+    this.setData({ filteredCustomers: this.applyFilter(this.data.customers, this.data.search) });
+  },
+
+  async refreshCustomer(current: () => boolean, title: string) {
+    if (!current() || !this.data.selectedCustomer) return;
+    await this.readDetail(this.data.selectedCustomer.id);
+    if (!current()) return;
+    await this.loadList();
+    if (current()) wx.showToast?.({ title, icon: 'success' });
+  },
+
   async bindAlias(customerId: string, alias: string, allowRebind: boolean): Promise<void> {
-    const token = agentSession.token;
-    if (!token) return;
+    const current = this.current();
+    if (!current() || customerId !== this.data.selectedCustomer?.id) return;
     try {
-      await workspaceRequest('POST', `/customers/${encodeURIComponent(customerId)}/aliases`, token,
-        { requestId: newId(), alias, allowRebind });
-      await this.readDetail(customerId);
-      await this.loadList();
-      this.setData({ newAlias: '', aliasError: '' });
-      if (typeof wx.showToast === 'function') wx.showToast({ title: '已添加叫法', icon: 'success' });
+      const result: { alias: CustomerAlias } = await workspaceRequest('POST',
+        `/customers/${encodeURIComponent(customerId)}/aliases`, this.session, { requestId: newId(), alias, allowRebind });
+      if (!current()) return;
+      const item = result.alias || { customerId, alias, normalizedAlias: normalizeMemoryText(alias) };
+      this.updateAlias(item.alias, item);
+      this.setData({ newAlias: '', aliasInputError: '' });
+      await this.refreshCustomer(current, '已添加叫法');
     } catch (error) {
+      if (!current()) return;
       if (error instanceof WorkspaceError && error.code === 'customer_alias_conflict' && !allowRebind) {
         const confirm = await new Promise<boolean>(resolve => {
           if (typeof wx.showModal !== 'function') { resolve(false); return; }
           wx.showModal({
             title: '叫法已被占用',
-            content: `「${alias}」已关联其他熟客，确认换绑到当前熟客吗？`,
+            content: `「${alias}」已关联其他客户，确认换绑到当前客户吗？`,
             confirmText: '确认换绑',
             success: ({ confirm: accepted }) => resolve(Boolean(accepted)),
             fail: () => resolve(false),
           });
         });
+        if (!current()) return;
         if (confirm) {
           await this.bindAlias(customerId, alias, true);
           return;
         }
-        this.setData({ aliasError: '该叫法已关联其他熟客，未换绑' });
+        this.setData({ aliasInputError: '该叫法已关联其他客户，未换绑' });
         return;
       }
-      if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
+      if (authError(error)) {
         throw error;
       }
-      this.setData({ aliasError: errorMessage(error) });
+      this.setData({ aliasInputError: errorMessage(error) });
     }
   },
 
@@ -376,260 +358,50 @@ Page({
     const customer = this.data.selectedCustomer;
     const alias = String(event.currentTarget.dataset.alias ?? '');
     if (!customer || !alias || this.data.busy) return;
-    if (typeof wx.showModal !== 'function') { void this.unbind(alias); return; }
+    const current = this.current();
+    if (!current()) return;
+    if (typeof wx.showModal !== 'function') { this.setData({ aliasInputError: '确认框打开失败，请重试。' }); return; }
     wx.showModal({
       title: '解绑叫法',
       content: `解绑后再说「${alias}」不会自动认成${customer.name}。`,
       confirmText: '确认解绑',
-      success: ({ confirm }) => { if (confirm) void this.unbind(alias); },
-      fail: () => this.setData({ aliasError: '确认框打开失败，请重试。' }),
+      success: ({ confirm }) => { if (confirm && current()) void this.unbind(alias); },
+      fail: () => { if (current()) this.setData({ aliasInputError: '确认框打开失败，请重试。' }); },
     });
   },
 
   unbind(alias: string): Promise<void> | undefined {
     const customer = this.data.selectedCustomer;
-    const token = agentSession.token;
-    if (!customer || !token || this.data.busy) return;
+    if (!customer || this.data.busy) return;
     return this.run(async () => {
-      await workspaceRequest('POST', '/customer-aliases/unbind', token, { requestId: newId(), alias });
-      await this.readDetail(customer.id);
-      await this.loadList();
-      if (typeof wx.showToast === 'function') wx.showToast({ title: '已解绑叫法', icon: 'success' });
-    });
-  },
-
-  openAddPrice(): Promise<void> | undefined {
-    if (!this.data.selectedCustomer || this.data.busy) return;
-    this.setData({ priceModalOpen: true, priceMode: 'catalog', editingPriceId: '', priceSearch: '',
-      priceResults: [], selectedVariant: null, priceProduct: '', priceBrand: '', priceSpecification: '',
-      priceUnit: '', priceValue: '', priceError: '', priceValueFocus: false });
-    return this.searchCatalog('');
-  },
-
-  openEditPrice(event: WechatMiniprogram.TouchEvent): void {
-    const id = String(event.currentTarget.dataset.id ?? '');
-    const price = this.data.detailPrices.find(entry => entry.id === id);
-    if (!price || this.data.busy) return;
-    const catalogMode = Boolean(price.catalogVariantId);
-    this.setData({
-      priceModalOpen: true, priceMode: catalogMode ? 'catalog' : 'external', editingPriceId: price.id,
-      priceSearch: '', priceResults: [], priceError: '', priceValueFocus: false,
-      selectedVariant: catalogMode ? {
-        variantId: price.catalogVariantId as string, product: price.product, brand: price.brand,
-        specification: price.specification, unit: price.unit,
-        label: [price.brand, price.product, price.specification].filter(Boolean).join(' '),
-      } : null,
-      priceProduct: price.product, priceBrand: price.brand, priceSpecification: price.specification,
-      priceUnit: price.unit, priceValue: price.priceValue,
-    });
-  },
-
-  closePriceModal(): void {
-    if (this.data.busy) return;
-    this.setData({ priceModalOpen: false, priceError: '', priceValueFocus: false });
-  },
-
-  switchPriceMode(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    const mode = event.currentTarget.dataset.mode === 'external' ? 'external' : 'catalog';
-    if (this.data.busy || this.data.priceMode === mode) return;
-    const sameUnit = this.data.selectedVariant?.unit === this.data.priceUnit;
-    this.setData({ priceMode: mode, priceValue: sameUnit ? this.data.priceValue : '', priceError: '' });
-    if (mode === 'catalog' && !this.data.priceResults.length) return this.searchCatalog(this.data.priceSearch);
-  },
-
-  inputPriceSearch(event: WechatMiniprogram.Input): Promise<void> | undefined {
-    const priceSearch = event.detail.value;
-    this.setData({ priceSearch, priceError: '' });
-    return this.searchCatalog(priceSearch);
-  },
-
-  clearPriceSearch(): Promise<void> | undefined {
-    if (this.data.busy) return;
-    this.setData({ priceSearch: '', priceError: '' });
-    return this.searchCatalog('');
-  },
-
-  async searchCatalog(term: string): Promise<void> {
-    const token = agentSession.token;
-    if (!token) return;
-    const run = ++this.searchRun;
-    this.setData({ priceSearching: true });
-    try {
-      const result = await workspaceRequest('GET',
-        `/catalog/search?q=${encodeURIComponent(term.trim())}`, token);
-      if (run !== this.searchRun || token !== agentSession.token) return;
-      this.setData({ priceResults: (result.variants ?? []).map(catalogRow), priceSearching: false });
-    } catch (error) {
-      if (run !== this.searchRun || token !== agentSession.token) return;
-      if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
-        this.setData({ priceSearching: false });
-        this.showError(error);
-        return;
-      }
-      this.setData({ priceResults: [], priceSearching: false, priceError: errorMessage(error) });
-    }
-  },
-
-  selectPriceVariant(event: WechatMiniprogram.TouchEvent): void {
-    const variantId = String(event.currentTarget.dataset.variant ?? '');
-    const variant = this.data.priceResults.find(entry => entry.variantId === variantId);
-    if (!variant || this.data.busy) return;
-    this.setData({ selectedVariant: {
-      variantId: variant.variantId, product: variant.product, brand: variant.brand,
-      specification: variant.specification, unit: variant.unit,
-      label: [variant.brand, variant.product, variant.specification].filter(Boolean).join(' '),
-    }, priceValue: this.data.selectedVariant?.unit === variant.unit ? this.data.priceValue : '', priceError: '' });
-  },
-
-  inputPriceProduct(event: WechatMiniprogram.Input) {
-    this.setData({ priceProduct: event.detail.value, priceError: '' });
-  },
-
-  inputPriceBrand(event: WechatMiniprogram.Input) {
-    this.setData({ priceBrand: event.detail.value, priceError: '' });
-  },
-
-  inputPriceSpecification(event: WechatMiniprogram.Input) {
-    this.setData({ priceSpecification: event.detail.value, priceError: '' });
-  },
-
-  inputPriceUnit(event: WechatMiniprogram.Input) {
-    if (this.data.busy) return;
-    const priceUnit = event.detail.value;
-    this.setData({ priceUnit, priceValue: priceUnit === this.data.priceUnit ? this.data.priceValue : '', priceError: '' });
-  },
-
-  clearPriceField(event: WechatMiniprogram.TouchEvent): void {
-    if (this.data.busy) return;
-    const field = String(event.currentTarget.dataset.field ?? '');
-    if (field !== 'priceProduct' && field !== 'priceBrand' && field !== 'priceSpecification' && field !== 'priceUnit') return;
-    this.setData({ [field]: '', ...(field === 'priceUnit' ? { priceValue: '' } : {}), priceError: '' });
-  },
-
-  inputPriceValue(event: WechatMiniprogram.Input) {
-    this.setData({ priceValue: event.detail.value, priceError: '' });
-  },
-
-  onPriceValueBlur(): void {
-    if (this.data.priceValueFocus) this.setData({ priceValueFocus: false });
-  },
-
-  clearPriceValue(): void {
-    if (this.data.busy) return;
-    this.setData({ priceValue: '', priceError: '', priceValueFocus: true });
-  },
-
-  savePrice(): Promise<void> | undefined {
-    const customer = this.data.selectedCustomer;
-    const token = agentSession.token;
-    if (!customer || !token || this.data.busy) return;
-    const value = this.data.priceValue.trim();
-    if (!validTextPrice(value)) {
-      this.setData({ priceError: '单价需大于 0，最多两位小数' });
-      return;
-    }
-    const unitPriceCents = yuanToCents(value);
-    if (!Number.isSafeInteger(unitPriceCents) || unitPriceCents < 1) {
-      this.setData({ priceError: '单价需大于 0，最多两位小数' });
-      return;
-    }
-    let body: Record<string, unknown>;
-    if (this.data.priceMode === 'catalog') {
-      const variant = this.data.selectedVariant;
-      if (!variant) {
-        this.setData({ priceError: '请先选一个货品库规格' });
-        return;
-      }
-      if (!variant.unit) {
-        this.setData({ priceError: '该规格未标计价单位，请按库外货品定价' });
-        return;
-      }
-      body = { requestId: newId(), unitPriceCents, catalogVariantId: variant.variantId, expectedProduct: variant.product,
-        expectedBrand: variant.brand, expectedSpecification: variant.specification, expectedUnit: variant.unit };
-    } else {
-      const product = this.data.priceProduct.trim();
-      const unit = this.data.priceUnit.trim();
-      if (!product || !unit) {
-        this.setData({ priceError: '请填写品名和计价单位' });
-        return;
-      }
-      body = { requestId: newId(), unitPriceCents, product, unit,
-        brand: this.data.priceBrand.trim(), specification: this.data.priceSpecification.trim() };
-    }
-    return this.run(async () => {
-      const generation = this.generation;
+      const current = this.current();
       try {
-        await workspaceRequest('POST', `/customers/${encodeURIComponent(customer.id)}/prices`, token, body);
-        if (generation !== this.generation || token !== agentSession.token) return;
-        this.setData({ priceModalOpen: false, priceError: '', priceValueFocus: false });
-        await this.readDetail(customer.id);
-        await this.loadList();
-        if (typeof wx.showToast === 'function') wx.showToast({ title: '已保存熟客价', icon: 'success' });
+        const result: { removed: CustomerAlias | null } = await workspaceRequest('POST',
+          '/customer-aliases/unbind', this.session, { requestId: newId(), alias });
+        if (!current()) return;
+        this.updateAlias(result.removed?.alias || alias);
+        await this.refreshCustomer(current, '已解绑叫法');
       } catch (error) {
-        if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
-          throw error;
-        }
-        this.setData({ priceError: errorMessage(error) });
+        if (current()) throw error;
       }
     });
   },
 
-  deletePrice(event: WechatMiniprogram.TouchEvent): void {
-    const customer = this.data.selectedCustomer;
-    const id = String(event.currentTarget.dataset.id ?? '');
-    const label = String(event.currentTarget.dataset.label ?? '这条熟客价');
-    if (!customer || !id || this.data.busy) return;
-    if (typeof wx.showModal !== 'function') { void this.removePrice(id); return; }
-    wx.showModal({
-      title: '删除熟客价',
-      content: `删除后「${label}」不再按熟客价带出，确认删除吗？`,
-      confirmText: '确认删除',
-      success: ({ confirm }) => { if (confirm) void this.removePrice(id); },
-      fail: () => this.setData({ detailError: '确认框打开失败，请重试。' }),
-    });
-  },
-
-  removePrice(priceId: string): Promise<void> | undefined {
-    const customer = this.data.selectedCustomer;
-    const token = agentSession.token;
-    if (!customer || !token || this.data.busy) return;
+  writePrice(action: () => Promise<unknown>, title: string, editing = false) {
     return this.run(async () => {
-      const requestId = newId();
-      await workspaceRequest('DELETE',
-        `/customers/${encodeURIComponent(customer.id)}/prices/${encodeURIComponent(priceId)}?requestId=${encodeURIComponent(requestId)}`,
-        token);
-      await this.readDetail(customer.id);
-      await this.loadList();
-      if (typeof wx.showToast === 'function') wx.showToast({ title: '已删除熟客价', icon: 'success' });
-    });
-  },
-
-  useHistoryPrice(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
-    const customer = this.data.selectedCustomer;
-    const key = String(event.currentTarget.dataset.key ?? '');
-    const entry = this.data.detailHistory.find(row => row.key === key);
-    const token = agentSession.token;
-    if (!customer || !entry || !token || this.data.busy) return;
-    const body = entry.catalogVariantId
-      ? { requestId: newId(), unitPriceCents: entry.unitPriceCents, catalogVariantId: entry.catalogVariantId,
-        expectedProduct: entry.productName, expectedBrand: entry.brand, expectedSpecification: entry.specification,
-        expectedUnit: entry.unit }
-      : { requestId: newId(), unitPriceCents: entry.unitPriceCents, product: entry.productName,
-        brand: entry.brand, specification: entry.specification, unit: entry.unit };
-    return this.run(async () => {
-      const generation = this.generation;
+      const current = this.current();
       try {
-        await workspaceRequest('POST', `/customers/${encodeURIComponent(customer.id)}/prices`, token, body);
-        if (generation !== this.generation || token !== agentSession.token) return;
-        await this.readDetail(customer.id);
-        await this.loadList();
-        if (typeof wx.showToast === 'function') wx.showToast({ title: '已设为熟客价', icon: 'success' });
+        await action();
+        if (!current()) return;
+        if (editing) this.resetPriceEditor();
+        await this.refreshCustomer(current, title);
       } catch (error) {
-        if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
-          throw error;
-        }
-        this.setData({ detailError: errorMessage(error) });
+        if (!current()) return;
+        if (authError(error)) throw error;
+        this.setData(editing ? { priceError: errorMessage(error) } : { detailError: errorMessage(error) });
       }
     });
   },
+
+  ...priceEditor,
 });

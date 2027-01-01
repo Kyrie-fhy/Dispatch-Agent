@@ -1,4 +1,5 @@
 <view class="history-page">
+  <button wx:if="{{standalone && signedIn}}" class="btn-ghost back-pill" bindtap="goProfile">‹ 回到我的</button>
   <view wx:if="{{error && signedIn}}" class="retry-banner error-row">
     <text class="retry-text">{{error}}</text>
     <button class="btn-ghost retry-inline-btn" bindtap="retryHistory" disabled="{{busy}}">重试</button>
@@ -132,7 +133,7 @@
         <view class="skeleton-line skeleton-line-sm"></view>
       </view>
       <view wx:elif="{{!tripTurns.length && !error}}" class="card">
-        <view class="hint">这一趟没有对话记录（通过手动表单出单）。</view>
+        <view class="hint">这一趟没有对话记录</view>
       </view>
       <view wx:else>
         <view wx:for="{{tripTurns}}" wx:key="id" class="turn-block">

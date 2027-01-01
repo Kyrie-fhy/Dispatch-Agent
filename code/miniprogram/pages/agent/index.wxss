@@ -1,7 +1,7 @@
-.turn-summary,.running-text,.receipt-shop,.delta-link,.focus-question,.catalog-name,.link-label,.choice-remember-text,.line-meta,.recording-text,.sheet-title,.sheet-adopt-text,.drawer-field-input,.price-guide-text,.price-edit-catalog-text,.quick-price-input,.quick-price-remember-text,.qpb,.undo-delete-text,.pic-summary-text,.st {flex:1;min-width:0}
+.turn-summary,.running-text,.receipt-shop,.delta-link,.focus-question,.catalog-name,.link-label,.choice-remember-text,.line-meta,.recording-text,.sheet-title,.sheet-adopt-text,.drawer-field-input,.price-guide-text,.price-edit-catalog-text,.quick-price-input,.quick-price-remember-text,.qpb,.undo-delete-text,.pic-summary-text {flex:1;min-width:0}
 .trip-pill-top,.trip-pill-foot,.running-bar,.delta-collapse-btn,.delta-foot,.link-row,.choice-remember,.line-secondary,.recording-bar,.composer-dock,.sheet-jump-list,.sheet-customer-title-row,.sheet-customer-sub,.sheet-adopt,.sheet-shop-head,.order-sheet-foot,.sheet-header,.price-guide,.line-edit-stepper,.price-edit-catalog,.quick-price-remember,.quick-price-input-row,.undo-delete-bar,.price-meta-row,.pic-summary-row {display:flex;align-items:center}
-.agent,.guest-card,.turn,.delta-card,.delta-changes,.change-list,.focus-card,.catalog-list,.catalog-option,.quick-customers,.unnamed-context,.choice-list,.starter-card,.price-hint,.order-sheet,.link-party-group,.preview-total,.sheet-panel,.line-edit,.line-edit-field,.battle-report {display:flex;flex-direction:column}
-.pill-btn,.bubble-pic-skeleton,.copy-bubble-btn,.delta-undo,.focus-text-btn,.unnamed-thumb,.link-btn,.choice-select,.option-btn,.recording-stop,.dock-btn,.retry-button,.send-button,.thumb-row-btn,.thumb-placeholder,.sheet-close-icon,.order-sheet-primary,.line-step-btn,.sheet-clear-btn,.undo-delete-btn {display:flex;align-items:center;justify-content:center}
+.agent,.guest-card,.turn,.delta-card,.focus-card,.catalog-list,.catalog-option,.quick-customers,.unnamed-context,.choice-list,.starter-card,.price-hint,.order-sheet,.link-party-group,.preview-total,.sheet-panel,.line-edit,.line-edit-field,.battle-report {display:flex;flex-direction:column}
+.pill-btn,.copy-bubble-btn,.delta-undo,.focus-text-btn,.unnamed-thumb,.link-btn,.choice-select,.option-btn,.recording-stop,.dock-btn,.retry-button,.send-button,.thumb-row-btn,.thumb-placeholder,.sheet-close-icon,.order-sheet-primary,.line-step-btn,.sheet-clear-btn,.undo-delete-btn {display:flex;align-items:center;justify-content:center}
 .pill-btn::after, .copy-bubble-btn::after, .delta-undo::after, .focus-text-btn::after, .catalog-option::after {border:0}
 .link-btn::after, .option-btn::after, .card-btn-primary::after, .card-btn-secondary::after, .card-btn-ghost::after, .recording-stop::after, .dock-btn::after {border:0}
 .retry-button::after, .send-button::after, .thumb-row-btn::after, .thumb-remove::after, .sheet-close-icon::after {border:0}
@@ -34,15 +34,10 @@ page {height:100%;background:var(--canvas);color:var(--ink);font-size:30rpx}
 .user-row {justify-content:flex-end;align-items:flex-end}
 .bubble {padding:18rpx 24rpx;box-sizing:border-box;white-space:pre-wrap;overflow-wrap: anywhere;}
 .user {align-self:flex-end;min-width:0;max-width:82%;background:var(--primary-weak);border:1rpx solid rgba(15,110,82,0.14);border-radius:28rpx 8rpx 28rpx 28rpx;color:var(--ink);font-size:30rpx;line-height:1.5}
-.bubble-pics {display:flex;flex-wrap:wrap;gap:8rpx;margin-top:8rpx}
-.bubble-pics:first-child {margin-top:0}
-.pics-grid {width:364rpx}
-.pics-grid .bubble-pic {width:116rpx;height:116rpx}
-.bubble-pic {position:relative;overflow:hidden;box-sizing:border-box;background:var(--surface);border:1rpx solid rgba(15,110,82,0.18);border-radius:14rpx}
-.bubble-pic-image {display:block;width:100%;height:100%}
-.bubble-pic-skeleton {width:100%;height:100%;background:var(--surface-sunken)}
-.bubble-pic-label {color:var(--ink-3);font-size:24rpx}
-.bubble-pic.is-loading {border-style:dashed}
+.picture-bubble {transition:opacity var(--dur-press) var(--ease-out)}
+.picture-bubble:active {opacity:.72}
+.picture-retry {display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);width:100%;color:var(--warning);font-size:28rpx}
+.picture-retry .btn-ghost {width:auto;min-width:var(--tap-min);color:var(--warning);border-color:var(--warning-line)}
 .copy-bubble-btn {display:flex;flex:0 0 64rpx;width:64rpx;height:64rpx;min-height:64rpx;margin:0;padding:0;background:transparent;border-radius:var(--radius-sm);line-height:1;}
 .copy-bubble-btn:active {background:var(--canvas-sub)}
 .copy-bubble-btn[disabled] {opacity:0.4;background:transparent}
@@ -66,14 +61,8 @@ page {height:100%;background:var(--canvas);color:var(--ink);font-size:30rpx}
 .receipt-shop-name.is-unnamed {color:var(--ink-2)}
 .receipt-unnamed-badge {flex:none;padding:2rpx 10rpx;border-radius:999rpx;background:var(--warning-weak);border:1rpx solid var(--warning-line);color:var(--warning);font-size:22rpx;font-weight:500;line-height:1.35}
 .receipt-meta {flex:none;color:var(--ink-2);font-size:26rpx;line-height:1.45;text-align:right;white-space:nowrap}
-.delta-changes {gap:12rpx}
-.delta-changes.has-receipt-divider {padding-top:10rpx;border-top:1rpx solid var(--hairline)}
-.change-list {gap:6rpx}
-.change-item {font-size:30rpx;line-height:1.45;color:var(--ink-2);overflow-wrap: anywhere;}
-.delta-state {font-size:28rpx;line-height:1.45;color:var(--ink-3)}
 .delta-collapse-btn {justify-content:space-between;gap:16rpx;min-height:68rpx;padding:0 4rpx;border-radius:var(--radius-sm)}
 .delta-collapse-btn:active {background:var(--canvas-sub)}
-.delta-collapse-close {justify-content:center}
 .delta-collapse-text {font-size:26rpx;color:var(--ink-3)}
 .delta-collapse-toggle {flex:none;font-size:26rpx;font-weight:500;color:var(--ink-2)}
 .delta-foot {justify-content:space-between;gap:16rpx;padding-top:10rpx;border-top:1rpx solid var(--hairline)}
@@ -445,7 +434,6 @@ page {height:100%;background:var(--canvas);color:var(--ink);font-size:30rpx}
 .line-subtotal {color:var(--ink-2);font-size:24rpx;font-weight:500}
 .pic-summary-row {justify-content:space-between;gap:10rpx;min-height:64rpx;margin-top:6rpx}
 .pic-summary-text {color:var(--primary);font-size:30rpx;font-weight:650;line-height:1.4}
-.pic-summary-toggle {flex:none;color:var(--primary);font-size:24rpx;font-weight:500;line-height:1.4}
 .bubble > .pic-summary-row:first-child {margin-top:0}
 .sheet-pending-entry {margin-bottom:16rpx}
 .qpb .input-clear-pill {position:static;transform:none}
@@ -454,15 +442,22 @@ page {height:100%;background:var(--canvas);color:var(--ink);font-size:30rpx}
 .flow-progress view {height:10rpx;flex:1;border-radius:8rpx;background:var(--hairline)}
 .flow-progress .filled {background:var(--primary)}
 .battle-report {gap:14rpx}
-.battle-meta {font-size:36rpx;font-weight:800;line-height:1.4}
-.pending-stage {display:flex;gap:12rpx;padding:12rpx 14rpx;border-radius:16rpx;color:var(--ink-3)}
-.pending-stage.current {background:var(--primary-weak)}
-.sn {flex:none;width:44rpx;height:44rpx;line-height:44rpx;text-align:center;border-radius:50%;background:var(--canvas-sub);font-size:26rpx}
-.pending-stage.current .sn {background:var(--primary);color:#fff}
-.sb {flex:1;min-width:0}
-.st {color:var(--ink);font-size:32rpx;font-weight:700}
-.ss {flex:none;font-size:26rpx;font-weight:600}
-.pending-stage.current .ss {color:var(--primary)}
+.report-card,.agent .memory-retry {margin:var(--space-2) var(--page-x) 0}
+.agent .memory-retry {width:auto}
+.report-card {padding-bottom:var(--space-1)}
+.report-heading {font-size:34rpx;font-weight:700;color:var(--ink);line-height:1.4}
+.report-step {display:flex;align-items:center;gap:var(--space-2);padding:0 var(--space-2);min-height:84rpx;border-radius:var(--radius-sm);font-size:30rpx;font-weight:500;color:var(--ink-2);white-space:nowrap}
+.report-number {width:42rpx;line-height:42rpx;text-align:center;border-radius:50%;font-size:26rpx;font-weight:600;background:var(--canvas-sub);color:var(--ink-3)}
+.report-status {margin-left:auto;font-size:28rpx;color:var(--ink-3)}
+.report-step.current {background:var(--primary-weak);color:var(--primary);font-weight:700}
+.current .report-number {background:var(--primary);color:var(--on-primary)}
+.current .report-status {color:var(--primary)}
+.deferred .report-status {color:var(--warning)}
+.done .report-number {background:var(--success-weak);color:var(--success)}
+.done .report-status {color:var(--success)}
+.report-card .delta-foot:first-child {border:0;padding-top:0}
+.report-card .delta-link {display:flex;align-items:center;min-height:var(--tap-card-btn)}
+.missing-orders {display:flex;flex-direction:column;gap:var(--space-1);padding:var(--space-2);border-radius:var(--radius-sm);background:var(--warning-weak);color:var(--warning);font-size:28rpx}
 .battle-report .card-btn-primary,.focus-card > .card-btn-primary {flex:none;width:100%;height: 96rpx}
 .fs {gap:18rpx;padding:8rpx 0 0;border:0;box-shadow:none}
 .ftl {color:var(--primary);font-size:30rpx;font-weight:700}

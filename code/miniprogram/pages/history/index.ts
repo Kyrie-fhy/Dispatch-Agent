@@ -81,7 +81,7 @@ function historyTurnView(turn: AgentTurn): HistoryTurnView {
 }
 
 Page({
-  data: { signedIn: false, busy: false, error: '', trips: [] as ReturnType<typeof present>[], nextBefore: '',
+  data: { standalone: false, signedIn: false, busy: false, error: '', trips: [] as ReturnType<typeof present>[], nextBefore: '',
     formal: null as FormalView | null, onTripTab: false, selectedTime: '', historyTab: 'delivery' as HistoryTab,
     selectedShopId: '', selectedShop: null as FormalView['deliveryRows'][number] | null,
     tripTurns: [] as HistoryTurnView[], turnsLoadedId: '', turnsLoading: false },
@@ -89,16 +89,30 @@ Page({
   token: '',
   retryRead: null as (() => Promise<void>) | null,
 
+  onLoad() {
+    this.setData({ standalone: typeof getCurrentPages === 'function' && getCurrentPages().length === 1 });
+  },
+
+  onUnload() {
+    this.generation++;
+    this.token = '';
+    this.retryRead = null;
+  },
+
+  resetSession(token: string, error = '') {
+    this.generation++;
+    this.retryRead = null;
+    this.token = token;
+    this.setData({ signedIn: !!token, trips: [], nextBefore: '', formal: null, error, busy: false, turnsLoading: false,
+      selectedTime: '', historyTab: 'delivery', selectedShopId: '', selectedShop: null, tripTurns: [], turnsLoadedId: '' });
+    syncTitle('历史');
+  },
+
+  goProfile() { wx.switchTab({ url: '/pages/profile/index' }); },
+
   onShow(): Promise<void> | undefined {
     const token = agentSession.token;
-    if (token !== this.token) {
-      this.retryRead = null;
-      this.token = token;
-      this.generation++;
-      this.setData({ signedIn: !!token, trips: [], nextBefore: '', formal: null, error: '', busy: false,
-        selectedTime: '', historyTab: 'delivery', selectedShopId: '', selectedShop: null, tripTurns: [], turnsLoadedId: '' });
-      syncTitle('历史');
-    }
+    if (token !== this.token || !token) this.resetSession(token, agentSession.disabledMessage);
     if (!token) return;
     const id = this.data.formal?.id;
     return id ? this.loadTrip(id) : this.loadList();
@@ -112,7 +126,7 @@ Page({
 
   async run(action: (current: () => boolean, token: string) => Promise<void>, retry: () => Promise<void>) {
     const token = agentSession.token;
-    if (!token || this.data.busy) return;
+    if (!token || this.token !== token || this.data.busy) return;
     const generation = this.generation;
     const current = () => token === agentSession.token && generation === this.generation;
     this.retryRead = null;
@@ -122,18 +136,11 @@ Page({
       if (!current()) return;
       if (error instanceof WorkspaceError && error.status === 401) {
         clearAgentSession();
-        this.token = '';
-        this.setData({ signedIn: false, trips: [], formal: null, nextBefore: '', busy: false, error: '登录已失效，请重新登录。',
-          selectedTime: '', historyTab: 'delivery', selectedShopId: '', selectedShop: null, tripTurns: [], turnsLoadedId: '' });
-        syncTitle('历史');
+        this.resetSession('', '登录已失效，请重新登录。');
       } else if (error instanceof WorkspaceError && error.status === 403 && error.code === 'account_disabled') {
         const disabledMessage = error.message || '当前账号已暂停使用，请联系管理员';
         clearAgentSession(disabledMessage);
-        this.token = '';
-        this.setData({ signedIn: false, trips: [], formal: null, nextBefore: '', busy: false, error: disabledMessage,
-          selectedTime: '', historyTab: 'delivery', selectedShopId: '', selectedShop: null, tripTurns: [],
-          turnsLoadedId: '', turnsLoading: false });
-        syncTitle('历史');
+        this.resetSession('', disabledMessage);
       } else {
         this.retryRead = retry;
         this.setData({ error: errorMessage(error) });
@@ -163,6 +170,7 @@ Page({
   },
 
   async loadTrip(id: string): Promise<void> {
+    const generation = this.generation;
     await this.run(async (current, token) => {
       const result = await workspaceRequest('GET', `/trips/${id}`, token);
       if (!current()) return;
@@ -170,7 +178,7 @@ Page({
       const selectedShop = formal.deliveryRows.find(row => row.id === this.data.selectedShopId) ?? null;
       this.setData({ formal, selectedShopId: selectedShop?.id ?? '', selectedShop });
     }, () => this.loadTrip(id));
-    if (this.data.error || this.data.formal?.id !== id) return;
+    if (generation !== this.generation || this.token !== agentSession.token || this.data.error || this.data.formal?.id !== id) return;
     syncTitle(this.data.historyTab === 'delivery' && this.data.selectedShop ? '门店送货单' : '趟次档案');
     if (this.data.historyTab === 'turns') await this.loadTurns(id);
   },
@@ -185,6 +193,8 @@ Page({
   },
 
   async loadTurns(tripId: string): Promise<void> {
+    if (this.data.busy) return;
+    const generation = this.generation;
     this.setData({ turnsLoading: true });
     try {
       await this.run(async (current, token) => {
@@ -192,7 +202,9 @@ Page({
         if (!current()) return;
         this.setData({ tripTurns: result.turns.map(historyTurnView), turnsLoadedId: tripId });
       }, () => this.loadTurns(tripId));
-    } finally { this.setData({ turnsLoading: false }); }
+    } finally {
+      if (generation === this.generation && this.token === agentSession.token) this.setData({ turnsLoading: false });
+    }
   },
 
   openHistoryShop(event: WechatMiniprogram.TouchEvent) {

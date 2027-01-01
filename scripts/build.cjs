@@ -101,10 +101,9 @@ if (s5) {
       { pagePath: 'pages/agent/index', text: '助手' },
       { pagePath: 'pages/trip-picking/index', text: '取货' },
       { pagePath: 'pages/trip-delivery/index', text: '送货' },
-      { pagePath: 'pages/history/index', text: '历史' },
       { pagePath: 'pages/profile/index', text: '我的' },
     ];
-    app.pages = [...tabs.map(tab => tab.pagePath), 'pages/workspace/index', 'pages/customers/index', 'pages/catalog/index'];
+    app.pages = [...tabs.map(tab => tab.pagePath), 'pages/history/index', 'pages/workspace/index', 'pages/customers/index', 'pages/catalog/index'];
     app.tabBar.list = tabs;
   } else {
     app.pages = ['pages/workspace/index'];

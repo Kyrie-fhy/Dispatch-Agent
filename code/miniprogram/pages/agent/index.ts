@@ -1,3 +1,5 @@
+import { retryState } from './retry';
+import { bindAssistant, unbindAssistant } from './session';
 import type { AgentTurn, DeliveryProgress, DirectIntent } from '../../core/agent';
 import type {
   AgentMemoryResponse, AgentTurnStartResponse, CatalogChoiceResponse,
@@ -18,8 +20,8 @@ import { chooseMaterial, chooseMaterials, clearMaterialPreviewCache, downloadMat
 import { readVoiceFile, startVoiceRecording, transcribeVoice, VoiceFileError, VoicePermissionError } from '../../services/voice';
 import { revokeSession, wechatCode, WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage, catalogHintText, catalogReferencePrices, lineMetaLabel, lineNameOnly, parseBatchSpokenPrices,
-  parseSingleSpokenPrice, tripView } from '../order-view';
-import { catalogCandidateView, customerItemsSummary, deliverySummaryView, draftSummary,
+  parseSingleSpokenPrice } from '../order-view';
+import { agentTripView as tripView, catalogCandidateView, customerItemsSummary, deliverySummaryView, draftSummary,
   findSimilarDraftCustomer, lineEditFlags, previewTotals, priceHintView, sameName, samePriceValue, view,
   type CatalogCandidateView, type CatalogPrice, type PriceHint, type QuestionView } from './view-model';
 import { nextFocus, measureEdit, withUnit, shopPosition, issuedReceipt, type Focus } from './focus-flow';
@@ -98,10 +100,11 @@ const priceGuideStorageKey = 'dispatch-ux-71-price-guide-dismissed';
 const priceSheetConflicts = ['draft_changed', 'draft_confirmed', 'draft_not_found', 'agent_busy',
   'customer_not_linked', 'draft_line_not_found'];
 
-const AMBIGUOUS_SAME_NAME_MESSAGE = '存在多个同名熟客，请先在门店抬头点「关联熟客」手动指定';
+const AMBIGUOUS_SAME_NAME_MESSAGE = '存在多个同名客户，请先在门店抬头点「关联客户」手动指定';
 
-function priceUpdates(updates?: { text: string }[]) {
-  return (updates || []).map(update => update.text).filter(Boolean);
+function priceUpdates(updates?: { text: string; priceSource: ItemInput['priceSource'] }[]) {
+  return (updates || []).map(update => update.text?.replace(/熟客价(?= ¥)/g,
+    update.priceSource === 'customer_history' ? '上次成交' : '客户价格')).filter(Boolean);
 }
 
 function keyboardHeight(detail?: { height?: number }) {
@@ -137,7 +140,7 @@ async function resolveOrCreatePartyId(
       token, { requestId: newId(), name: customerName });
     return created.customer.id;
   } catch (error) {
-    if (!(error instanceof WorkspaceError) || error.code !== 'customer_already_exists') throw error;
+    if (token !== agentSession.token || !(error instanceof WorkspaceError) || error.code !== 'customer_already_exists') throw error;
     const list = await workspaceRequest('GET', '/customers', token);
     const matches = list.customers.filter(customer => sameName(customer.name, customerName));
     if (matches.length === 1) return matches[0].id;
@@ -162,8 +165,8 @@ function applyNavTitle(title: string) {
   if (typeof wx.setNavigationBarTitle === 'function') wx.setNavigationBarTitle({ title });
 }
 
-Page({
-  data: {
+function initialData() {
+  return {
     signedIn: false, busy: false, polling: false, refreshFailed: false, confirmed: false, error: '', text: '', textOrderLimit,
     authGate: '' as '' | 'activation' | 'disabled', activationCode: '', disabledMessage: '',
     turns: [] as ReturnType<typeof view>[], attachments: [] as Attachment[], uploadQueue: [] as UploadQueueItem[],
@@ -186,7 +189,9 @@ Page({
     priceDrawerFilledCount: 0,
     expandedQuestions: {} as Record<string, boolean>,
     expandedChangeTurns: {} as Record<string, boolean>,
-    expandedPictureTurns: {} as Record<string, boolean>,
+    missingPictures: {} as Record<string, { id: string; number: number }[]>,
+    reportReceipt: null as Pick<ReturnType<typeof view>, 'id' | 'roundReceipt'> | null,
+    activePreview: false, undoTurnId: '',
     expandedReceiptTurns: {} as Record<string, boolean>,
     pendingQuestions: [] as (QuestionView & { turnId: string; canAnswer: boolean })[],
     sheetPreview: null as SheetPreview | null,
@@ -205,7 +210,13 @@ Page({
     customerSheetFocus: false, customerSheetKeyboardHeight: 0,
     linkPartySheet: null as LinkPartySheet | null, linkPartySheetRender: null as LinkPartySheet | null,
     inlineCustomerDrafts: {} as Record<string, string>,
-  },
+  };
+}
+
+Page({
+  data: initialData(),
+  session: '',
+  retiredPreviewId: '',
   draft: null as TripDraft | null,
   turns: [] as AgentTurn[],
   pendingPriceSync: false,
@@ -239,16 +250,26 @@ Page({
   thumbFailures: new Set<string>(),
   thumbErrorRetried: new Set<string>(),
   thumbLoading: false,
+  pictureRequest: 0,
   undoConfirming: false,
   undoConfirmSeq: 0,
 
+  owns(generation?: number) {
+    return (generation === undefined || generation === this.generation) && this.session === agentSession.token;
+  },
+
   onShow(): Promise<void> | undefined {
+    bindAssistant(this);
     this.visible = true;
+    if (!this.owns()) {
+      this.resetPage();
+      this.session = agentSession.token;
+    }
     if (this.deletedLine) this.armUndoDelete(this.undoUntil - Date.now());
     if (!agentSession.token) {
 
       const disabledMessage = agentSession.disabledMessage;
-      if (this.data.signedIn) this.clear();
+      if (this.data.signedIn) this.resetPage();
       if (disabledMessage) {
         agentSession.disabledMessage = disabledMessage;
         this.setData({ authGate: 'disabled', disabledMessage, activationCode: '', error: '' });
@@ -318,7 +339,7 @@ Page({
   },
 
   locked(): boolean {
-    return this.data.busy || this.data.polling || this.data.refreshFailed;
+    return !this.owns() || this.data.busy || this.data.polling || this.data.refreshFailed;
   },
 
   pendingQueue() {
@@ -352,6 +373,7 @@ Page({
 
   onHide() {
     this.visible = false;
+    this.pictureRequest++;
     this.timers().clearAll();
     this.clearTempNotice();
     this.resetDrawerVoice();
@@ -366,25 +388,39 @@ Page({
 
   onUnload() {
     this.onHide();
-    const token = agentSession.token;
+    unbindAssistant(this);
+    const token = this.session;
     this.clear();
-    for (const session of [token, this.retiredToken]) if (session) void revokeSession(session).catch(() => {});
+    for (const session of [token, this.retiredToken]) if (session && session !== agentSession.token) void revokeSession(session).catch(() => {});
   },
 
   clear() {
-    this.priceChoices.clear();
+    if (this.owns()) clearAgentSession();
+    this.resetPage();
+  },
+
+  // 退出和换号都会销毁本页上下文。这里只处理页面，不能清掉其他入口刚建立的会话。
+  resetPage() {
     this.generation++;
+    this.session = '';
     this.timers().clearAll();
-    this.resetDrawerVoice();
-    this.resetUndoDelete();
+    this.overlayController = null;
+    this.drawerVoiceRunId++;
+    this.drawerVoiceCapture?.cancel();
+    this.drawerVoiceCapture = null;
+    this.voiceCapture?.cancel();
+    this.voiceCapture = null;
+    this.discardVoice = false;
+    this.deletedLine = null;
+    this.undoUntil = 0;
+    this.lastChoiceResult = null;
+    this.pendingPriceSync = false;
+    this.retiredPreviewId = '';
+    this.pauseUpload = true;
+    this.priceChoices.clear();
     this.lineTouch = null;
-    clearAgentSession();
-    clearMaterialPreviewCache();
     this.activeUploads.clear();
-    this.thumbPromises.clear();
-    this.thumbFailures.clear();
-    this.thumbErrorRetried.clear();
-    this.thumbLoading = false;
+    this.resetPictures();
     this.undoConfirming = false;
     this.undoConfirmSeq += 1;
     this.draft = null;
@@ -397,31 +433,17 @@ Page({
     this.confirmedPreviewId = '';
     this.delivery = null;
     this.memory = null;
-    this.setData({ signedIn: false, busy: false, polling: false, refreshFailed: false, confirmed: false, draftsAvailable: false,
-      error: '', text: '', turns: [], attachments: [], uploadQueue: [], materialThumbs: {},
-      readyImages: [], uploadRows: [], pendingMaterial: '', canClearTrip: false,
-      authGate: '', activationCode: '', disabledMessage: '',
-      scrollTo: '', flow: null, receipt: '', receiptPending: false, draftSummary: null, deliverySummary: null, navTitle: '录单助手', focusInput: false,
-      issuedCard: false, voiceRetry: false, revokeFailed: !!this.retiredToken,
-      voiceCorrectionHint: '', choices: [], memoryNames: [], rememberOff: {}, memoryFailed: false, notice: '', priceHints: {}, adoptableCount: 0,
-      catalogChoices: [], memoryCustomers: [], quickCustomers: [],
-      ...this.overlays().resetImmediatePatch(),
-      ...this.quickPriceResetPatch(),
-      expandedQuestions: {}, expandedChangeTurns: {}, expandedPictureTurns: {}, expandedReceiptTurns: {},
-      pendingQuestions: [],
-      inlineCustomerDrafts: {},
-      drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '', priceFlash: {},
-      swipedLineId: '', undoDeleteBar: null });
-    applyNavTitle('录单助手');
+    this.setData({ ...initialData(), revokeFailed: !!this.retiredToken });
+    if (this.visible) applyNavTitle('录单助手');
   },
 
-  async run(action: () => Promise<void>) {
-    if (this.data.busy) return;
+  async run(action: (alive: () => boolean) => Promise<void>) {
+    if (!this.owns() || this.data.busy) return;
     const generation = this.generation;
     this.setData({ busy: true, error: '' });
-    try { await action(); }
-    catch (error) { if (generation === this.generation) this.showError(error); }
-    finally { if (generation === this.generation) this.setData({ busy: false }); }
+    try { await action(() => this.owns(generation)); }
+    catch (error) { if (this.owns(generation)) this.showError(error); }
+    finally { if (this.owns(generation)) this.setData({ busy: false }); }
   },
 
   enterDisabled(error: WorkspaceError) {
@@ -443,34 +465,7 @@ Page({
   },
 
   login() {
-    if (agentSession.token || this.retiredToken) return;
-    return this.run(async () => {
-      const generation = this.generation;
-      const code = await wechatCode();
-      let result: WechatSessionResponse;
-      try {
-        result = await workspaceRequest('POST', '/session/wechat', '', { code });
-      } catch (error) {
-        if (error instanceof WorkspaceError && error.status === 403 && error.code === 'activation_required') {
-
-          this.setData({ authGate: 'activation', activationCode: '', disabledMessage: '', error: '' });
-          return;
-        }
-        if (isDisabled(error)) {
-          this.enterDisabled(error);
-          return;
-        }
-        throw error;
-      }
-      const { token } = result;
-      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('服务未返回有效的登录凭证，请重试');
-      if (generation !== this.generation) { void revokeSession(token).catch(() => {}); return; }
-      agentSession.token = token;
-      agentSession.remarkName = result.remarkName || '';
-      agentSession.disabledMessage = '';
-      this.setData({ signedIn: true, authGate: '', activationCode: '', disabledMessage: '', error: '' });
-      await this.reload();
-    });
+    return this.authenticate(false);
   },
 
   onActivationInput(event: WechatMiniprogram.Input) {
@@ -483,23 +478,31 @@ Page({
   },
 
   submitActivation() {
+    return this.authenticate(true);
+  },
+
+  authenticate(activate: boolean) {
+    bindAssistant(this);
+    if (!this.owns()) this.resetPage();
     if (agentSession.token || this.retiredToken) return;
     const activationCode = this.data.activationCode.trim();
-    if (!activationCode) {
+    if (activate && !activationCode) {
       this.setData({ error: '请输入开通码' });
       return;
     }
     return this.run(async () => {
       const generation = this.generation;
-
       const code = await wechatCode();
+      if (!this.owns(generation)) return;
       let result: WechatSessionResponse;
       try {
         result = await workspaceRequest('POST', '/session/wechat', '',
-          { code, activationCode });
+          activate ? { code, activationCode } : { code });
       } catch (error) {
+        if (!this.owns(generation)) return;
         if (error instanceof WorkspaceError && error.status === 403 && error.code === 'activation_required') {
-          this.setData({ authGate: 'activation', error: error.message || '请输入管理员提供的开通码完成开通' });
+          this.setData({ authGate: 'activation', disabledMessage: '', activationCode: activate ? activationCode : '',
+            error: activate ? error.message || '请输入管理员提供的开通码完成开通' : '' });
           return;
         }
         if (error instanceof WorkspaceError && error.status === 403 &&
@@ -516,7 +519,11 @@ Page({
       }
       const { token } = result;
       if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('服务未返回有效的登录凭证，请重试');
-      if (generation !== this.generation) { void revokeSession(token).catch(() => {}); return; }
+      if (!this.owns(generation)) {
+        if (token !== agentSession.token) void revokeSession(token).catch(() => {});
+        return;
+      }
+      this.session = token;
       agentSession.token = token;
       agentSession.remarkName = result.remarkName || '';
       agentSession.disabledMessage = '';
@@ -531,21 +538,29 @@ Page({
   },
 
   logout() {
-    if (this.data.busy) return;
+    if (!this.owns() || this.data.busy) return;
     this.retiredToken = agentSession.token || this.retiredToken;
     this.clear();
     return this.run(async () => {
+      const generation = this.generation;
       await revokeSession(this.retiredToken);
+      if (!this.owns(generation)) return;
       this.retiredToken = '';
       this.setData({ revokeFailed: false });
     });
   },
 
-  async reload(scrollToLatest?: boolean): Promise<void> {
-    const token = agentSession.token;
-    if (!token) return;
+  async reload(scrollToLatest?: boolean, refreshing = false): Promise<void> {
+    const token = this.session;
+    if (!token || !this.owns()) return;
     const generation = this.generation;
-    const { draft, draftConfirmed, confirmedPreviewId, turns, delivery } = await workspaceRequest('GET', '/agent/conversation', token);
+    const result = await workspaceRequest('GET', '/agent/conversation', token).catch(error => {
+      if (!this.owns(generation)) return;
+      if (refreshing || !this.draft || this.pendingPriceSync) this.setData({ refreshFailed: true });
+      throw error;
+    });
+    if (!result) return;
+    const { draft, draftConfirmed, confirmedPreviewId, turns, delivery } = result;
     if (generation !== this.generation || token !== agentSession.token) return;
     const hadDraft = Boolean(this.draft);
     if (!hadDraft) {
@@ -592,10 +607,7 @@ Page({
       this.lineTouch = null;
       this.clearTempNotice();
 
-      if (!sameTrip) {
-        this.thumbFailures.clear();
-        this.thumbErrorRetried.clear();
-      }
+      if (!sameTrip) { this.retiredPreviewId = ''; this.resetPictures(); }
     }
     this.setData({ confirmed: draftConfirmed, draftsAvailable: true, polling: keepPolling,
       ...(changedMode || !sameTrip ? { flow: null, text: '', attachments: [], uploadQueue: [],
@@ -604,11 +616,11 @@ Page({
         pendingMaterial: '', voiceRetry: false, voiceCorrectionHint: '',
         ...this.overlays().resetImmediatePatch(),
         ...this.quickPriceResetPatch(),
-        expandedQuestions: {}, expandedChangeTurns: {}, expandedPictureTurns: {}, expandedReceiptTurns: {} } : {}),
+        expandedQuestions: {}, expandedChangeTurns: {}, missingPictures: {}, reportReceipt: null, activePreview: false, undoTurnId: '', expandedReceiptTurns: {} } : {}),
       ...(prefill ? { text: `${target.name}：`, focusInput: !active } : { focusInput: false }) });
     await this.loadMemory(draft, draftConfirmed, generation, token);
     if (generation !== this.generation || token !== agentSession.token) return;
-    this.render(scrollToLatest ?? (!hadDraft || !sameTrip || changedMode));
+    this.render(scrollToLatest ?? (!hadDraft || !sameTrip || changedMode || this.data.memoryFailed));
     this.syncPriceDrawerRows();
     this.setData({ polling: !!active, refreshFailed: false, error: '' });
     this.schedule();
@@ -626,8 +638,9 @@ Page({
       if (generation !== this.generation || token !== agentSession.token || !this.draft || this.draft.id !== draft.id) return;
       this.memory = memory;
       this.setData({ memoryFailed: false });
-    } catch {
-      if (generation !== this.generation || token !== agentSession.token) return;
+    } catch (error) {
+      if (generation !== this.generation || token !== agentSession.token || this.draft?.id !== draft.id) return;
+      if (isSessionError(error)) throw error;
       this.setData({ memoryFailed: true });
     }
   },
@@ -652,7 +665,7 @@ Page({
             ? resolution.candidates.map(candidate => ({ id: candidate.customerId, name: candidate.canonicalName })) : [],
         hint: resolution.status === 'resolved' ? '是不是这家？'
           : resolution.status === 'ambiguous' ? '有几家同名，请选一家'
-            : resolution.status === 'candidate_only' ? '像下面这几家' : '熟客里没有这个叫法' });
+            : resolution.status === 'candidate_only' ? '像下面这几家' : '客户档案里没有这个叫法' });
     }
     const memoryCustomers = (memory && memory.customers || []).map(({ id, name }) => ({ id, name }));
     const memoryNames = memoryCustomers.map(customer => customer.name);
@@ -689,8 +702,13 @@ Page({
     const turns = this.turns.map((turn, index) => view(turn, revision, this.data.confirmed,
       index === this.turns.length - 1, !!preview && preview.id === turn.id, this.confirmedPreviewId, this.delivery, this.draft,
       this.data.materialThumbs, draftInfo?.queue));
-    if (this.pendingPriceSync || this.data.priceDrawerDirty || this.data.priceEditSheet) for (const turn of turns) {
-      if (turn.preview && turn.preview.active) turn.preview = null;
+    for (const turn of turns) {
+      if (turn.preview?.active && (this.pendingPriceSync || this.data.priceDrawerDirty || this.data.priceEditSheet ||
+        turn.preview.id === this.retiredPreviewId)) {
+        if (this.data.priceEditSheet) this.retiredPreviewId = turn.preview.id;
+        turn.preview = null;
+        turn.summaryText = turn.reply = '请重新预览后确认出单';
+      }
     }
     const lastTurn = turns[turns.length - 1];
     const pendingQuestions = (draftInfo ? draftInfo.queue.questions : []).map((q, i) => {
@@ -707,7 +725,11 @@ Page({
     const receipt = this.data.confirmed && this.confirmedPreviewId && this.draft ? issuedReceipt(this.draft) : '';
     const receiptPending = receipt.includes('待填价');
     const receiptAt = turns.findIndex(t => t.delivery || t.checklist.some(s => s.id.startsWith('delivery-')));
-    this.setData({ flow, receipt, receiptPending, receiptAt, turns, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
+    const record = turns.find(turn => turn.id === draftInfo?.reportTurnId);
+    const reportReceipt = record?.roundReceipt ? { id: record.id, roundReceipt: record.roundReceipt } : null;
+    const undoTurnId = [...turns].reverse().find(turn => turn.canUndo)?.id || '';
+    const activePreview = turns.some(turn => turn.preview?.active);
+    this.setData({ flow, receipt, receiptPending, receiptAt, turns, reportReceipt, undoTurnId, activePreview, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
       deliverySummary, draftSummary: draftInfo, navTitle, choices, memoryNames, priceHints, adoptableCount,
       catalogChoices, memoryCustomers, quickCustomers, pendingQuestions,
       showPriceGuide, canClearTrip: this.canClearTripNow(draftInfo) });
@@ -753,7 +775,7 @@ Page({
 
   async poll(refresh = false): Promise<void> {
     const token = agentSession.token;
-    if (!token || !this.visible) return;
+    if (!this.owns() || !token || !this.visible) return;
     const generation = this.generation;
     this.stopPolling();
     let terminal = refresh;
@@ -806,16 +828,20 @@ Page({
   },
 
   request<T>(path: string, input: object, method: 'POST' | 'PUT' = 'POST') {
+    const generation = this.generation;
+    if (!this.owns() || !this.session) throw new Error('账号已切换');
     const key = JSON.stringify([method, path, input]);
     let requestId = this.pending.get(key);
     if (!requestId) {
       requestId = newId();
       this.pending.set(key, requestId);
     }
-    return workspaceRequest<T>(method, path, agentSession.token, { ...input, requestId }).then(result => {
+    return workspaceRequest<T>(method, path, this.session, { ...input, requestId }).then(result => {
+      if (!this.owns(generation)) throw new Error('账号已切换');
       this.pending.delete(key);
       return result;
     }, error => {
+      if (!this.owns(generation)) throw new Error('账号已切换');
       if (error instanceof WorkspaceError && error.status < 500) this.pending.delete(key);
       throw error;
     });
@@ -848,7 +874,7 @@ Page({
   },
 
   card(action: string) {
-    if (!this.draft || !agentSession.token) return;
+    if (!this.owns() || !this.draft || !agentSession.token) return;
     const { id: draftId, revision } = this.draft;
     void workspaceRequest('POST', '/agent/card-actions', agentSession.token, { action, requestId: newId(), draftId, revision }).catch(() => {});
   },
@@ -876,7 +902,7 @@ Page({
     if (!card || !card.active || this.locked() || !this.draft) return;
     const complete = mode === 'complete';
     if (mode !== 'cancel' && (complete ? !card.canComplete : !card.edits.length)) return;
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         if (mode === 'cancel') await this.request('/agent/card-actions', { action: 'delivery-cancel', turnId,
           draftId: this.draft!.id, revision: this.draft!.revision });
@@ -886,6 +912,7 @@ Page({
         });
         await this.reload();
       } catch (error) {
+        if (!alive()) return;
         if (error instanceof WorkspaceError && ['delivery_changed', 'delivery_completed', 'draft_not_found'].includes(error.code)) {
           await this.reload();
           throw new Error('单据已更新，请以最新送货单为准。');
@@ -903,8 +930,10 @@ Page({
     const id = dataText(event, 'turn');
     const source = this.data.turns.find(turn => turn.id === id);
     const text = (source && source.text || '').trim();
-    if (!text || this.data.busy) return;
+    if (!this.owns() || !text || this.data.busy) return;
+    const generation = this.generation;
     const apply = () => {
+      if (!this.owns(generation) || !this.data.turns.includes(source!)) return;
       this.voiceMeta = null;
       this.setData({ text, focusInput: true, voiceCorrectionHint: '' });
       if (typeof wx.setClipboardData === 'function') wx.setClipboardData({ data: text, fail: () => {} });
@@ -924,7 +953,7 @@ Page({
     apply();
   },
 
-  submit(text: string, materialIds: string[], direct?: DirectIntent): Promise<void> | undefined {
+  submit(text: string, materialIds: string[], direct?: DirectIntent, resend = false): Promise<void> | undefined {
     const draft = this.draft;
     if (!draft || !agentSession.token || this.locked() || (!text && !materialIds.length)) return;
     if (!this.data.confirmed && !materialIds.length && (direct?.intent === 'preview' || !direct && text === previewCommand)
@@ -938,12 +967,13 @@ Page({
       try {
         const { turnId } = await this.request<AgentTurnStartResponse>('/agent/turns',
           { draftId: draft.id, revision: draft.revision, text, materialIds,
-            ...(direct ? { direct } : {}), ...(!direct && this.voiceMeta ? { voiceMeta: this.voiceMeta } : {}) });
+            ...(direct ? { direct } : {}), ...(!direct && !resend && this.voiceMeta ? { voiceMeta: this.voiceMeta } : {}) });
         if (generation !== this.generation || token !== agentSession.token) return;
         this.turns = this.turns.filter(turn => turn !== local);
         if (!this.turns.some(turn => turn.id === turnId)) this.turns.push({ ...local, id: turnId });
-        if (!direct) this.voiceMeta = null;
-        this.setData({ ...(!direct ? { text: '', attachments: [], readyImages: [], voiceCorrectionHint: '' } : {}), polling: true });
+        if (!direct && !resend) this.voiceMeta = null;
+        this.setData({ ...(!direct && !resend ? { text: '', attachments: [], readyImages: [], voiceCorrectionHint: '' } : {}),
+          polling: true });
         this.render();
         this.schedule();
       } catch (error) {
@@ -988,10 +1018,12 @@ Page({
   },
 
   async notHim(event: WechatMiniprogram.TouchEvent): Promise<void> {
+    const generation = this.generation;
     const { turn: turnId, customer } = event.currentTarget.dataset;
     const link = this.data.turns.find(turn => turn.id === turnId)?.links.find(item => item.draftCustomerId === customer);
     if (!link) return;
     await this.choose({ draftCustomerId: link.draftCustomerId, choice: 'unlink', spoken: link.spoken });
+    if (!this.owns(generation)) return;
     if (this.data.error || this.data.confirmed || this.data.polling || !this.data.choices.length) return;
     if (!this.data.orderSheetOpen || this.data.orderSheetTab !== 'pending') {
       this.openOrderSheet({ currentTarget: { dataset: { tab: 'pending' } } } as unknown as WechatMiniprogram.TouchEvent);
@@ -1008,7 +1040,7 @@ Page({
   reloadMemory(): Promise<void> | undefined {
     return this.run(async () => {
       if (this.data.polling) await this.poll(true);
-      else await this.reload();
+      else await this.reload(undefined, true);
     });
   },
 
@@ -1039,7 +1071,7 @@ Page({
           else reject(error);
         },
       }));
-      if (merge && generation === this.generation) return send({ ...payload, merge });
+      if (merge && this.owns(generation)) return send({ ...payload, merge });
       return undefined;
     }
   },
@@ -1052,12 +1084,13 @@ Page({
     const spoken = choice ? choice.spoken : shop ? shop.customer.trim() : '';
     this.lastChoiceResult = null;
     this.clearTempNotice();
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         const result = await this.saveCustomerChoice(draft, payload);
-        if (!result) return;
+        if (!result || !alive()) return;
         this.lastChoiceResult = result;
         await this.reload(payload.choice === 'unlink' && !this.data.orderSheetOpen);
+        if (!alive()) return;
         if (result.remembered === true) {
           this.notify('已记住叫法', 'success');
         }
@@ -1066,7 +1099,7 @@ Page({
           notices.push(`已选好店。${spoken ? `「${spoken}」` : '这个叫法'}和另一家的正式店名一样，没有记住这个叫法。`);
         }
         const updates = priceUpdates(result.priceUpdates);
-        if (updates.length) notices.push(`按熟客价更新：${updates.join('；')}`);
+        if (updates.length) notices.push(`按客户价格更新：${updates.join('；')}`);
         if (notices.length) this.setTempNotice(notices.join(' '));
       } catch (error) {
         await this.reloadAfterConflict(error, choiceConflicts);
@@ -1124,15 +1157,17 @@ Page({
   },
 
   async applyLinkParty(draftCustomerId: string, customerId: string, remember: boolean): Promise<void> {
+    const generation = this.generation;
     await this.choose({ draftCustomerId, choice: 'existing', customerId, remember });
+    if (!this.owns(generation)) return;
     if (this.data.error || !this.lastChoiceResult) return;
     const result = this.lastChoiceResult;
     this.closeLinkPartySheet();
     const updates = priceUpdates(result.priceUpdates);
     if (updates.length) {
-      this.notify(`已关联熟客，更新 ${updates.length} 样熟客价`);
+      this.notify(`已关联客户，更新 ${updates.length} 样客户价格`);
     } else if (result.remembered !== true) {
-      this.notify('已关联熟客');
+      this.notify('已关联客户');
     }
   },
 
@@ -1347,7 +1382,7 @@ Page({
     const token = agentSession.token;
     if (!token) return;
     this.setData({ priceEditSheet: { ...sheet, error: '' } });
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         if (createAndRemember) {
           const customerId = await resolveOrCreatePartyId(
@@ -1355,6 +1390,7 @@ Page({
             sheet.customerName,
             token,
           );
+          if (!alive()) return;
           const choice = await this.request<ChoiceResult>('/agent/customer-choice', {
             draftId: draft.id, revision: sheet.openedRevision, draftCustomerId: sheet.draftCustomerId,
             choice: 'existing', customerId, remember: false });
@@ -1363,20 +1399,24 @@ Page({
             rememberRegular: true, forgetRegular: false });
           this.closePriceEditSheet();
           await this.reload();
-          this.notify('已保存并记住熟客价');
+          if (!alive()) return;
+          this.notify('已保存并记住客户价格');
           return;
         }
         await this.request('/agent/customer-price', { draftId: draft.id, revision: sheet.openedRevision,
           draftCustomerId: sheet.draftCustomerId, lineId: sheet.lineId, unitPriceCents, rememberRegular, forgetRegular });
         this.closePriceEditSheet();
         await this.reload();
-        this.notify(restored ? '已恢复库内原价' : rememberRegular ? '已保存并记住熟客价' : '已更新单价');
+        if (!alive()) return;
+        this.notify(restored ? '已恢复库内原价' : rememberRegular ? '已保存并记住客户价格' : '已更新单价');
       } catch (error) {
+        if (!alive()) return;
         if (isSessionError(error)) throw error;
         if (createAndRemember) {
           try { await this.reload(); } catch { /* 仍向用户报告原保存错误。 */ }
         }
         await this.reloadAfterConflict(error, priceSheetConflicts);
+        if (!alive()) return;
         if (this.data.priceEditSheet) {
           this.setData({ priceEditSheet: { ...this.data.priceEditSheet, error: errorMessage(error) } });
         } else this.setData({ error: errorMessage(error) });
@@ -1396,7 +1436,7 @@ Page({
         content: `本趟已有「${similar.customer.trim()}」，确定这单也要记成「${trimmed}」吗？`,
         confirmText: '确认保存',
         cancelText: '返回核对',
-        success: result => resolve(result.confirm === true),
+        success: result => resolve(result.confirm === true && draft === this.draft && this.owns()),
         fail: () => resolve(false),
       });
     });
@@ -1421,7 +1461,9 @@ Page({
   },
 
   async associateCustomer(draftCustomerId: string, customerId: string): Promise<void> {
+    const generation = this.generation;
     await this.choose({ draftCustomerId, choice: 'existing', customerId, remember: false });
+    if (!this.owns(generation)) return;
     if (this.data.error) return;
     const rest = { ...this.data.inlineCustomerDrafts };
     delete rest[draftCustomerId];
@@ -1430,6 +1472,7 @@ Page({
   },
 
   async saveCustomerName(draftCustomerId: string, raw: string, onSaved: () => void): Promise<void> {
+    const generation = this.generation;
     const trimmed = (raw || '').trim();
     if (!trimmed) {
       this.setTempNotice('请先输入客户名称');
@@ -1439,6 +1482,7 @@ Page({
     const draft = this.draft;
     if (!draft || !agentSession.token || this.locked()) return;
     if (!(await this.confirmSimilarCustomer(draftCustomerId, trimmed))) return;
+    if (!this.owns(generation)) return;
     const currentCustomer = draft.customers.find(entry => entry.id === draftCustomerId);
     const resolved = resolveCustomerMention(
       this.directory(),
@@ -1446,12 +1490,13 @@ Page({
     );
     if ((!currentCustomer || typeof currentCustomer.partyId !== 'string') && resolved.status === 'resolved') {
       await this.choose({ draftCustomerId, choice: 'existing', customerId: resolved.customerId, remember: false });
+      if (!this.owns(generation)) return;
       if (this.data.error) return;
       onSaved();
       this.notify('已保存店名', 'success');
       return;
     }
-    await this.run(async () => {
+    await this.run(async alive => {
       try {
         const zeroCustomers = Boolean(this.memory && this.memory.customers.length === 0);
         const customers = draft.customers.map(customer => customer.id === draftCustomerId
@@ -1459,6 +1504,7 @@ Page({
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
         onSaved();
         await this.reload();
+        if (!alive()) return;
         if (this.data.choices.length > 0) this.scrollOrderSheetTop();
         this.notify('已保存店名', 'success');
       } catch (error) {
@@ -1638,7 +1684,7 @@ Page({
     this.activatePrice(nextIndex);
   },
 
-  toggleExpanded(field: 'expandedQuestions' | 'expandedChangeTurns' | 'expandedPictureTurns' | 'expandedReceiptTurns',
+  toggleExpanded(field: 'expandedQuestions' | 'expandedChangeTurns' | 'expandedReceiptTurns',
     key: string): void {
     const entries = this.data[field];
     if (key) this.setData({ [field]: { ...entries, [key]: !entries[key] } });
@@ -1652,8 +1698,13 @@ Page({
     this.toggleExpanded('expandedChangeTurns', dataText(event, 'turn'));
   },
 
-  toggleTurnPictures(event: WechatMiniprogram.TouchEvent): void {
-    this.toggleExpanded('expandedPictureTurns', dataText(event, 'turn'));
+  resendMissing(event: WechatMiniprogram.TouchEvent) {
+    const key = dataText(event, 'key');
+    const queue = this.pendingQueue();
+    if (!this.draft || this.data.confirmed || this.locked() ||
+      queue?.draftId !== this.draft.id || queue.revision !== this.draft.revision) return;
+    const task = queue.blockers.find(item => item.key === key);
+    if (task?.kind === 'image' && task.materialId) return this.submit('', [task.materialId], undefined, true);
   },
 
   toggleTurnReceipt(event: WechatMiniprogram.TouchEvent): void {
@@ -1683,7 +1734,7 @@ Page({
       !this.data.orderSheetOpen || this.data.orderSheetTab !== 'pending' ||
       this.pendingQueue()?.blockers[0]?.key !== flow.key) return;
     const task = flow.task;
-    if (task.kind === 'image' && task.materialId) return this.submit('', [task.materialId]);
+    if (task.kind === 'image' && task.materialId) return this.resendMissing(event);
     if (task.kind === 'name' || task.kind === 'duplicate') return this.saveCustomerName(task.draftCustomerId, flow.name, () => {});
   },
 
@@ -1722,10 +1773,11 @@ Page({
           quantity: flow.quantity.trim(), originalQuantity: line.quantity, price: flow.quote, priceSource: line.priceSource };
       }
     }
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         if (retry) {
           await this.reload();
+          if (!alive()) return;
           quote = this.quote;
           if (!quote || this.data.polling || !this.draft || quote.key !== retry.key) return;
           if (quote.manual) {
@@ -1756,8 +1808,10 @@ Page({
             draftCustomerId: quote.draftCustomerId, lineId: quote.lineId, unitPriceCents: yuanToCents(quote.price) });
         }
         await this.reload();
+        if (!alive()) return;
         this.scrollOrderSheetTop();
       } catch (error) {
+        if (!alive()) return;
         if (this.quote) this.render();
         await this.reloadAfterConflict(error, draftConflicts);
         throw error;
@@ -1774,10 +1828,12 @@ Page({
   },
 
   async saveNextPrice() {
+    const generation = this.generation;
     const { activePriceIndex, activePriceRow } = this.data;
     if (this.data.drawerVoicePhase || this.priceDrawerBlocked() || !activePriceRow || !activePriceRow.price.trim() ||
       !this.data.orderSheetOpen || this.data.orderSheetTab !== 'pending' || this.data.orderSheetStep !== 'list') return;
     await this.savePriceDrawer();
+    if (!this.owns(generation)) return;
     if (this.priceDrawerBlocked() || !this.data.orderSheetOpen || this.data.priceDrawerDirty || this.data.priceDrawerError) return;
     const rows = this.data.priceDrawerRows;
     if (!rows.length) return this.previewInSheet();
@@ -1916,7 +1972,7 @@ Page({
     }
     const beforePrice = nullablePrice(found.line.price);
     const unitOrSpecChanged = unit !== found.line.unit || specification !== found.line.specification;
-    return this.run(async () => {
+    return this.run(async alive => {
       const customers = draft.customers.map(customer => ({ ...customer, items: customer.items.map(item =>
         item.id === lineId ? { ...item, quantity, unit, specification } : item) }));
       try {
@@ -1925,6 +1981,7 @@ Page({
           this.storeReviews([...this.reviews, sheet.review]);
         }
         await this.reload();
+        if (!alive()) return;
         if (this.data.orderSheetOpen && this.data.priceDrawerRows.some(row => row.lineId === lineId)) {
           const cleaned = this.data.priceDrawerRows.map(row => row.lineId === lineId && !row.recheck
             ? { ...row, inputQuantity: row.originalQuantity, inputUnit: row.originalUnit,
@@ -1949,6 +2006,7 @@ Page({
         }
       } catch (error) {
         await this.reloadAfterConflict(error, draftConflicts);
+        if (!alive()) return;
         this.setLineEditError(errorMessage(error));
       }
     });
@@ -2062,12 +2120,13 @@ Page({
       onCancel();
       return;
     }
+    const generation = this.generation;
     try {
       wx.showModal({
         title: '放弃未保存单价',
         content: '刚填的单价还没保存，直接关闭会丢失，确定放弃吗？',
         confirmText: '放弃修改',
-        success: ({ confirm }) => { if (confirm) onConfirm(); else onCancel(); },
+        success: ({ confirm }) => { if (confirm && this.owns(generation)) onConfirm(); else onCancel(); },
         fail: () => onCancel(),
       });
     } catch { onCancel(); }
@@ -2135,7 +2194,7 @@ Page({
         ? `将清除当前 ${summary.customerCount} 家门店共 ${summary.lineCount} 样货品及全部对话记录，回到空白录单页，确定清除吗？`
         : '将清除当前全部对话记录并回到空白录单页，确定清除吗？',
       confirmText: '确认清除',
-      success: ({ confirm }) => { if (confirm) void this.clearCurrentTrip(); },
+      success: ({ confirm }) => { if (confirm && this.draft === draft) void this.clearCurrentTrip(); },
       fail: () => {},
     });
   },
@@ -2164,21 +2223,21 @@ Page({
     }
     this.clearTempNotice();
     this.closeOrderSheet();
-    this.thumbFailures.clear();
-    this.thumbErrorRetried.clear();
+    this.resetPictures();
     this.setData({ text: '', attachments: [], uploadQueue: [], readyImages: [], uploadRows: [],
       materialThumbs: {}, pendingMaterial: '', uploadLabel: '', voiceCorrectionHint: '', error: '', notice: '',
       canClearTrip: false, focusInput: false, voicePhase: '', voiceRetry: false,
-      expandedQuestions: {}, expandedChangeTurns: {}, expandedPictureTurns: {}, expandedReceiptTurns: {} });
+      expandedQuestions: {}, expandedChangeTurns: {}, missingPictures: {}, reportReceipt: null, activePreview: false, undoTurnId: '', expandedReceiptTurns: {} });
     if (!hasServerRecord && !hadServerMaterials) {
       this.render();
       this.notify('已清除本趟记录');
       return;
     }
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         await this.request(`/drafts/${draft.id}/clear`, { revision: draft.revision });
         await this.reload(true);
+        if (!alive()) return;
         this.notify('已清除本趟记录');
       } catch (error) {
         await this.reloadAfterConflict(error, draftConflicts);
@@ -2245,11 +2304,12 @@ Page({
         : entry)
       .filter(entry => entry.items.length > 0);
     if (!customers.length) customers.push(emptyCustomer(newId));
-    return this.run(async () => {
+    return this.run(async alive => {
       let saved: DraftResponse;
       try {
         saved = await this.putRequest<DraftResponse>(`/drafts/${draft.id}`, { revision: draft.revision, customers });
       } catch (error) {
+        if (!alive()) return;
         this.deletedLine = null;
         await this.reloadAfterConflict(error, draftConflicts);
         throw error;
@@ -2261,8 +2321,10 @@ Page({
       this.render();
       try {
         await this.reload();
+        if (!alive()) return;
         this.syncPriceDrawerRows(syncOptions);
       } catch (error) {
+        if (!alive()) return;
         if (saved && saved.draft) this.syncPriceDrawerRows(syncOptions);
         throw error;
       }
@@ -2286,7 +2348,7 @@ Page({
     const autoPriced = snapshot.line.priceSource === 'catalog' || snapshot.line.priceSource === 'customer_price'
       || (snapshot.line.priceSource === 'customer_history' && Boolean(snapshot.line.catalogVariantId));
     const restoredLine = autoPriced ? { ...snapshot.line, price: null, priceSource: null } : { ...snapshot.line };
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         let customers = draft.customers.map(entry => {
           if (entry.id !== snapshot.draftCustomerId) return entry;
@@ -2310,8 +2372,10 @@ Page({
         if (this.data.sheetPreview) this.backToSheetList();
         this.setData({ undoDeleteBar: null });
         await this.reload();
+        if (!alive()) return;
         this.notify('已撤销删除');
       } catch (error) {
+        if (!alive()) return;
         if (this.deletedLine === snapshot && agentSession.token && this.draft) {
           this.setData({ undoDeleteBar: { text: `已删除「${lineNameOnly(snapshot.line)}」`, lineId: snapshot.line.id } });
           this.armUndoDelete();
@@ -2329,7 +2393,11 @@ Page({
   retirePreview() {
     if (this.data.sheetPreview) this.backToSheetList();
     const i = this.data.turns.findIndex(t => t.preview?.active);
-    if (i >= 0) this.setData({ [`turns[${i}].preview`]: null });
+    if (i < 0) return;
+    this.retiredPreviewId = this.data.turns[i].preview!.id;
+    const hint = '请重新预览后确认出单';
+    this.setData({ activePreview: false, [`turns[${i}].preview`]: null,
+      [`turns[${i}].summaryText`]: hint, [`turns[${i}].reply`]: hint });
   },
 
   patchDrawerRow(lineId: string, key: 'price' | 'inputUnit' | 'inputQuantity' | 'inputSpecification', value: string, focus = false) {
@@ -2639,7 +2707,7 @@ Page({
       && row.inputUnit.trim() && nullablePrice(row.price) !== null && validTextPrice(row.price.trim())
       && (row.catalogVariantId || row.product.trim()));
     this.setData({ priceDrawerError: '' });
-    return this.run(async () => {
+    return this.run(async alive => {
       this.retirePreview();
       this.pendingPriceSync = true;
       let written = false;
@@ -2647,6 +2715,7 @@ Page({
         await this.putRequest(`/drafts/${draft.id}`, { revision: draft.revision, customers });
         written = true;
         await this.reload();
+        if (!alive()) return;
         this.timers().clear('drawerHighlight');
         const nextRows = this.buildPriceRows();
         this.setData({ priceDrawerRows: nextRows, priceDrawerDirty: false, priceDrawerError: '',
@@ -2670,12 +2739,13 @@ Page({
             row.customerName,
             token,
           );
+          if (!alive()) return null;
           await this.request<ChoiceResult>('/agent/customer-choice', {
             draftId: currentDraft.id, revision: currentDraft.revision, draftCustomerId: row.draftCustomerId,
             choice: 'existing', customerId, remember: false,
           });
           await this.reload();
-          if (!this.draft || !this.draft.customers.some(c => c.id === row.draftCustomerId && c.partyId === customerId)) return null;
+          if (!alive() || !this.draft || !this.draft.customers.some(c => c.id === row.draftCustomerId && c.partyId === customerId)) return null;
           resolvedParties.set(row.draftCustomerId, customerId);
           return customerId;
         };
@@ -2684,7 +2754,9 @@ Page({
           let partyId: string | null = null;
           try {
             partyId = await ensurePartyId(row);
+            if (!alive()) return;
           } catch (error) {
+            if (!alive()) return;
             if (isSessionError(error)) throw error;
             if (errorMessage(error) === AMBIGUOUS_SAME_NAME_MESSAGE) ambiguousMessage = AMBIGUOUS_SAME_NAME_MESSAGE;
             failedCustomers.add(row.draftCustomerId);
@@ -2710,21 +2782,24 @@ Page({
           try {
             await workspaceRequest('POST', `/customers/${encodeURIComponent(partyId)}/prices`,
               agentSession.token, body);
+            if (!alive()) return;
             remembered += 1;
           } catch (error) {
+            if (!alive()) return;
             if (isSessionError(error)) throw error;
             failed += 1;
           }
         }
         if (failed > 0) {
           this.setData({ priceDrawerError: ambiguousMessage
-            ? `单价已保存到本单，但有 ${failed} 项熟客价未记住：${ambiguousMessage}`
-            : `单价已保存到本单，但有 ${failed} 项熟客价记住失败` });
-          this.notify(`熟客价有 ${failed} 项没记住`);
+            ? `单价已保存到本单，但有 ${failed} 项客户价格未记住：${ambiguousMessage}`
+            : `单价已保存到本单，但有 ${failed} 项客户价格记住失败` });
+          this.notify(`客户价格有 ${failed} 项没记住`);
         } else if (remembered > 0) {
-          this.notify(`已保存并记住 ${remembered} 项熟客价`, 'success');
+          this.notify(`已保存并记住 ${remembered} 项客户价格`, 'success');
         } else this.notify('已保存修改', 'success');
       } catch (error) {
+        if (!alive()) return;
         if (written || !(error instanceof WorkspaceError) || error.status >= 500) this.setData({ refreshFailed: true });
         else this.pendingPriceSync = false;
         if (error instanceof WorkspaceError && error.code === 'draft_confirmed') {
@@ -2734,6 +2809,7 @@ Page({
         }
         if (error instanceof WorkspaceError && error.code === 'draft_changed') {
           await this.reloadAfterConflict(error, draftConflicts);
+          if (!alive()) return;
           this.setData({ priceDrawerError: '本趟订单有变动，请核对后再保存' });
           return;
         }
@@ -2748,16 +2824,18 @@ Page({
     if (!draft || !id || !action || this.data.confirmed || this.locked()) return;
     const card = this.data.draftSummary?.pendingConflicts.find(c => c.id === id);
     if (!card || action === 'add' && !card.canAdd || action === 'replace' && !card.canReplace) return;
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         await this.request<DraftResponse>(`/drafts/${draft.id}/conflicts/${id}/resolve`, {
           revision: draft.revision, action,
         });
         if (card.resolved.length) this.storeReviews([...this.reviews, ...card.resolved]);
         await this.reload();
+        if (!alive()) return;
         this.setData({ priceDrawerError: '', error: '' });
         this.notify(action === 'keep' ? '已保留原明细' : '已更新数量');
       } catch (error) {
+        if (!alive()) return;
         if (isSessionError(error)) throw error;
         await this.reloadAfterConflict(error, [...draftConflicts, 'conflict_not_found']);
         this.setData({ priceDrawerError: errorMessage(error), error: errorMessage(error) });
@@ -2812,7 +2890,7 @@ Page({
     if (this.data.choices.length > 0) {
       this.focusPendingTab();
       this.setData({ priceDrawerError:
-        `请先在待处理确认「${this.data.choices[0].spoken}」是已有熟客还是新建客户` });
+        `请先在待处理确认「${this.data.choices[0].spoken}」是已有客户还是新建客户` });
       return;
     }
     if (queue.blockerCount > 0) {
@@ -2821,7 +2899,7 @@ Page({
         `还有 ${queue.blockerCount} 项待处理（${queue.blockerText}），请先在待处理中处理` });
       return;
     }
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         const { preview } = await this.request<TripPreviewResponse>('/trips/preview',
           { draftId: draft.id, revision: draft.revision });
@@ -2830,9 +2908,11 @@ Page({
         this.setData({ orderSheetStep: 'preview', priceDrawerError: '',
           sheetPreview: { ...view, ...totals, id: preview.previewId } });
       } catch (error) {
+        if (!alive()) return;
         if (error instanceof WorkspaceError && error.status === 401) throw error;
         if (error instanceof WorkspaceError && draftConflicts.includes(error.code)) {
           await this.reloadAfterConflict(error, draftConflicts);
+          if (!alive()) return;
           if (this.data.confirmed) {
             this.closeOrderSheet();
             return;
@@ -2850,7 +2930,9 @@ Page({
   },
 
   async adoptAllAndPreviewInSheet(): Promise<void> {
+    const generation = this.generation;
     const done = await this.adopt(this.adoptableLines());
+    if (!this.owns(generation)) return;
     if (done) await this.previewInSheet();
   },
 
@@ -2858,17 +2940,20 @@ Page({
     const preview = this.data.sheetPreview;
     if (!this.data.orderSheetOpen || !preview || this.blockPreview()) return;
     this.card('confirm');
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         await this.request('/trips/confirm', { previewId: preview.id });
         this.closeOrderSheet();
         await this.reload();
+        if (!alive()) return;
         this.clearTempNotice();
         this.notify('已出单，取货单与送货单已生成');
       } catch (error) {
+        if (!alive()) return;
         if (error instanceof WorkspaceError && error.status === 401) throw error;
         if (error instanceof WorkspaceError && draftConflicts.includes(error.code)) {
           await this.reloadAfterConflict(error, draftConflicts);
+          if (!alive()) return;
           if (this.data.confirmed) {
             this.closeOrderSheet();
             return;
@@ -2898,17 +2983,19 @@ Page({
     const choice = this.data.catalogChoices.find(item => item.lineId === lineId);
     if (!draft || !choice || this.locked()) return;
     this.clearTempNotice();
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         const result = await this.request<CatalogChoiceResult>('/agent/catalog-choice',
           { draftId: draft.id, revision: draft.revision, draftCustomerId: choice.draftCustomerId, lineId, ...selection });
         await this.reload();
+        if (!alive()) return;
         const updates = priceUpdates(result.priceUpdates);
         if (updates.length) this.setTempNotice(`已选定规格：${updates.join('；')}`);
         else if (typeof wx.showToast === 'function') wx.showToast({
           title: selection.choice === 'external' ? '已按库外新货保留' : '已选定规格', icon: 'success' });
       } catch (error) {
         await this.reloadAfterConflict(error, catalogConflicts);
+        if (!alive()) return;
         throw error;
       }
     });
@@ -2938,7 +3025,9 @@ Page({
   },
 
   async adoptAllAndPreview() {
+    const generation = this.generation;
     const done = await this.adopt(this.adoptableLines());
+    if (!this.owns(generation)) return;
     if (done) await this.previewShortcut();
   },
 
@@ -2946,13 +3035,14 @@ Page({
     const draft = this.draft;
     if (!draft || this.locked() || !lines.length) return false;
     let done = false;
-    await this.run(async () => {
+    await this.run(async alive => {
       try {
         await this.request('/agent/price-adopt', { draftId: draft.id, revision: draft.revision, lines });
         this.retirePreview();
         this.pendingPriceSync = true;
         try { await this.reload(); }
-        catch (error) { this.setData({ refreshFailed: true }); throw error; }
+        catch (error) { if (alive()) this.setData({ refreshFailed: true }); throw error; }
+        if (!alive()) return;
         this.notify('已填入单价', 'success');
         done = true;
       } catch (error) {
@@ -2965,16 +3055,21 @@ Page({
 
   retry(event: WechatMiniprogram.TouchEvent) {
     const turn = this.turns.find(item => item.id === event.currentTarget.dataset.id);
-    if (!turn || this.locked()) return;
+    if (!turn || this.locked() || this.turns[this.turns.length - 1] !== turn) return;
+    const { canRetry, textOnly } = retryState(turn);
+    if (!canRetry) return;
+    const generation = this.generation;
     const apply = () => {
+      if (!this.owns(generation) || this.locked() || this.turns[this.turns.length - 1] !== turn) return;
       this.card('retry');
       this.voiceMeta = null;
       this.setData({ text: turn.text, focusInput: true, voiceCorrectionHint: '',
-        attachments: turn.materialIds.map((id, index) => ({ id, name: `图片 ${index + 1}`,
+        // 已合并的图片不能随失败文字整批重发，漏图走独立入口。
+        attachments: textOnly ? [] : turn.materialIds.map((id, index) => ({ id, name: `图片 ${index + 1}`,
           thumbPath: this.data.materialThumbs[id] })) });
       this.loadThumbs();
     };
-    if (this.data.text.trim() || this.data.attachments.length) {
+    if (this.data.text.trim() || this.data.attachments.length || this.data.uploadQueue.length) {
       if (typeof wx.showModal === 'function') {
         wx.showModal({
           title: '替换输入框内容',
@@ -3044,7 +3139,7 @@ Page({
     if (!id || !this.draft || !agentSession.token || this.data.confirmed || this.locked() ||
       !this.data.turns.some(item => item.id === id && item.canUndo)) return;
     this.card('undo');
-    return this.run(async () => {
+    return this.run(async alive => {
       const generation = this.generation;
       const token = agentSession.token;
       let succeeded = false;
@@ -3052,7 +3147,7 @@ Page({
         await this.request(`/agent/turns/${id}/undo`, {});
         succeeded = true;
       } finally {
-        await this.reload();
+        if (alive()) await this.reload();
       }
       if (succeeded && generation === this.generation && token === agentSession.token) {
         this.notify('已撤回这一步');
@@ -3065,14 +3160,16 @@ Page({
     const turn = this.data.turns.find(turn => turn.preview?.id === previewId && turn.preview.active);
     if (this.blockPreview() || !turn) return;
     this.card('confirm');
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         await this.request('/trips/confirm', { previewId });
         await this.reload();
+        if (!alive()) return;
         this.clearTempNotice();
       } catch (error) {
         if (error instanceof WorkspaceError && draftConflicts.includes(error.code)) {
           await this.reload();
+          if (!alive()) return;
           if (!this.data.confirmed) this.setData({ text: this.data.text || previewCommand });
         }
         throw error;
@@ -3083,17 +3180,12 @@ Page({
   continueEditing(event: WechatMiniprogram.TouchEvent) {
     const draft = this.draft;
     if (!draft || this.locked() || !this.data.turns.some(turn => turn.id === event.currentTarget.dataset.turn && turn.preview?.active)) return;
-    return this.run(async () => {
+    return this.run(async alive => {
       await this.request('/agent/card-actions', { action: 'edit', draftId: draft.id, revision: draft.revision,
         turnId: event.currentTarget.dataset.turn });
       await this.reload();
+      if (!alive()) return;
     });
-  },
-
-  openWorkspace() {
-    if (this.data.busy || !agentSession.token) return;
-    this.card('workspace');
-    wx.navigateTo({ url: '/pages/workspace/index?from=agent' });
   },
 
   showPickingList() {
@@ -3124,14 +3216,16 @@ Page({
 
   startNextTrip(draftId: string): Promise<void> | undefined {
     this.card('next');
-    return this.run(async () => {
+    return this.run(async alive => {
       try {
         await this.request('/trips/next-draft', { draftId });
         await this.reload();
+        if (!alive()) return;
         this.clearTempNotice();
       } catch (error) {
         if (error instanceof WorkspaceError && ['draft_open', 'draft_changed', 'draft_not_found'].includes(error.code)) {
           await this.reload();
+          if (!alive()) return;
         }
         throw error;
       }
@@ -3145,6 +3239,7 @@ Page({
     wx.showActionSheet({
       itemList: ['从微信聊天选图', '从手机相册选图'],
       success: ({ tapIndex }) => {
+        if (this.draft !== draft) return;
         if (tapIndex === 0) void this.pickImages(false);
         else if (tapIndex === 1) void this.pickImages(true);
       },
@@ -3162,15 +3257,17 @@ Page({
     if (!draft || this.data.confirmed || this.locked() || !this.data.draftsAvailable ||
       this.data.attachments.length + this.data.uploadQueue.length >= imageLimit) return;
     return this.run(async () => {
+      const generation = this.generation;
       const linked = this.data.uploadRows.find(row => row.requestId === key);
       const file = await chooseMaterial(album);
-      if (!file) return;
+      if (!file || !this.owns(generation)) return;
       if (!materialImagePattern.test(file.name)) throw new Error('请选择 JPG、PNG、WebP 或 HEIC 图片。');
       const info = await materialInfo(file.path);
+      if (!this.owns(generation)) return;
       if (linked && (info.digest !== linked.digest || info.size !== linked.size)) throw new Error('请选择同一张原图续传。');
       const source = linked ?? { ...info, requestId: newId(), draftId: draft.id, revision: draft.revision, name: file.name };
       await stageMaterial(source, file.path);
-      await this.upload(source, linked?.id);
+      if (this.owns(generation)) await this.upload(source, linked?.id);
     });
   },
 
@@ -3183,8 +3280,9 @@ Page({
       return;
     }
     return this.run(async () => {
+      const generation = this.generation;
       const files = await chooseMaterials(album, remaining);
-      if (!files.length) return;
+      if (!this.owns(generation) || !files.length) return;
       const images = files.filter(file => materialImagePattern.test(file.name)).slice(0, remaining);
       if (!images.length) throw new Error('请选择 JPG、PNG、WebP 或 HEIC 图片。');
       if (images.length < files.length) this.notify('已跳过不支持的文件');
@@ -3218,28 +3316,29 @@ Page({
     const item = this.data.uploadQueue.find(entry => entry.localId === localId);
     const draft = this.draft;
     const token = agentSession.token;
-    if (!item || item.status !== 'uploading' || !draft || !token) return;
+    if (!this.owns() || !item || item.status !== 'uploading' || !draft || !token) return;
     const generation = this.generation;
     this.updateQueueItem(localId, { progress: 0, error: '' });
     try {
       const info = item.source ? { size: item.source.size, digest: item.source.digest } : await materialInfo(item.localPath);
+      if (!this.owns(generation)) return;
       const source = item.source ?? { ...info, requestId: newId(), draftId: draft.id, revision: draft.revision, name: item.name };
       this.updateQueueItem(localId, { source });
       await stageMaterial(source, item.localPath);
       if (generation !== this.generation || token !== agentSession.token) return;
       const material = await transferMaterial(source, token, progress => {
-        if (generation !== this.generation) return;
+        if (!this.owns(generation)) return;
         const percent = progress.size > 0 ? Math.min(100, Math.floor(100 * progress.received / progress.size)) : 0;
         this.updateQueueItem(localId, { progress: percent, ...(progress.id ? { materialId: progress.id } : {}) });
       }, () => generation === this.generation && token === agentSession.token, item.materialId);
-      if (!material) return;
+      if (!material || !this.owns(generation)) return;
       try { forgetStaged([material]); } catch { /* 上传已完成，缓存清理失败不重复上传。 */ }
       if (!this.data.uploadQueue.some(entry => entry.localId === localId)) return;
       this.setData({ materialThumbs: { ...this.data.materialThumbs, [material.id]: item.localPath } });
       this.removeQueueItem(localId);
       this.attach({ id: material.id, name: material.name, thumbPath: item.localPath, order: item.order });
     } catch (error) {
-      if (generation !== this.generation) return;
+      if (!this.owns(generation)) return;
       this.updateQueueItem(localId, { status: 'failed', error: errorMessage(error) });
     } finally {
       this.activeUploads.delete(localId);
@@ -3277,7 +3376,40 @@ Page({
     }
   },
 
+  resetPictures() {
+    this.pictureRequest++;
+    clearMaterialPreviewCache();
+    this.thumbPromises = new Map();
+    this.thumbFailures.clear();
+    this.thumbErrorRetried.clear();
+    this.thumbLoading = false;
+  },
+
+  async previewTurnPictures(event: WechatMiniprogram.TouchEvent) {
+    const turnId = dataText(event, 'turn');
+    const retry = dataText(event, 'id');
+    const ids = this.turns.find(turn => turn.id === turnId)?.materialIds;
+    const token = agentSession.token;
+    if (!this.owns() || !token || !ids?.length || retry && !ids.includes(retry)) return;
+    const downloads = this.thumbPromises;
+    const request = ++this.pictureRequest;
+    // 原生预览一次接收整组 URL。只补本轮缺图，单张重试不重下其他失败图片。
+    await Promise.all((retry ? [retry] : ids).map(id => this.ensureThumb(id, true)));
+    if (downloads !== this.thumbPromises || token !== agentSession.token ||
+      !this.turns.some(turn => turn.id === turnId && turn.materialIds.length === ids.length &&
+        ids.every((id, i) => id === turn.materialIds[i]))) return;
+    const paths = ids.map(id => this.data.materialThumbs[id]);
+    const missing = ids.flatMap((id, i) => paths[i] ? [] : [{ id, number: i + 1 }]);
+    this.setData({ missingPictures: { ...this.data.missingPictures, [turnId]: missing } });
+    if (request !== this.pictureRequest) return;
+    const urls = paths.filter((path): path is string => !!path);
+    const current = retry ? paths[ids.indexOf(retry)] : urls[0];
+    if (current) this.openPreview(current, urls);
+    else this.notify('原图加载失败，请重试');
+  },
+
   async ensureThumb(id: string, force = false): Promise<string | undefined> {
+    if (!this.owns() || !this.session) return;
     const cached = id ? this.data.materialThumbs[id] : '';
     if (cached) return cached;
     if (force && id) this.thumbFailures.delete(id);
@@ -3286,17 +3418,18 @@ Page({
     const token = agentSession.token;
     if (!id || !token || this.thumbFailures.has(id)) return undefined;
     const generation = this.generation;
+    const downloads = this.thumbPromises;
     const task = downloadMaterialPreview(id, token).then(path => {
-      if (generation !== this.generation || token !== agentSession.token) return undefined;
+      if (downloads !== this.thumbPromises || generation !== this.generation || token !== agentSession.token) return undefined;
       this.setData({ materialThumbs: { ...this.data.materialThumbs, [id]: path },
         attachments: this.data.attachments.map(item => item.id === id && !item.thumbPath ? { ...item, thumbPath: path } : item) });
       this.render();
       return path;
     }).catch(() => {
-      if (generation === this.generation && token === agentSession.token) this.thumbFailures.add(id);
+      if (downloads === this.thumbPromises && generation === this.generation && token === agentSession.token) this.thumbFailures.add(id);
       return undefined;
     }).finally(() => {
-      this.thumbPromises.delete(id);
+      downloads.delete(id);
     });
     this.thumbPromises.set(id, task);
     return task;
@@ -3313,8 +3446,10 @@ Page({
     this.setData({ materialThumbs: thumbs,
       attachments: this.data.attachments.map(item => item.id === id ? { ...item, thumbPath: '' } : item) });
     clearMaterialPreviewCache();
-    const inflight = [...this.thumbPromises.keys()].filter(key => key !== id);
+    const downloads = this.thumbPromises;
+    const inflight = [...downloads.keys()].filter(key => key !== id);
     void this.ensureThumb(id, true).finally(() => {
+      if (downloads !== this.thumbPromises) return;
       for (const key of inflight) this.thumbFailures.delete(key);
       if (this.visible) this.loadThumbs();
     });
@@ -3323,7 +3458,7 @@ Page({
 
   loadThumbs(): void {
     const token = agentSession.token;
-    if (!token || !this.visible || this.thumbLoading) return;
+    if (!this.owns() || !token || !this.visible || this.thumbLoading) return;
     const ids: string[] = [];
     const collect = (id: string) => {
       if (!id || this.data.materialThumbs[id] || this.thumbFailures.has(id) || ids.includes(id)) return;
@@ -3336,12 +3471,14 @@ Page({
     const batch = ids.slice(0, 3);
     if (!batch.length) return;
     const generation = this.generation;
+    const downloads = this.thumbPromises;
     this.thumbLoading = true;
     void (async () => {
       for (const id of batch) {
-        if (!this.visible || generation !== this.generation || token !== agentSession.token) break;
+        if (downloads !== this.thumbPromises || !this.visible || generation !== this.generation || token !== agentSession.token) break;
         await this.ensureThumb(id);
       }
+      if (downloads !== this.thumbPromises) return;
       this.thumbLoading = false;
       if (this.visible && generation === this.generation && token === agentSession.token) this.loadThumbs();
     })();
@@ -3376,12 +3513,14 @@ Page({
   },
 
   openPreview(current: string, paths: string[]) {
-    if (!current || typeof wx.previewImage !== 'function') return;
+    if (!this.owns() || !this.session || !current || typeof wx.previewImage !== 'function') return;
     const urls = paths.includes(current) ? paths : [current, ...paths];
     wx.previewImage({ current, urls });
   },
 
   previewCustomerOrigin(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
+    if (!this.owns() || !this.session) return;
+    const request = this.pictureRequest;
     this.collapseSwipe();
     const customerId = dataText(event, 'customer');
     if (!customerId) return;
@@ -3398,6 +3537,7 @@ Page({
       const paths: string[] = [];
       for (const id of ids) {
         const path = this.data.materialThumbs[id] || await this.ensureThumb(id, true);
+        if (request !== this.pictureRequest || !this.owns()) return;
         if (path) paths.push(path);
       }
       if (!paths.length) {
@@ -3410,9 +3550,12 @@ Page({
   },
 
   previewThumb(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {
+    if (!this.owns() || !this.session) return;
+    const request = this.pictureRequest;
     const { group, id, local } = event.currentTarget.dataset;
     const key = String(group ?? '');
     const materialId = String(id ?? '');
+    if (local && !this.groupPaths(key).includes(String(local))) return;
     const known = String(local ?? '') || (materialId ? this.data.materialThumbs[materialId] || '' : '');
     if (known) {
       this.openPreview(known, this.groupPaths(key));
@@ -3424,6 +3567,7 @@ Page({
     }
     return this.run(async () => {
       const path = await this.ensureThumb(materialId, true);
+      if (request !== this.pictureRequest || !this.owns()) return;
       if (!path) {
         this.notify('图片加载失败，请稍后重试');
         return;
@@ -3433,18 +3577,19 @@ Page({
   },
 
   async upload(source: MaterialSource, id?: string) {
+    const generation = this.generation;
     this.pauseUpload = false;
     this.setData({ pendingMaterial: source.name, uploadLabel: '正在上传' });
     try {
       const material = await transferMaterial(source, agentSession.token, progress => {
-        this.setData({ uploadLabel: `上传 ${Math.floor(100 * progress.received / progress.size)}%` });
-      }, () => !this.pauseUpload && !!agentSession.token, id);
-      if (material) {
+        if (this.owns(generation)) this.setData({ uploadLabel: `上传 ${Math.floor(100 * progress.received / progress.size)}%` });
+      }, () => !this.pauseUpload && this.owns(generation) && !!this.session, id);
+      if (material && this.owns(generation)) {
         forgetStaged([material]);
         this.setData({ uploadRows: this.data.uploadRows.filter(row => row.requestId !== material.requestId) });
         this.attach(material);
       }
-    } finally { this.setData({ pendingMaterial: '', uploadLabel: '' }); }
+    } finally { if (this.owns(generation)) this.setData({ pendingMaterial: '', uploadLabel: '' }); }
   },
 
   images() {
@@ -3465,7 +3610,7 @@ Page({
       materials = result.materials;
     } catch { return; }
     const currentDraft = this.draft;
-    if (generation !== this.generation || !agentSession.token || !currentDraft || currentDraft.id !== draft.id) return;
+    if (!this.owns(generation) || !agentSession.token || !currentDraft || currentDraft.id !== draft.id) return;
     const current = materials.filter(item => item.draftId === currentDraft.id);
     const remote = current.filter(item => item.status === 'uploading').map(item =>
       ({ ...item, local: local.some(source => sameMaterial(source, item)) }));
@@ -3548,17 +3693,20 @@ Page({
     const draft = this.draft;
     if (!draft || this.data.polling) return;
     return this.run(async () => {
+      const generation = this.generation;
       this.setData({ voicePhase: '准备录音', voiceRetry: false });
       try {
-        this.voiceCapture = startVoiceRecording(() => this.setData({ voicePhase: '录音中' }));
+        this.voiceCapture = startVoiceRecording(() => { if (this.owns(generation)) this.setData({ voicePhase: '录音中' }); });
         const path = await this.voiceCapture.done.catch(error => {
           if (!this.discardVoice) throw error;
           return '';
         });
-        if (!path) return;
+        if (!path || !this.owns(generation)) return;
         this.voiceFile = { draft, path };
         await this.transcribe();
-      } finally { this.voiceCapture = null; this.discardVoice = false; this.setData({ voicePhase: '' }); }
+      } finally {
+        if (this.owns(generation)) { this.voiceCapture = null; this.discardVoice = false; this.setData({ voicePhase: '' }); }
+      }
     });
   },
 
@@ -3573,13 +3721,16 @@ Page({
   },
 
   async transcribe() {
+    const generation = this.generation;
     const file = this.voiceFile;
     if (!file) return;
     this.voiceMeta = null;
     this.setData({ voicePhase: '正在转写', voiceRetry: false, voiceCorrectionHint: '' });
     try {
       const bytes = await readVoiceFile(file.path);
-      const result = await transcribeVoice(file.draft, bytes, agentSession.token, true);
+      if (!this.owns(generation)) return;
+      const result = await transcribeVoice(file.draft, bytes, this.session, true);
+      if (!this.owns(generation)) return;
       if (result.draftId !== this.draft?.id || result.revision !== this.draft.revision) throw new Error('本趟订单有变动，请重新录音。');
       const text = [this.data.text.trim(), result.text.trim()].filter(Boolean).join('\n');
       if (!result.text.trim()) throw new Error('语音转写没有返回文字，请重试。');
@@ -3596,9 +3747,10 @@ Page({
       }
       this.voiceFile = null;
     } catch (error) {
+      if (!this.owns(generation)) return;
       if (error instanceof VoiceFileError || (error instanceof WorkspaceError && error.status < 500)) this.voiceFile = null;
       this.setData({ voiceRetry: !!this.voiceFile });
       throw error;
-    } finally { this.setData({ voicePhase: '' }); }
+    } finally { if (this.owns(generation)) this.setData({ voicePhase: '' }); }
   },
 });

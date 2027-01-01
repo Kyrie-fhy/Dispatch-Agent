@@ -186,7 +186,7 @@ test('catalog-inbox deduplicates items, aggregates multi-store price hints, bloc
   assert.equal(listCatalogInbox().length, 0);
 });
 
-test('profile shows inbox badge, opens catalog page, and catalog page runs preview -> warning ack -> confirm flow', async t => {
+test('profile skips counts, opens catalog page with inbox, and catalog page runs preview -> warning ack -> confirm flow', async t => {
   let revision = 2;
   let items = [sampleItem()];
   const { requests, navigation, toasts } = setupEnv(t, req => {
@@ -221,7 +221,8 @@ test('profile shows inbox badge, opens catalog page, and catalog page runs previ
   toggleCatalogInboxItem({ product: '秘制鸡翅', unit: '袋', customerName: '张记', priceText: '45', kind: 'manual_price' });
   const profile = loadPage('profile');
   await profile.onShow();
-  assert.equal(profile.data.catalogInboxCount, 1);
+  assert.equal(profile.data.catalogInboxCount, undefined);
+  assert.deepEqual(requests.map(r => r.path), ['/workspace']);
   profile.openCatalog();
   assert.equal(navigation.at(-1), '/pages/catalog/index');
 

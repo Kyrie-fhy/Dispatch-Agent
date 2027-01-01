@@ -37,7 +37,7 @@ test('P0: 6 pictures, 4 shops and 13 lines show three decisions first, not the t
   assert.equal(q.blockerText, '1 家待确认客户 · 2 样待选款');
   assert.equal(q.blockerCount, 3);
   assert.equal(q.priceCount, 10);
-  assert.deepEqual(q.primary, { stage: 1, action: 'openPending', tab: 'pending', label: '开始处理（3 项）' });
+  assert.deepEqual(q.primary, { stage: 1, action: 'openPending', tab: 'pending', label: '开始核对（3 项）' });
   assert.deepEqual(draftSummary(input, [latest], hints, new Set()).queue, q);
   // Only a new server snapshot can remove the choice or provide a price.
   const next = structuredClone(input);

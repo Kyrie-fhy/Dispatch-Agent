@@ -301,7 +301,8 @@ export function buildPendingQueue(draft: TripDraft | null, confirmed: boolean, t
   }).join(' · ');
   const blockerCount = blockers.length, priceCount = prices.length;
   const primary: PendingAction | null = blockerCount
-    ? { stage: 1, action: 'openPending', tab: 'pending', label: `开始处理（${blockerCount} 项）` }
+    ? { stage: 1, action: 'openPending', tab: 'pending', label: blockerCount === 1 && blockers[0].kind === 'name'
+      ? '补店名' : `开始核对（${blockerCount} 项）` }
     : priceCount ? { stage: 2, action: 'openPrices', tab: 'pending', label: `填单价（${priceCount} 样）` }
     : lines.size ? { stage: 3, action: 'previewInSheet', tab: 'pending', label: '预览出单' } : null;
   return { draftId, revision, round, customerCount: shops.size, lineCount: lines.size,

@@ -155,6 +155,16 @@ export function roundReceiptView(raw: unknown): RoundReceiptView | null {
   };
 }
 
+function sourceName(source: ItemInput['priceSource']) {
+  return source === 'customer_price' ? '客户价格' : source === 'customer_history' ? '上次成交' : priceSourceLabel(source);
+}
+
+export function agentTripView(preview: Parameters<typeof tripView>[0]) {
+  const result = tripView(preview);
+  for (const shop of result.customers) for (const line of shop.items) line.priceSourceLabel = sourceName(line.priceSource);
+  return result;
+}
+
 export function previewTotals<T extends { totalCents: number; items: readonly { amountCents: number | null }[] }>(
   customers: readonly T[], totalCents: number,
 ) {
@@ -215,7 +225,7 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
       const customer = draft?.customers.find(entry => entry.id === link.draftCustomerId);
       if (!customer || customer.partyId !== link.customerId) continue;
       links.push({ draftCustomerId: link.draftCustomerId, spoken: link.spoken,
-        label: sameName(link.spoken, link.canonicalName) ? `${link.canonicalName}：认出熟客`
+        label: sameName(link.spoken, link.canonicalName) ? `${link.canonicalName}：已关联客户`
           : `${link.spoken} → ${link.canonicalName}` });
     }
   }
@@ -275,8 +285,8 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
   }
   const blocked = !!preview && !skipped && latestPreview && !confirmed && (!queue || !!queue.blockerCount);
   if (blocked) summaryText = '还有待处理事项，请先核对再出单';
-  const showChangeList = Boolean(changes.length) && turn.status !== 'running';
-  const collapsibleChanges = Boolean(changes.length > 0);
+  const partial = turn.status === 'failed' && !!end && end.revision > turn.revision &&
+    ['done', 'needs_input'].includes(progress.get('merge')?.state || '');
   const roundReceipt = !undone && turn.status !== 'running' ? roundReceiptView(end?.roundReceipt) : null;
   const materialIds = Array.isArray(turn.materialIds) ? turn.materialIds : [];
   const pictureItems: PictureView[] = materialIds.map((id, index) =>
@@ -284,13 +294,13 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
   const modelUnavailable = turn.status === 'failed' && modelUnavailableCodes.includes(endCode);
   return { id: turn.id, text: turn.text, pictures: materialIds.length, materialIds, pictureItems, modelUnavailable,
     checklist, questions: questionViews, changes, undone, issued, links, showChoices,
-    status: turn.status, runningStepText, summaryText, roundReceipt, showChangeList, collapsibleChanges,
+    status: turn.status, runningStepText, summaryText, roundReceipt, partial,
     reply: changes.length && isGenericUpdateReply(reply) ? '' : reply,
     elapsed: end?.elapsedMs === undefined ? '' : `用时 ${Math.max(1, Math.round(end.elapsedMs / 1000))} 秒`,
     canAnswer, showNameCard,
     canRetry: last && (turn.status === 'failed' || turn.status === 'interrupted'),
     canUndo,
-    preview: preview ? { ...tripView(preview), id: preview.previewId,
+    preview: preview ? { ...agentTripView(preview), id: preview.previewId,
       totalLabel: previewTotals(preview.customers, preview.totalCents).totalLabel,
       blocked, active: !blocked && !skipped && latestPreview && !confirmed && turn.status === 'completed' } : null,
     delivery: proposal ? { ...proposal, totalLabel: `¥${money(proposal.totalCents)}`, pendingLabel: proposal.pendingPriceNames.join('、'),
@@ -363,7 +373,7 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
       const { priceCents, quantityMissing, amountCents } = pendingLine(line);
       if (!productMissing && amountCents !== null && Number.isSafeInteger(customerKnownCents + amountCents)) customerKnownCents += amountCents;
       const source = line.priceSource || '';
-      const sourceLabel = priceSourceLabel(line.priceSource);
+      const sourceLabel = sourceName(line.priceSource);
       const catalogPriceCents = catalog ? catalog.priceCents : null;
       const showStrikeOriginal = catalogPriceCents !== null && priceCents !== null
         && priceCents !== catalogPriceCents
@@ -427,13 +437,17 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
   const hasTodo = !!(blockerText || pendingCount);
   const record = queue.primary && latestRecord(turns, draft.revision);
   const reportId = record ? record.id : '';
-  const images = record && Array.isArray(record.materialIds) ? record.materialIds.length : 0;
-  const reportTitle = reportId && (images ? `已读 ${images} 张图 · ` : '') + `${customerCount} 家 ${lineCount} 样`;
   const reportAmount = hasKnownAmount ? `已算 ${knownTotalLabel}` : knownTotalLabel;
   const onlyUnits = queue.blockerCount && queue.blockers.every(b => b.kind === 'measure') &&
     customers.reduce((n, c) => n + c.lines.filter(l => l.unitMissing && !l.quantityMissing).length, 0) === queue.blockerCount;
   const stageText = onlyUnits ? `${queue.blockerCount} 样缺单位` : blockerText || (pendingCount ? `${pendingCount} 样待填价` : lineCount ? '单价齐全，可直接出单' : '');
-  const nextStageText = blockerText && pendingCount ? '填单价 · 处理后重算' : '';
+  const missingOrders = queue.blockers.flatMap(task => {
+    if (task.kind !== 'image') return [];
+    const round = turns.findIndex(turn => turn.id === task.turnId);
+    const picture = task.materialId ? turns[round]?.materialIds.indexOf(task.materialId) : -1;
+    const label = `第 ${round + 1} 轮` + (picture >= 0 ? ` · 第 ${picture + 1} 张` : ' · 请逐张核对');
+    return [{ key: task.key, materialId: task.materialId, label }];
+  });
   const mentionIds = new Set((memory && memory.mentions || []).map(item => item.draftCustomerId));
   const catalogCovered = new Set((memory && memory.catalogChoices || []).map(item => `${item.draftCustomerId}:${item.lineId}`));
   const names = new Map(draft.customers.map(c => [c.id, (c.customer || '').trim()]));
@@ -454,9 +468,9 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
     const product = line ? line.product : '';
     const reviewLabel = !blocker.review ? '' : kind === 'stock' ? '已核实库存'
       : kind === 'image' ? '已核对并补录' : '确认按' + line?.unit + '计价';
-    const detail = kind === 'image' ? (materialId ? '点原图核对，底部可重发' : `第 ${turns.findIndex(t => t.id === blocker.turnId) + 1} 轮，请重传或核对补录`)
+    const detail = kind === 'image' ? (materialId ? '请核对原图，再单独重发' : `第 ${turns.findIndex(t => t.id === blocker.turnId) + 1} 轮，请重传或核对补录`)
       : kind === 'customer' ? '选店信息未加载'
-      : kind === 'duplicate' ? '改店名、关联熟客或回助手补充'
+      : kind === 'duplicate' ? '改店名、关联客户或回助手补充'
       : kind === 'measure' && reviewLabel ? `${customer} · 库内单位不符，核对后手填价`
       : lineId ? `${customer} · ${hints[kind]}` : '回到助手补充或移除空店';
     const title = kind === 'image' ? '图片未识别'
@@ -472,7 +486,7 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
     unnamedCount: unnamedCustomers.length, pendingCount, discontinuedCount, knownTotalCents, knownTotalLabel, hasKnownAmount,
     hasTodo, todoText: stageText,
     alertText, unnamedCustomers, unnamedLineCounts, pendingConflicts: queue.conflicts,
-    reportTurnId: reportId, reportTitle, reportAmount, stageText, nextStageText,
+    reportTurnId: reportId, reportAmount, stageText, missingOrders, partial: record?.status === 'failed',
     currentItem: pendingItems.find(i => i.key === queue.blockers[0]?.key) || null,
     pendingItems, pendingTabCount, hasMeasure, hasMissingUnit,
     label: `当前整单 · ${customerCount} 家 ${lineCount} 样` };

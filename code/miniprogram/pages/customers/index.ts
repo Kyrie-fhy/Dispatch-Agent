@@ -1,5 +1,5 @@
 import type {
-  CatalogCandidateItem, CustomerAliasItem, CustomerHistoryPriceItem, CustomerRegularPriceItem, CustomerSummary,
+  AliasListItem, CatalogCandidateItem, CustomerAliasItem, CustomerHistoryPriceItem, CustomerRegularPriceItem, CustomerSummary,
 } from '../../core/api-types';
 import { money, validTextPrice, yuanToCents } from '../../core/orders';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
@@ -7,7 +7,7 @@ import { newId } from '../../services/ids';
 import { WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage } from '../order-view';
 
-type CustomerRow = CustomerSummary & { meta: string; deliveredText: string };
+type CustomerRow = CustomerSummary & { matchedAlias?: string; meta: string; deliveredText: string };
 type AliasView = CustomerAliasItem;
 type RegularPrice = CustomerRegularPriceItem;
 type PriceRow = { id: string; catalogVariantId: string | null; product: string; brand: string;
@@ -30,7 +30,7 @@ function shortDate(value: string): string {
 function customerRow(customer: CustomerSummary): CustomerRow {
   return {
     ...customer,
-    meta: `已记 ${customer.aliasCount} 条叫法 · ${customer.regularPriceCount} 个熟客价`,
+    meta: `已记 ${customer.aliasCount} 条叫法 · ${customer.regularPriceCount} 项商品价格`,
     deliveredText: customer.lastDeliveredAt ? `${shortDate(customer.lastDeliveredAt)} 送过` : '',
   };
 }
@@ -106,17 +106,35 @@ Page({
     priceError: '',
     priceValueFocus: false,
   },
+  aliases: [] as AliasListItem[],
+  session: '',
   generation: 0,
   searchRun: 0,
 
+  resetAccount() {
+    this.generation++;
+    this.searchRun++;
+    this.session = agentSession.token;
+    this.aliases = [];
+    const disabledMessage = agentSession.disabledMessage;
+    this.setData({ signedIn: false, busy: false, error: '', authGate: disabledMessage ? 'disabled' : '', disabledMessage,
+      customers: [], filteredCustomers: [], customersLoaded: false, search: '', listError: '',
+      selectedCustomer: null, detailAliases: [], detailPrices: [], detailHistory: [], detailLoaded: false,
+      failedDetailId: '', detailError: '', createOpen: false, createName: '', createAliases: '', createError: '',
+      newAlias: '', aliasError: '', priceModalOpen: false, priceResults: [], selectedVariant: null,
+      priceSearch: '', priceSearching: false, priceProduct: '', priceBrand: '', priceSpecification: '',
+      priceUnit: '', priceValue: '', priceError: '', editingPriceId: '', priceValueFocus: false });
+  },
+
+  onUnload() {
+    this.generation++;
+    this.searchRun++;
+    this.aliases = [];
+  },
+
   onShow(): Promise<void> | undefined {
-    if (!agentSession.token) {
-      const disabledMessage = agentSession.disabledMessage;
-      this.generation += 1;
-      this.setData({ signedIn: false, busy: false, failedDetailId: '', detailError: '', authGate: disabledMessage ? 'disabled' : '',
-        disabledMessage });
-      return;
-    }
+    if (agentSession.token !== this.session || !agentSession.token) this.resetAccount();
+    if (!agentSession.token) return;
     this.setData({ signedIn: true, authGate: '', disabledMessage: '', error: '' });
     if (!this.data.busy) return this.run(() => this.loadList());
   },
@@ -126,7 +144,7 @@ Page({
     const generation = this.generation;
     this.setData({ busy: true, error: '' });
     try { await action(); }
-    catch (error) { if (generation === this.generation) this.showError(error); }
+    catch (error) { if (generation === this.generation && this.session === agentSession.token) this.showError(error); }
     finally { if (generation === this.generation) this.setData({ busy: false }); }
   },
 
@@ -134,18 +152,14 @@ Page({
     if (error instanceof WorkspaceError && error.status === 403 && error.code === 'account_disabled') {
       const disabledMessage = error.message || '当前账号已暂停使用，请联系管理员';
       clearAgentSession(disabledMessage);
-      this.generation += 1;
-      this.setData({ signedIn: false, busy: false, authGate: 'disabled', disabledMessage,
-        selectedCustomer: null, detailLoaded: false, failedDetailId: '', detailError: '', createOpen: false, priceModalOpen: false,
-        error: '' });
+      this.resetAccount();
       if (typeof wx.switchTab === 'function') wx.switchTab({ url: '/pages/agent/index' });
       return;
     }
     if (error instanceof WorkspaceError && error.status === 401) {
       clearAgentSession();
-      this.generation += 1;
-      this.setData({ signedIn: false, busy: false, selectedCustomer: null, detailLoaded: false, failedDetailId: '', detailError: '',
-        createOpen: false, priceModalOpen: false, error: '登录已失效，请重新登录。' });
+      this.resetAccount();
+      this.setData({ error: '登录已失效，请重新登录。' });
       return;
     }
     this.setData({ error: errorMessage(error) });
@@ -153,26 +167,37 @@ Page({
 
   applyFilter(customers: CustomerRow[], search: string): CustomerRow[] {
     const term = search.trim().toLowerCase();
-    return term ? customers.filter(customer => customer.name.toLowerCase().includes(term)) : customers;
+    if (!term) return customers;
+    const matches = new Map<string, string>();
+    for (const { customerId, alias } of this.aliases) {
+      if (!matches.has(customerId) && alias.toLowerCase().includes(term)) matches.set(customerId, alias);
+    }
+    return customers.flatMap(customer => {
+      const matchedAlias = matches.get(customer.id);
+      if (matchedAlias) return [{ ...customer, matchedAlias }];
+      return customer.name.toLowerCase().includes(term) ? [customer] : [];
+    });
   },
 
   async loadList(): Promise<void> {
     const token = agentSession.token;
     if (!token) return;
     const generation = this.generation;
-    try {
-      const result = await workspaceRequest('GET', '/customers', token);
-      if (generation !== this.generation || token !== agentSession.token) return;
-      const customers = (result.customers ?? []).map(customerRow);
-      this.setData({ customers, filteredCustomers: this.applyFilter(customers, this.data.search),
-        customersLoaded: true, listError: '' });
-    } catch (error) {
-      if (generation !== this.generation || token !== agentSession.token) return;
-      if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
-        throw error;
-      }
-      this.setData({ listError: errorMessage(error) });
+    // 叫法按客户 ID 归属，同名店不能互借叫法。普通读取失败保留上次结果。
+    const [list, aliases] = await Promise.all([
+      workspaceRequest('GET', '/customers', token).catch(error => ({ error })),
+      workspaceRequest('GET', '/customer-aliases', token).catch(error => ({ error })),
+    ]);
+    if (generation !== this.generation || token !== agentSession.token) return;
+    for (const result of [list, aliases]) {
+      if ('error' in result && result.error instanceof WorkspaceError &&
+        (result.error.status === 401 || result.error.status === 403 && result.error.code === 'account_disabled')) throw result.error;
     }
+    if ('aliases' in aliases) this.aliases = aliases.aliases;
+    const customers = 'customers' in list ? list.customers.map(customerRow) : this.data.customers;
+    this.setData({ customers, filteredCustomers: this.applyFilter(customers, this.data.search),
+      customersLoaded: 'customers' in list || this.data.customersLoaded,
+      listError: 'error' in list ? errorMessage(list.error) : 'error' in aliases ? '叫法没加载出来，仍可按店名搜索' : '' });
   },
 
   retryLoad(): Promise<void> | undefined {
@@ -229,7 +254,7 @@ Page({
     if (this.data.busy) return;
     const name = this.data.createName.trim();
     if (!name) {
-      this.setData({ createError: '请输入熟客正式店名' });
+      this.setData({ createError: '请输入正式店名' });
       return;
     }
     const aliases = this.splitAliases(this.data.createAliases);
@@ -255,7 +280,7 @@ Page({
             await this.readDetail(existing.id);
             return;
           }
-          this.setData({ createError: error.message || '已有同名熟客，请直接打开维护' });
+          this.setData({ createError: error.message || '已有同名客户，请直接打开维护' });
           return;
         }
         if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
@@ -352,17 +377,17 @@ Page({
           if (typeof wx.showModal !== 'function') { resolve(false); return; }
           wx.showModal({
             title: '叫法已被占用',
-            content: `「${alias}」已关联其他熟客，确认换绑到当前熟客吗？`,
+            content: `「${alias}」已关联其他客户，确认换绑到当前客户吗？`,
             confirmText: '确认换绑',
             success: ({ confirm: accepted }) => resolve(Boolean(accepted)),
             fail: () => resolve(false),
           });
         });
-        if (confirm) {
+        if (confirm && token === agentSession.token && this.data.selectedCustomer?.id === customerId) {
           await this.bindAlias(customerId, alias, true);
           return;
         }
-        this.setData({ aliasError: '该叫法已关联其他熟客，未换绑' });
+        this.setData({ aliasError: '该叫法已关联其他客户，未换绑' });
         return;
       }
       if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
@@ -376,12 +401,13 @@ Page({
     const customer = this.data.selectedCustomer;
     const alias = String(event.currentTarget.dataset.alias ?? '');
     if (!customer || !alias || this.data.busy) return;
-    if (typeof wx.showModal !== 'function') { void this.unbind(alias); return; }
+    const token = agentSession.token;
+    if (typeof wx.showModal !== 'function') { this.setData({ aliasError: '确认框打开失败，请重试。' }); return; }
     wx.showModal({
       title: '解绑叫法',
       content: `解绑后再说「${alias}」不会自动认成${customer.name}。`,
       confirmText: '确认解绑',
-      success: ({ confirm }) => { if (confirm) void this.unbind(alias); },
+      success: ({ confirm }) => { if (confirm && token === agentSession.token && this.data.selectedCustomer?.id === customer.id) void this.unbind(alias); },
       fail: () => this.setData({ aliasError: '确认框打开失败，请重试。' }),
     });
   },
@@ -564,7 +590,7 @@ Page({
         this.setData({ priceModalOpen: false, priceError: '', priceValueFocus: false });
         await this.readDetail(customer.id);
         await this.loadList();
-        if (typeof wx.showToast === 'function') wx.showToast({ title: '已保存熟客价', icon: 'success' });
+        if (typeof wx.showToast === 'function') wx.showToast({ title: '已保存客户价格', icon: 'success' });
       } catch (error) {
         if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
           throw error;
@@ -577,12 +603,12 @@ Page({
   deletePrice(event: WechatMiniprogram.TouchEvent): void {
     const customer = this.data.selectedCustomer;
     const id = String(event.currentTarget.dataset.id ?? '');
-    const label = String(event.currentTarget.dataset.label ?? '这条熟客价');
+    const label = String(event.currentTarget.dataset.label ?? '这条客户价格');
     if (!customer || !id || this.data.busy) return;
     if (typeof wx.showModal !== 'function') { void this.removePrice(id); return; }
     wx.showModal({
-      title: '删除熟客价',
-      content: `删除后「${label}」不再按熟客价带出，确认删除吗？`,
+      title: '删除客户价格',
+      content: `删除后「${label}」不再按客户价格带出，确认删除吗？`,
       confirmText: '确认删除',
       success: ({ confirm }) => { if (confirm) void this.removePrice(id); },
       fail: () => this.setData({ detailError: '确认框打开失败，请重试。' }),
@@ -600,7 +626,7 @@ Page({
         token);
       await this.readDetail(customer.id);
       await this.loadList();
-      if (typeof wx.showToast === 'function') wx.showToast({ title: '已删除熟客价', icon: 'success' });
+      if (typeof wx.showToast === 'function') wx.showToast({ title: '已删除客户价格', icon: 'success' });
     });
   },
 
@@ -623,7 +649,7 @@ Page({
         if (generation !== this.generation || token !== agentSession.token) return;
         await this.readDetail(customer.id);
         await this.loadList();
-        if (typeof wx.showToast === 'function') wx.showToast({ title: '已设为熟客价', icon: 'success' });
+        if (typeof wx.showToast === 'function') wx.showToast({ title: '已更新客户价格', icon: 'success' });
       } catch (error) {
         if (error instanceof WorkspaceError && ((error.status === 403 && error.code === 'account_disabled') || error.status === 401)) {
           throw error;

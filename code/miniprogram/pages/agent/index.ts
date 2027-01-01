@@ -18,8 +18,8 @@ import { chooseMaterial, chooseMaterials, clearMaterialPreviewCache, downloadMat
 import { readVoiceFile, startVoiceRecording, transcribeVoice, VoiceFileError, VoicePermissionError } from '../../services/voice';
 import { revokeSession, wechatCode, WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage, catalogHintText, catalogReferencePrices, lineMetaLabel, lineNameOnly, parseBatchSpokenPrices,
-  parseSingleSpokenPrice, tripView } from '../order-view';
-import { catalogCandidateView, customerItemsSummary, deliverySummaryView, draftSummary,
+  parseSingleSpokenPrice } from '../order-view';
+import { agentTripView as tripView, catalogCandidateView, customerItemsSummary, deliverySummaryView, draftSummary,
   findSimilarDraftCustomer, lineEditFlags, previewTotals, priceHintView, sameName, samePriceValue, view,
   type CatalogCandidateView, type CatalogPrice, type PriceHint, type QuestionView } from './view-model';
 import { nextFocus, measureEdit, withUnit, shopPosition, issuedReceipt, type Focus } from './focus-flow';
@@ -98,10 +98,11 @@ const priceGuideStorageKey = 'dispatch-ux-71-price-guide-dismissed';
 const priceSheetConflicts = ['draft_changed', 'draft_confirmed', 'draft_not_found', 'agent_busy',
   'customer_not_linked', 'draft_line_not_found'];
 
-const AMBIGUOUS_SAME_NAME_MESSAGE = '存在多个同名熟客，请先在门店抬头点「关联熟客」手动指定';
+const AMBIGUOUS_SAME_NAME_MESSAGE = '存在多个同名客户，请先在门店抬头点「关联客户」手动指定';
 
-function priceUpdates(updates?: { text: string }[]) {
-  return (updates || []).map(update => update.text).filter(Boolean);
+function priceUpdates(updates?: { text: string; priceSource: ItemInput['priceSource'] }[]) {
+  return (updates || []).map(update => update.text?.replace(/熟客价(?= ¥)/g,
+    update.priceSource === 'customer_history' ? '上次成交' : '客户价格')).filter(Boolean);
 }
 
 function keyboardHeight(detail?: { height?: number }) {
@@ -186,7 +187,9 @@ Page({
     priceDrawerFilledCount: 0,
     expandedQuestions: {} as Record<string, boolean>,
     expandedChangeTurns: {} as Record<string, boolean>,
-    expandedPictureTurns: {} as Record<string, boolean>,
+    missingPictures: {} as Record<string, { id: string; number: number }[]>,
+    reportReceipt: null as Pick<ReturnType<typeof view>, 'id' | 'roundReceipt'> | null,
+    activePreview: false, undoTurnId: '',
     expandedReceiptTurns: {} as Record<string, boolean>,
     pendingQuestions: [] as (QuestionView & { turnId: string; canAnswer: boolean })[],
     sheetPreview: null as SheetPreview | null,
@@ -239,6 +242,7 @@ Page({
   thumbFailures: new Set<string>(),
   thumbErrorRetried: new Set<string>(),
   thumbLoading: false,
+  pictureRequest: 0,
   undoConfirming: false,
   undoConfirmSeq: 0,
 
@@ -352,6 +356,7 @@ Page({
 
   onHide() {
     this.visible = false;
+    this.pictureRequest++;
     this.timers().clearAll();
     this.clearTempNotice();
     this.resetDrawerVoice();
@@ -379,12 +384,8 @@ Page({
     this.resetUndoDelete();
     this.lineTouch = null;
     clearAgentSession();
-    clearMaterialPreviewCache();
     this.activeUploads.clear();
-    this.thumbPromises.clear();
-    this.thumbFailures.clear();
-    this.thumbErrorRetried.clear();
-    this.thumbLoading = false;
+    this.resetPictures();
     this.undoConfirming = false;
     this.undoConfirmSeq += 1;
     this.draft = null;
@@ -407,7 +408,7 @@ Page({
       catalogChoices: [], memoryCustomers: [], quickCustomers: [],
       ...this.overlays().resetImmediatePatch(),
       ...this.quickPriceResetPatch(),
-      expandedQuestions: {}, expandedChangeTurns: {}, expandedPictureTurns: {}, expandedReceiptTurns: {},
+      expandedQuestions: {}, expandedChangeTurns: {}, missingPictures: {}, reportReceipt: null, activePreview: false, undoTurnId: '', expandedReceiptTurns: {},
       pendingQuestions: [],
       inlineCustomerDrafts: {},
       drawerVoiceTarget: '', drawerVoiceLineId: '', drawerVoicePhase: '', priceFlash: {},
@@ -592,10 +593,7 @@ Page({
       this.lineTouch = null;
       this.clearTempNotice();
 
-      if (!sameTrip) {
-        this.thumbFailures.clear();
-        this.thumbErrorRetried.clear();
-      }
+      if (!sameTrip) this.resetPictures();
     }
     this.setData({ confirmed: draftConfirmed, draftsAvailable: true, polling: keepPolling,
       ...(changedMode || !sameTrip ? { flow: null, text: '', attachments: [], uploadQueue: [],
@@ -604,11 +602,11 @@ Page({
         pendingMaterial: '', voiceRetry: false, voiceCorrectionHint: '',
         ...this.overlays().resetImmediatePatch(),
         ...this.quickPriceResetPatch(),
-        expandedQuestions: {}, expandedChangeTurns: {}, expandedPictureTurns: {}, expandedReceiptTurns: {} } : {}),
+        expandedQuestions: {}, expandedChangeTurns: {}, missingPictures: {}, reportReceipt: null, activePreview: false, undoTurnId: '', expandedReceiptTurns: {} } : {}),
       ...(prefill ? { text: `${target.name}：`, focusInput: !active } : { focusInput: false }) });
     await this.loadMemory(draft, draftConfirmed, generation, token);
     if (generation !== this.generation || token !== agentSession.token) return;
-    this.render(scrollToLatest ?? (!hadDraft || !sameTrip || changedMode));
+    this.render(scrollToLatest ?? (!hadDraft || !sameTrip || changedMode || this.data.memoryFailed));
     this.syncPriceDrawerRows();
     this.setData({ polling: !!active, refreshFailed: false, error: '' });
     this.schedule();
@@ -626,8 +624,9 @@ Page({
       if (generation !== this.generation || token !== agentSession.token || !this.draft || this.draft.id !== draft.id) return;
       this.memory = memory;
       this.setData({ memoryFailed: false });
-    } catch {
-      if (generation !== this.generation || token !== agentSession.token) return;
+    } catch (error) {
+      if (generation !== this.generation || token !== agentSession.token || this.draft?.id !== draft.id) return;
+      if (isSessionError(error)) throw error;
       this.setData({ memoryFailed: true });
     }
   },
@@ -652,7 +651,7 @@ Page({
             ? resolution.candidates.map(candidate => ({ id: candidate.customerId, name: candidate.canonicalName })) : [],
         hint: resolution.status === 'resolved' ? '是不是这家？'
           : resolution.status === 'ambiguous' ? '有几家同名，请选一家'
-            : resolution.status === 'candidate_only' ? '像下面这几家' : '熟客里没有这个叫法' });
+            : resolution.status === 'candidate_only' ? '像下面这几家' : '客户档案里没有这个叫法' });
     }
     const memoryCustomers = (memory && memory.customers || []).map(({ id, name }) => ({ id, name }));
     const memoryNames = memoryCustomers.map(customer => customer.name);
@@ -707,7 +706,11 @@ Page({
     const receipt = this.data.confirmed && this.confirmedPreviewId && this.draft ? issuedReceipt(this.draft) : '';
     const receiptPending = receipt.includes('待填价');
     const receiptAt = turns.findIndex(t => t.delivery || t.checklist.some(s => s.id.startsWith('delivery-')));
-    this.setData({ flow, receipt, receiptPending, receiptAt, turns, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
+    const record = turns.find(turn => turn.id === draftInfo?.reportTurnId);
+    const reportReceipt = record?.roundReceipt ? { id: record.id, roundReceipt: record.roundReceipt } : null;
+    const undoTurnId = [...turns].reverse().find(turn => turn.canUndo)?.id || '';
+    const activePreview = turns.some(turn => turn.preview?.active);
+    this.setData({ flow, receipt, receiptPending, receiptAt, turns, reportReceipt, undoTurnId, activePreview, scrollTo: '', issuedCard: turns.some(turn => turn.issued),
       deliverySummary, draftSummary: draftInfo, navTitle, choices, memoryNames, priceHints, adoptableCount,
       catalogChoices, memoryCustomers, quickCustomers, pendingQuestions,
       showPriceGuide, canClearTrip: this.canClearTripNow(draftInfo) });
@@ -924,7 +927,7 @@ Page({
     apply();
   },
 
-  submit(text: string, materialIds: string[], direct?: DirectIntent): Promise<void> | undefined {
+  submit(text: string, materialIds: string[], direct?: DirectIntent, resend = false): Promise<void> | undefined {
     const draft = this.draft;
     if (!draft || !agentSession.token || this.locked() || (!text && !materialIds.length)) return;
     if (!this.data.confirmed && !materialIds.length && (direct?.intent === 'preview' || !direct && text === previewCommand)
@@ -938,12 +941,13 @@ Page({
       try {
         const { turnId } = await this.request<AgentTurnStartResponse>('/agent/turns',
           { draftId: draft.id, revision: draft.revision, text, materialIds,
-            ...(direct ? { direct } : {}), ...(!direct && this.voiceMeta ? { voiceMeta: this.voiceMeta } : {}) });
+            ...(direct ? { direct } : {}), ...(!direct && !resend && this.voiceMeta ? { voiceMeta: this.voiceMeta } : {}) });
         if (generation !== this.generation || token !== agentSession.token) return;
         this.turns = this.turns.filter(turn => turn !== local);
         if (!this.turns.some(turn => turn.id === turnId)) this.turns.push({ ...local, id: turnId });
-        if (!direct) this.voiceMeta = null;
-        this.setData({ ...(!direct ? { text: '', attachments: [], readyImages: [], voiceCorrectionHint: '' } : {}), polling: true });
+        if (!direct && !resend) this.voiceMeta = null;
+        this.setData({ ...(!direct && !resend ? { text: '', attachments: [], readyImages: [], voiceCorrectionHint: '' } : {}),
+          polling: true });
         this.render();
         this.schedule();
       } catch (error) {
@@ -1066,7 +1070,7 @@ Page({
           notices.push(`已选好店。${spoken ? `「${spoken}」` : '这个叫法'}和另一家的正式店名一样，没有记住这个叫法。`);
         }
         const updates = priceUpdates(result.priceUpdates);
-        if (updates.length) notices.push(`按熟客价更新：${updates.join('；')}`);
+        if (updates.length) notices.push(`按客户价格更新：${updates.join('；')}`);
         if (notices.length) this.setTempNotice(notices.join(' '));
       } catch (error) {
         await this.reloadAfterConflict(error, choiceConflicts);
@@ -1130,9 +1134,9 @@ Page({
     this.closeLinkPartySheet();
     const updates = priceUpdates(result.priceUpdates);
     if (updates.length) {
-      this.notify(`已关联熟客，更新 ${updates.length} 样熟客价`);
+      this.notify(`已关联客户，更新 ${updates.length} 样客户价格`);
     } else if (result.remembered !== true) {
-      this.notify('已关联熟客');
+      this.notify('已关联客户');
     }
   },
 
@@ -1363,14 +1367,14 @@ Page({
             rememberRegular: true, forgetRegular: false });
           this.closePriceEditSheet();
           await this.reload();
-          this.notify('已保存并记住熟客价');
+          this.notify('已保存并记住客户价格');
           return;
         }
         await this.request('/agent/customer-price', { draftId: draft.id, revision: sheet.openedRevision,
           draftCustomerId: sheet.draftCustomerId, lineId: sheet.lineId, unitPriceCents, rememberRegular, forgetRegular });
         this.closePriceEditSheet();
         await this.reload();
-        this.notify(restored ? '已恢复库内原价' : rememberRegular ? '已保存并记住熟客价' : '已更新单价');
+        this.notify(restored ? '已恢复库内原价' : rememberRegular ? '已保存并记住客户价格' : '已更新单价');
       } catch (error) {
         if (isSessionError(error)) throw error;
         if (createAndRemember) {
@@ -1638,7 +1642,7 @@ Page({
     this.activatePrice(nextIndex);
   },
 
-  toggleExpanded(field: 'expandedQuestions' | 'expandedChangeTurns' | 'expandedPictureTurns' | 'expandedReceiptTurns',
+  toggleExpanded(field: 'expandedQuestions' | 'expandedChangeTurns' | 'expandedReceiptTurns',
     key: string): void {
     const entries = this.data[field];
     if (key) this.setData({ [field]: { ...entries, [key]: !entries[key] } });
@@ -1652,8 +1656,13 @@ Page({
     this.toggleExpanded('expandedChangeTurns', dataText(event, 'turn'));
   },
 
-  toggleTurnPictures(event: WechatMiniprogram.TouchEvent): void {
-    this.toggleExpanded('expandedPictureTurns', dataText(event, 'turn'));
+  resendMissing(event: WechatMiniprogram.TouchEvent) {
+    const key = dataText(event, 'key');
+    const queue = this.pendingQueue();
+    if (!this.draft || this.data.confirmed || this.locked() ||
+      queue?.draftId !== this.draft.id || queue.revision !== this.draft.revision) return;
+    const task = queue.blockers.find(item => item.key === key);
+    if (task?.kind === 'image' && task.materialId) return this.submit('', [task.materialId], undefined, true);
   },
 
   toggleTurnReceipt(event: WechatMiniprogram.TouchEvent): void {
@@ -1683,7 +1692,7 @@ Page({
       !this.data.orderSheetOpen || this.data.orderSheetTab !== 'pending' ||
       this.pendingQueue()?.blockers[0]?.key !== flow.key) return;
     const task = flow.task;
-    if (task.kind === 'image' && task.materialId) return this.submit('', [task.materialId]);
+    if (task.kind === 'image' && task.materialId) return this.resendMissing(event);
     if (task.kind === 'name' || task.kind === 'duplicate') return this.saveCustomerName(task.draftCustomerId, flow.name, () => {});
   },
 
@@ -2164,12 +2173,11 @@ Page({
     }
     this.clearTempNotice();
     this.closeOrderSheet();
-    this.thumbFailures.clear();
-    this.thumbErrorRetried.clear();
+    this.resetPictures();
     this.setData({ text: '', attachments: [], uploadQueue: [], readyImages: [], uploadRows: [],
       materialThumbs: {}, pendingMaterial: '', uploadLabel: '', voiceCorrectionHint: '', error: '', notice: '',
       canClearTrip: false, focusInput: false, voicePhase: '', voiceRetry: false,
-      expandedQuestions: {}, expandedChangeTurns: {}, expandedPictureTurns: {}, expandedReceiptTurns: {} });
+      expandedQuestions: {}, expandedChangeTurns: {}, missingPictures: {}, reportReceipt: null, activePreview: false, undoTurnId: '', expandedReceiptTurns: {} });
     if (!hasServerRecord && !hadServerMaterials) {
       this.render();
       this.notify('已清除本趟记录');
@@ -2718,11 +2726,11 @@ Page({
         }
         if (failed > 0) {
           this.setData({ priceDrawerError: ambiguousMessage
-            ? `单价已保存到本单，但有 ${failed} 项熟客价未记住：${ambiguousMessage}`
-            : `单价已保存到本单，但有 ${failed} 项熟客价记住失败` });
-          this.notify(`熟客价有 ${failed} 项没记住`);
+            ? `单价已保存到本单，但有 ${failed} 项客户价格未记住：${ambiguousMessage}`
+            : `单价已保存到本单，但有 ${failed} 项客户价格记住失败` });
+          this.notify(`客户价格有 ${failed} 项没记住`);
         } else if (remembered > 0) {
-          this.notify(`已保存并记住 ${remembered} 项熟客价`, 'success');
+          this.notify(`已保存并记住 ${remembered} 项客户价格`, 'success');
         } else this.notify('已保存修改', 'success');
       } catch (error) {
         if (written || !(error instanceof WorkspaceError) || error.status >= 500) this.setData({ refreshFailed: true });
@@ -2812,7 +2820,7 @@ Page({
     if (this.data.choices.length > 0) {
       this.focusPendingTab();
       this.setData({ priceDrawerError:
-        `请先在待处理确认「${this.data.choices[0].spoken}」是已有熟客还是新建客户` });
+        `请先在待处理确认「${this.data.choices[0].spoken}」是已有客户还是新建客户` });
       return;
     }
     if (queue.blockerCount > 0) {
@@ -2970,7 +2978,8 @@ Page({
       this.card('retry');
       this.voiceMeta = null;
       this.setData({ text: turn.text, focusInput: true, voiceCorrectionHint: '',
-        attachments: turn.materialIds.map((id, index) => ({ id, name: `图片 ${index + 1}`,
+        // 已合并的图片不能随失败文字整批重发，漏图走独立入口。
+        attachments: this.data.turns.find(item => item.id === turn.id)?.partial ? [] : turn.materialIds.map((id, index) => ({ id, name: `图片 ${index + 1}`,
           thumbPath: this.data.materialThumbs[id] })) });
       this.loadThumbs();
     };
@@ -3088,12 +3097,6 @@ Page({
         turnId: event.currentTarget.dataset.turn });
       await this.reload();
     });
-  },
-
-  openWorkspace() {
-    if (this.data.busy || !agentSession.token) return;
-    this.card('workspace');
-    wx.navigateTo({ url: '/pages/workspace/index?from=agent' });
   },
 
   showPickingList() {
@@ -3277,6 +3280,36 @@ Page({
     }
   },
 
+  resetPictures() {
+    this.pictureRequest++;
+    clearMaterialPreviewCache();
+    this.thumbPromises = new Map();
+    this.thumbFailures.clear();
+    this.thumbErrorRetried.clear();
+    this.thumbLoading = false;
+  },
+
+  async previewTurnPictures(event: WechatMiniprogram.TouchEvent) {
+    const turnId = dataText(event, 'turn');
+    const retry = dataText(event, 'id');
+    const ids = this.turns.find(turn => turn.id === turnId)?.materialIds;
+    const token = agentSession.token;
+    if (!token || !ids?.length || retry && !ids.includes(retry)) return;
+    const request = ++this.pictureRequest;
+    // 原生预览一次接收整组 URL。只补本轮缺图，单张重试不重下其他失败图片。
+    const paths = await Promise.all(ids.map(id => retry && retry !== id
+      ? this.data.materialThumbs[id] : this.ensureThumb(id, true)));
+    if (request !== this.pictureRequest || token !== agentSession.token ||
+      !this.turns.some(turn => turn.id === turnId && turn.materialIds.length === ids.length &&
+        ids.every((id, i) => id === turn.materialIds[i]))) return;
+    const missing = ids.flatMap((id, i) => paths[i] ? [] : [{ id, number: i + 1 }]);
+    this.setData({ missingPictures: { ...this.data.missingPictures, [turnId]: missing } });
+    const urls = paths.filter((path): path is string => !!path);
+    const current = retry ? paths[ids.indexOf(retry)] : urls[0];
+    if (current) this.openPreview(current, urls);
+    else this.notify('原图加载失败，请重试');
+  },
+
   async ensureThumb(id: string, force = false): Promise<string | undefined> {
     const cached = id ? this.data.materialThumbs[id] : '';
     if (cached) return cached;
@@ -3286,17 +3319,18 @@ Page({
     const token = agentSession.token;
     if (!id || !token || this.thumbFailures.has(id)) return undefined;
     const generation = this.generation;
+    const downloads = this.thumbPromises;
     const task = downloadMaterialPreview(id, token).then(path => {
-      if (generation !== this.generation || token !== agentSession.token) return undefined;
+      if (downloads !== this.thumbPromises || generation !== this.generation || token !== agentSession.token) return undefined;
       this.setData({ materialThumbs: { ...this.data.materialThumbs, [id]: path },
         attachments: this.data.attachments.map(item => item.id === id && !item.thumbPath ? { ...item, thumbPath: path } : item) });
       this.render();
       return path;
     }).catch(() => {
-      if (generation === this.generation && token === agentSession.token) this.thumbFailures.add(id);
+      if (downloads === this.thumbPromises && generation === this.generation && token === agentSession.token) this.thumbFailures.add(id);
       return undefined;
     }).finally(() => {
-      this.thumbPromises.delete(id);
+      downloads.delete(id);
     });
     this.thumbPromises.set(id, task);
     return task;
@@ -3313,8 +3347,10 @@ Page({
     this.setData({ materialThumbs: thumbs,
       attachments: this.data.attachments.map(item => item.id === id ? { ...item, thumbPath: '' } : item) });
     clearMaterialPreviewCache();
-    const inflight = [...this.thumbPromises.keys()].filter(key => key !== id);
+    const downloads = this.thumbPromises;
+    const inflight = [...downloads.keys()].filter(key => key !== id);
     void this.ensureThumb(id, true).finally(() => {
+      if (downloads !== this.thumbPromises) return;
       for (const key of inflight) this.thumbFailures.delete(key);
       if (this.visible) this.loadThumbs();
     });
@@ -3336,12 +3372,14 @@ Page({
     const batch = ids.slice(0, 3);
     if (!batch.length) return;
     const generation = this.generation;
+    const downloads = this.thumbPromises;
     this.thumbLoading = true;
     void (async () => {
       for (const id of batch) {
-        if (!this.visible || generation !== this.generation || token !== agentSession.token) break;
+        if (downloads !== this.thumbPromises || !this.visible || generation !== this.generation || token !== agentSession.token) break;
         await this.ensureThumb(id);
       }
+      if (downloads !== this.thumbPromises) return;
       this.thumbLoading = false;
       if (this.visible && generation === this.generation && token === agentSession.token) this.loadThumbs();
     })();

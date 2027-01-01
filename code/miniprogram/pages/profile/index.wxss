@@ -7,9 +7,10 @@
 .account-btn { margin-top: var(--space-2); }
 
 .menu {
-  margin: 0 0 var(--space-4);
-  padding: 0;
-  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  margin-bottom: var(--space-5);
   animation: dp-fade-up var(--dur-base) var(--ease-out);
 }
 .menu-row {
@@ -17,19 +18,17 @@
   align-items: center;
   justify-content: space-between;
   width: 100%;
-  min-height: var(--row-min);
+  min-height: 144rpx;
   margin: 0;
-  padding: var(--space-2) var(--space-3);
-  background: var(--surface);
-  border-radius: 0;
+  padding: var(--space-3) var(--space-4);
   color: var(--ink);
-  font-size: 32rpx;
-  font-weight: 500;
+  font-size: 36rpx;
+  font-weight: 700;
   line-height: 1.5;
   transition: background-color var(--dur-press) var(--ease-out);
 }
 .menu-row::after { border: 0; }
-.menu-row + .menu-row { border-top: 1rpx solid var(--hairline); }
-.menu-row text { color: var(--ink-3); font-size: 40rpx; line-height: 1; }
+.menu-row text { color: var(--ink-3); font-size: 48rpx; font-weight: 500; line-height: 1; }
 .menu-row[disabled] { color: var(--ink-disabled); background: var(--surface); }
 .menu-pressed { background: var(--surface-sunken); }
+.logout { font-weight: 400; }

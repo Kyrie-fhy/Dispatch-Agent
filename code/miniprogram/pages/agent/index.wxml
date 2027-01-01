@@ -1,3 +1,11 @@
+<template name="report-steps">
+  <view wx:for="{{['核对明细', '填单价', '确认出单']}}" wx:key="*this"
+    class="report-step {{stage > index + 1 ? 'done' : stage === index + 1 ? 'current' : 'queued'}}">
+    <text class="report-number num">{{stage > index + 1 ? '✓' : index + 1}}</text>
+    <text>{{item}}</text>
+    <text class="report-status">{{stage > index + 1 ? '已完成' : stage === index + 1 ? '待进行' : '排队中'}}</text>
+  </view>
+</template>
 <template name="receipt-details"><view wx:if="{{turn.roundReceipt}}" class="delta-collapse-btn receipt-toggle" data-turn="{{turn.id}}" bindtap="toggleTurnReceipt"><text class="delta-collapse-text">分店详情（{{turn.roundReceipt.customerCount}} 家）</text><text class="delta-collapse-toggle">{{expandedReceiptTurns[turn.id] ? '收起 ▴' : '展开 ▾'}}</text></view>
 <view wx:if="{{turn.roundReceipt && expandedReceiptTurns[turn.id]}}" class="receipt-list"><view wx:for="{{turn.roundReceipt.items}}" wx:for-item="shop" wx:key="key" class="receipt-row"><view class="receipt-shop"><text class="receipt-shop-name {{shop.unnamed ? 'is-unnamed' : ''}}">{{shop.name}}</text><text wx:if="{{shop.unnamed}}" class="receipt-unnamed-badge">待补店名</text></view><text class="receipt-meta num">{{shop.metaText}}</text></view></view></template>
 <template name="issued"><view class="focus-card issued-receipt"><view class="fc">✓</view><text class="card-title">已确认出单</text><text class="muted num">{{receipt}}</text><text wx:if="{{receiptPending}}" class="receipt-fail-pill">含待填价货品，送货到店时可继续补</text><button class="card-btn-secondary ir" bindtap="showPickingList"><text class="card-title">取货单</text><text class="amount">已生成</text></button><button class="card-btn-secondary ir" bindtap="openDelivery"><text class="card-title">送货单</text><text class="amount">已生成</text></button><button class="card-btn-primary" bindtap="nextTrip" disabled="{{busy || polling}}">开始下一趟</button></view></template>
@@ -61,7 +69,7 @@ data-turn="{{turn.id}}" data-mode="complete" bindtap="applyDelivery">{{turn.deli
 data-turn="{{turn.id}}" data-mode="save" bindtap="applyDelivery">保存修改</button><button class="card-btn-secondary" disabled="{{busy}}" data-turn="{{turn.id}}" bindtap="openDelivery">进门店详情</button><button wx:if="{{turn.delivery.canComplete || turn.delivery.edits.length}}" class="card-btn-ghost" disabled="{{busy || polling}}"
 data-turn="{{turn.id}}" data-mode="cancel" bindtap="applyDelivery">取消</button></view></view><view wx:if="{{turn.canRetry}}" class="card-actions"><button class="card-btn-secondary" disabled="{{busy || polling}}" data-id="{{turn.id}}" bindtap="retry">{{turn.textOnly ? '把未处理的文字放回输入框' : '把原消息放回输入框'}}</button><text wx:if="{{turn.modelUnavailable}}" class="model-fallback-hint">助手暂时没连上，把原消息放回输入框后再试</text></view></view></view></view><template wx:if="{{receipt && receiptAt === -1}}" is="issued" data="{{receipt,receiptPending,busy,polling}}"/>
 <view wx:if="{{draftSummary && (draftSummary.queue.primary || turns.length)}}" class="delta-card report-card">
-  <view wx:if="{{draftSummary.queue.primary && !activePreview}}" class="battle-report">
+  <view wx:if="{{draftSummary.queue.primary}}" class="battle-report">
     <text class="report-heading">{{draftSummary.partial ? '部分已入单' : '本趟订单'}}</text>
     <text wx:if="{{draftSummary.failureHint}}" class="muted">{{draftSummary.failureHint}}</text>
     <view wx:if="{{draftSummary.queue.failedImageCount > 0}}" class="missing-orders">
@@ -72,7 +80,8 @@ data-turn="{{turn.id}}" data-mode="cancel" bindtap="applyDelivery">取消</butto
         <button wx:else class="btn-ghost" disabled="{{busy || polling}}" data-key="{{item.key}}" bindtap="reviewPending">已核对并补录</button>
       </view>
     </view>
-    <button class="card-btn-primary" disabled="{{busy || polling || refreshFailed}}" data-draft-id="{{draftSummary.queue.draftId}}"
+    <template is="report-steps" data="{{stage: confirmed ? 4 : draftSummary.queue.primary.stage}}"/>
+    <button wx:if="{{!activePreview && !confirmed}}" class="card-btn-primary" disabled="{{busy || polling || refreshFailed}}" data-draft-id="{{draftSummary.queue.draftId}}"
       data-revision="{{draftSummary.queue.revision}}" data-action="{{draftSummary.queue.primary.action}}"
       bindtap="openOrderSheet">{{draftSummary.queue.primary.label}}</button>
   </view>

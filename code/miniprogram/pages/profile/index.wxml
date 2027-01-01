@@ -40,11 +40,11 @@ bindinput="onActivationInput" bindconfirm="submitActivation" />
 <text class="retry-text">上次退出未完成，重试不影响当前登录</text>
 <button class="btn-ghost retry-inline-btn" bindtap="retryLogout" disabled="{{busy}}">重试退出</button>
 </view>
-<view class="card menu">
-  <button class="menu-row" hover-class="menu-pressed" disabled="{{busy}}" bindtap="openCustomers">客户档案<text aria-hidden="true">›</text></button>
-  <button class="menu-row" hover-class="menu-pressed" disabled="{{busy}}" bindtap="openCatalog">货品库<text aria-hidden="true">›</text></button>
-  <button class="menu-row" hover-class="menu-pressed" disabled="{{busy}}" bindtap="openHistory">历史订单<text aria-hidden="true">›</text></button>
+<view class="menu">
+  <button class="card menu-row" hover-class="menu-pressed" disabled="{{busy}}" bindtap="openCustomers">客户档案<text aria-hidden="true">›</text></button>
+  <button class="card menu-row" hover-class="menu-pressed" disabled="{{busy}}" bindtap="openCatalog">货品库<text aria-hidden="true">›</text></button>
+  <button class="card menu-row" hover-class="menu-pressed" disabled="{{busy}}" bindtap="openHistory">历史订单<text aria-hidden="true">›</text></button>
 </view>
-<button class="btn-danger-ghost" bindtap="logout" disabled="{{busy}}">退出登录</button>
+<button class="btn-danger-ghost logout" bindtap="logout" disabled="{{busy}}">退出登录</button>
 </block>
 </view>

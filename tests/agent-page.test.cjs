@@ -1539,9 +1539,15 @@ test('我的每次显示只校验工作区，成功态保留三行菜单和退�
   assert.equal(profile.data.aliases, undefined);
   assert.equal(profile.data.catalogSummary, undefined);
   if (fs.existsSync(wcc)) {
-    const tree = compilePageTemplate('profile')(profile.data);
+    const render = compilePageTemplate('profile');
+    const tree = render(profile.data);
     assert.equal(tree.text.replace(/\s/g, ''), '客户档案›货品库›历史订单›退出登录');
     for (const action of ['openCustomers', 'openCatalog', 'openHistory', 'logout']) assert.equal(tree.count(action), 1);
+    const entries = tree.attr('class', 'card menu-row');
+    assert.deepEqual(entries.map(n => n.attr.bindtap), ['openCustomers', 'openCatalog', 'openHistory']);
+    assert.ok(entries.every(n => n.tag === 'wx-button' && !n.attr.disabled));
+    const busy = render({ ...profile.data, busy: true });
+    assert.equal(busy.attr('class', 'card menu-row').filter(n => n.attr.disabled).length, 3);
   }
 });
 
@@ -3030,8 +3036,15 @@ test('我的使用分组按钮、标准触控高度和异常重试', () => {
   }
   assert.equal(emoji.test(wxml) || emoji.test(wxss), false, '我的页零 Emoji');
   const app = read('app.wxss');
-  assert.match(wxssRule(wxss, '.menu-row'), /min-height: var\(--row-min\)/);
-  assert.match(wxssRule(wxss, '.menu-row + .menu-row'), /border-top: 1rpx solid var\(--hairline\)/);
+  const row = wxssRule(wxss, '.menu-row');
+  assert.match(row, /min-height: 144rpx/);
+  assert.match(row, /width: 100%/);
+  assert.match(row, /font-size: 36rpx/);
+  assert.match(row, /font-weight: 700/);
+  assert.match(wxssRule(wxss, '.menu-row text'), /font-size: 48rpx/);
+  assert.match(wxssRule(wxss, '.menu'), /gap: var\(--space-3\)/);
+  assert.match(wxssRule(wxss, '.menu'), /margin-bottom: var\(--space-5\)/);
+  assert.match(wxssRule(wxss, '.logout'), /font-weight: 400/);
   assert.match(wxssRule(wxss, '.menu-pressed'), /background: var\(--surface-sunken\)/);
   assert.match(wxssRule(app, '.retry-banner'), /background: var\(--danger-weak\)/);
   for (const selector of ['.retry-inline-btn', '.alias-btn']) {
@@ -11447,7 +11460,10 @@ test('focus stage 2: report, flow progress, measure controls and recount copy fo
   const battle = wxml.slice(wxml.indexOf('class="battle-report"'), wxml.indexOf('id="latest"'));
   assert.ok(battle.includes('draftSummary.queue.primary.label'));
   assert.ok(battle.includes('draftSummary.queue.failedImageCount > 0'));
-  assert.doesNotMatch(battle, /stageText|battle-meta|reportTitle|reportAmount|排队中|已完成|整理过程明细|点看原图/);
+  assert.doesNotMatch(battle, /stageText|battle-meta|reportTitle|reportAmount|整理过程明细|点看原图/);
+  assert.match(battle, /report-heading[\s\S]*is="report-steps"[\s\S]*card-btn-primary[\s\S]*delta-foot/);
+  assert.match(wxssRule(wxss, '.report-step'), /white-space:\s*nowrap/);
+  assert.match(wxssRule(wxss, '.report-step.current'), /background:\s*var\(--primary-weak\)/);
   assert.ok(wxml.indexOf('class="flow-progress"') < wxml.indexOf('class="order-sheet-body drawer-body"'), '进度条在队列滚动区外');
   assert.ok(wxml.includes('data-delta="-1"') && wxml.includes('data-delta="1"') && wxml.includes('data-field="quantity"'));
   assert.ok(wxml.includes('wx:if="{{batch>=2}}"') && wxml.includes('data-batch="1"'));
@@ -12685,7 +12701,21 @@ test('战报只重发仍被阻断的一张图，保留待发消息，混合失�
   assert.equal(page.data.draftSummary.queue.failedImageCount, 1);
 });
 
-test('WCC 战报只有当前动作，纯回执、无回合、齐价、预览和失败仍能进入订单本', { skip: !fs.existsSync(wcc) }, async t => {
+function assertReportSteps(tree, stage) {
+  const rows = tree.nodes.filter(node => node.attr?.class?.startsWith('report-step '));
+  assert.equal(rows.length, 3);
+  const names = ['核对明细', '填单价', '确认出单'];
+  for (const [index, row] of rows.entries()) {
+    const n = index + 1;
+    const state = n < stage ? 'done' : n === stage ? 'current' : 'queued';
+    assert.equal(row.attr.class, 'report-step ' + state);
+    assert.deepEqual(Array.from(row.children, child => child.children.join('')),
+      [n < stage ? '✓' : String(n), names[index], n < stage ? '已完成' : n === stage ? '待进行' : '排队中']);
+    assert.ok([row, ...row.children].every(node => !node.attr.bindtap && !node.attr.catchtap));
+  }
+}
+
+test('WCC 战报三步只显示短名称和状态，纯回执、无回合、齐价、预览和失败仍能进入订单本', { skip: !fs.existsSync(wcc) }, async t => {
   const render = compileAgentTemplate();
   const draft = order();
   const { page, event, setTurns, card } = setup(t, draft);
@@ -12703,7 +12733,8 @@ test('WCC 战报只有当前动作，纯回执、无回合、齐价、预览和�
     await page.reload();
     const tree = render(page.data);
     assert.equal(tree.attr('class', 'trip-pill-wrap').length, 0);
-    assert.doesNotMatch(tree.text, /已读|排队中|整理过程|点看原图|应急表单|已完成|分店详情/);
+    assertReportSteps(tree, 3);
+    assert.doesNotMatch(tree.text, /已读|整理过程|点看原图|应急表单|分店详情|处理后重算|再统一填单价/);
     assert.equal(tree.attr('data-tab', 'all').filter(n => n.attr.bindtap === 'openOrderSheet').length, 1);
     assert.match(tree.text, /本趟订单本 ›/);
     assert.equal(tree.count('undo'), 0, '无可撤回改动不能伪造撤回');
@@ -12732,12 +12763,59 @@ test('WCC 战报只有当前动作，纯回执、无回合、齐价、预览和�
   draft.customers[0].customer = '';
   draft.customers[0].items[0].price = null;
   await page.reload();
-  assert.match(render(page.data).text, /补店名/);
-  assert.doesNotMatch(render(page.data).text, /填单价|预览出单/);
+  const first = render(page.data);
+  assertReportSteps(first, 1);
+  assert.match(first.text, /补店名/);
+  assert.doesNotMatch(first.text, /填单价（|预览出单|待填店名|核对数量与单位/);
+  assert.deepEqual(first.attr('data-action').map(n => n.attr['data-action']), ['openPending']);
   draft.customers[0].customer = '老王';
   await page.reload();
-  assert.match(render(page.data).text, /填单价（1 样）/);
-  assert.doesNotMatch(render(page.data).text, /补店名|预览出单/);
+  const second = render(page.data);
+  assertReportSteps(second, 2);
+  assert.match(second.text, /填单价（1 样）/);
+  assert.doesNotMatch(second.text, /补店名|预览出单/);
+  assert.deepEqual(second.attr('data-action').map(n => n.attr['data-action']), ['openPrices']);
+});
+
+test('WCC 漏图优先于齐价和旧预览，确认后退出战报，空单不挂流程', { skip: !fs.existsSync(wcc) }, async t => {
+  const render = compileAgentTemplate();
+  const draft = order();
+  const { page, setDraft, setConfirmed, setTurns, event, card, requests } = setup(t, draft);
+  const photo = { id: 'photos', text: '', materialIds: ['ok', 'missing'], status: 'completed', revision: 0,
+    events: [event('step', { id: 'image-0', state: 'done' }), event('step', { id: 'image-1', state: 'failed' }),
+      event('change', { lines: ['新增 1 行'] }), event('step', { id: 'merge', state: 'needs_input' }),
+      event('end', { status: 'completed', revision: 1 })] };
+  const preview = { id: 'preview', text: '预览', materialIds: [], status: 'completed', revision: 1,
+    events: [event('preview', { preview: card }), event('end', { status: 'completed', revision: 1 })] };
+  setTurns([photo, preview]);
+  await page.login();
+  const blocked = render(page.data);
+  assertReportSteps(blocked, 1);
+  assert.equal(blocked.count('resendMissing'), 1);
+  assert.equal(blocked.count('previewTurnPictures'), 1);
+  assert.match(blocked.text, /1 张未识别/);
+  assert.equal(blocked.count('confirm'), 0);
+  assert.deepEqual(blocked.attr('data-action').map(n => n.attr['data-action']), ['openPending']);
+  await page.openOrderSheet(tap({ draftId: draft.id, revision: draft.revision, action: 'previewInSheet' }));
+  await page.confirm(tap({ id: card.previewId }));
+  assert.ok(!requests.some(r => r.path === '/trips/confirm' || r.path === '/trips/preview'));
+  const completed = render({ ...page.data, confirmed: true });
+  assertReportSteps(completed, 4);
+  assert.equal(completed.attr('data-action').length, 0);
+  setTurns([preview]);
+  setConfirmed(true, card.previewId);
+  await page.reload();
+  const issued = render(page.data);
+  assert.match(issued.text, /已确认出单/);
+  assert.doesNotMatch(issued.text, /待进行|排队中/);
+  assert.equal(issued.attr('class', 'battle-report').length, 0);
+  setConfirmed(false);
+  setDraft(emptyTrip(() => 'empty'));
+  setTurns([]);
+  await page.reload();
+  const empty = render(page.data);
+  assert.match(empty.text, /直接传截图，剩下交给我/);
+  assert.equal(empty.attr('class', 'report-status').length, 0);
 });
 
 test('WCC 记忆失败后有单和残余候选均保留对话区重试，恢复后移除错误条', { skip: !fs.existsSync(wcc) }, async t => {

@@ -27,13 +27,17 @@ bindinput="onActivationInput" bindconfirm="submitActivation" />
 <view class="account-title">我的账号</view>
 <view class="hint">微信登录后同步本账号的本趟订单、正式送货单与客户档案。</view>
 <button wx:if="{{!revokeFailed}}" class="btn-primary" bindtap="login" disabled="{{busy}}">微信登录</button>
-<button wx:else class="btn-danger-ghost account-btn" bindtap="logout" disabled="{{busy}}">重试退出</button>
+<button wx:else class="btn-danger-ghost account-btn" bindtap="retryLogout" disabled="{{busy}}">重试退出</button>
 </view>
 </block>
 <block wx:else>
 <view wx:if="{{error}}" class="retry-banner error-row">
 <text class="retry-text">{{error}}</text>
 <button class="btn-ghost retry-inline-btn" bindtap="retryLoad" disabled="{{busy}}">重试</button>
+</view>
+<view wx:if="{{revokeFailed}}" class="retry-banner error-row">
+<text class="retry-text">上次退出未完成，重试不影响当前登录</text>
+<button class="btn-ghost retry-inline-btn" bindtap="retryLogout" disabled="{{busy}}">重试退出</button>
 </view>
 <view class="card menu">
   <button class="menu-row" hover-class="menu-pressed" disabled="{{busy}}" bindtap="openCustomers">客户档案<text aria-hidden="true">›</text></button>

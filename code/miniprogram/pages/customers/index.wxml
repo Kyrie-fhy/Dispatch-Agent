@@ -34,13 +34,17 @@ cursor-spacing="28" confirm-type="search" bindinput="onSearchInput" disabled="{{
 <text class="retry-text">{{listError}}</text>
 <button class="btn-ghost retry-inline-btn" bindtap="retryLoad" disabled="{{busy}}">重试</button>
 </view>
+<view wx:if="{{aliasError}}" class="retry-banner error-row">
+<text class="retry-text">{{aliasError}}{{customers.length ? '，仍可按店名搜索' : ''}}</text>
+<button class="btn-ghost retry-inline-btn" bindtap="retryAliases" disabled="{{busy}}">重试</button>
+</view>
 <view wx:if="{{detailError && failedDetailId}}" class="retry-banner error-row">
 <text class="retry-text">客户详情读取失败，{{detailError}}</text>
 <button class="btn-ghost retry-inline-btn" bindtap="retryDetail" disabled="{{busy}}">重试</button>
 </view>
 <view wx:if="{{customersLoaded && !customers.length && !listError}}" class="card">
 <view class="empty-title">还没有客户档案</view>
-<view class="hint">建档后可以记住微信群名与叫法，下次报单直接带出客户价格。</view>
+<view class="hint">建档后可记住群名和叫法，报单时带出客户价格。</view>
 <button class="btn-primary" bindtap="openCreate" disabled="{{busy}}">+ 新建第一位客户</button>
 </view>
 <view wx:elif="{{customersLoaded && customers.length && !filteredCustomers.length && !listError}}" class="empty-note">
@@ -119,7 +123,7 @@ maxlength="40" cursor-spacing="28" bindinput="inputNewAlias" disabled="{{busy}}"
 </view>
 <button class="btn-secondary inline-btn" bindtap="addAlias" disabled="{{busy}}">添加叫法</button>
 </view>
-<text wx:if="{{aliasError}}" class="field-error">{{aliasError}}</text>
+<text wx:if="{{aliasInputError}}" class="field-error">{{aliasInputError}}</text>
 </view>
 <view class="card section">
 <view class="section-head">

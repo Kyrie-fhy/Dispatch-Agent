@@ -1,3 +1,4 @@
+import { resetAssistant } from '../agent/session';
 import type { WechatSessionResponse } from '../../core/api-types';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import { revokeSession, wechatCode, WorkspaceError, workspaceRequest } from '../../services/workspace';
@@ -16,7 +17,7 @@ Page({
   navigating: false,
   session: '',
   generation: 0,
-  retiredToken: '',
+  pendingRevocations: [] as string[],
 
   onShow(): Promise<void> | undefined {
     this.navigating = false;
@@ -35,7 +36,7 @@ Page({
     this.generation += 1;
     this.session = '';
     this.setData({ signedIn: false, busy: false, error, authGate: '', activationCode: '', disabledMessage: '',
-      revokeFailed: !!this.retiredToken });
+      revokeFailed: this.pendingRevocations.length > 0 });
   },
 
   async run(action: () => Promise<void>) {
@@ -43,7 +44,7 @@ Page({
     const generation = this.generation;
     this.setData({ busy: true, error: '' });
     try { await action(); }
-    catch (error) { if (generation === this.generation) this.showError(error); }
+    catch (error) { if (generation === this.generation && this.session === agentSession.token) this.showError(error); }
     finally { if (generation === this.generation) this.setData({ busy: false }); }
   },
 
@@ -51,12 +52,14 @@ Page({
     if (error instanceof WorkspaceError && error.status === 403 && error.code === 'account_disabled') {
       const disabledMessage = error.message || '当前账号已暂停使用，请联系管理员';
       clearAgentSession(disabledMessage);
+      resetAssistant();
       this.clear();
       this.setData({ authGate: 'disabled', disabledMessage });
       return;
     }
     if (error instanceof WorkspaceError && error.status === 401) {
       clearAgentSession();
+      resetAssistant();
       this.clear('登录已失效，请重新登录。');
       return;
     }
@@ -75,38 +78,8 @@ Page({
     catch (error) { if (token === agentSession.token) throw error; }
   },
 
-  login(): Promise<void> | undefined {
-    if (agentSession.token || this.retiredToken) return;
-    return this.run(async () => {
-      const generation = this.generation;
-      const code = await wechatCode();
-      let result: WechatSessionResponse;
-      try {
-        result = await workspaceRequest('POST', '/session/wechat', '', { code });
-      } catch (error) {
-        if (error instanceof WorkspaceError && error.status === 403 && error.code === 'activation_required') {
-          this.setData({ authGate: 'activation', activationCode: '', disabledMessage: '', error: '' });
-          return;
-        }
-        if (error instanceof WorkspaceError && error.status === 403 && error.code === 'account_disabled') {
-          const disabledMessage = error.message || '当前账号已暂停使用，请联系管理员';
-          clearAgentSession(disabledMessage);
-          this.clear();
-          this.setData({ authGate: 'disabled', disabledMessage });
-          return;
-        }
-        throw error;
-      }
-      const { token } = result;
-      if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('服务未返回有效的登录凭证，请重试');
-      if (generation !== this.generation) { void revokeSession(token).catch(() => {}); return; }
-      this.session = token;
-      agentSession.token = token;
-      agentSession.remarkName = result.remarkName ?? '';
-      agentSession.disabledMessage = '';
-      this.setData({ signedIn: true, authGate: '', activationCode: '', disabledMessage: '', error: '' });
-      await this.reload();
-    });
+  login() {
+    return this.authenticate(false);
   },
 
   onActivationInput(event: WechatMiniprogram.Input) {
@@ -118,10 +91,14 @@ Page({
     this.setData({ activationCode: '', error: '' });
   },
 
-  submitActivation(): Promise<void> | undefined {
-    if (agentSession.token || this.retiredToken) return;
+  submitActivation() {
+    return this.authenticate(true);
+  },
+
+  authenticate(activate: boolean) {
+    if (agentSession.token || this.pendingRevocations.length) return;
     const activationCode = this.data.activationCode.trim();
-    if (!activationCode) {
+    if (activate && !activationCode) {
       this.setData({ error: '请输入开通码' });
       return;
     }
@@ -129,13 +106,16 @@ Page({
       const generation = this.generation;
       // 微信登录 code 一次性有效，提交开通码前必须重新取得新凭证。
       const code = await wechatCode();
+      if (generation !== this.generation || agentSession.token) return;
       let result: WechatSessionResponse;
       try {
         result = await workspaceRequest('POST', '/session/wechat', '',
-          { code, activationCode });
+          activate ? { code, activationCode } : { code });
       } catch (error) {
+        if (generation !== this.generation || agentSession.token) return;
         if (error instanceof WorkspaceError && error.status === 403 && error.code === 'activation_required') {
-          this.setData({ authGate: 'activation', error: error.message || '请输入管理员提供的开通码完成开通' });
+          this.setData({ authGate: 'activation', disabledMessage: '', activationCode: activate ? activationCode : '',
+            error: activate ? error.message || '请输入管理员提供的开通码完成开通' : '' });
           return;
         }
         if (error instanceof WorkspaceError && error.status === 403 &&
@@ -146,6 +126,7 @@ Page({
         if (error instanceof WorkspaceError && error.status === 403 && error.code === 'account_disabled') {
           const disabledMessage = error.message || '当前账号已暂停使用，请联系管理员';
           clearAgentSession(disabledMessage);
+          resetAssistant();
           this.clear();
           this.setData({ authGate: 'disabled', disabledMessage });
           return;
@@ -154,7 +135,11 @@ Page({
       }
       const { token } = result;
       if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw new Error('服务未返回有效的登录凭证，请重试');
-      if (generation !== this.generation) { void revokeSession(token).catch(() => {}); return; }
+      if (generation !== this.generation || agentSession.token) {
+        if (token !== agentSession.token) void revokeSession(token).catch(() => {});
+        return;
+      }
+      resetAssistant();
       this.session = token;
       agentSession.token = token;
       agentSession.remarkName = result.remarkName ?? '';
@@ -171,33 +156,48 @@ Page({
 
   logout(): Promise<void> | undefined {
     if (this.data.busy) return;
-    if (this.data.signedIn && !this.data.revokeFailed && typeof wx.showModal === 'function') {
-      const token = agentSession.token;
-      const name = agentSession.remarkName.trim();
-      wx.showModal({
-        title: '退出登录',
-        content: name ? `确定退出当前账号（${name}）吗？` : '确定退出当前账号吗？',
-        confirmText: '确认退出',
-        success: ({ confirm }) => { if (confirm && token === agentSession.token) void this.performLogout(); },
-        fail: () => this.setData({ error: '确认框打开失败，请重试。' }),
-      });
-      return;
-    }
-    return this.performLogout();
+    const token = agentSession.token;
+    if (!token) return this.retryLogout();
+    if (!this.data.signedIn || token !== this.session) return;
+    const generation = this.generation;
+    const current = () => generation === this.generation && token === agentSession.token && !this.data.busy;
+    const name = agentSession.remarkName.trim();
+    const fail = () => { if (current()) this.setData({ error: '确认框打开失败，请重试。' }); };
+    if (typeof wx.showModal !== 'function') { fail(); return; }
+    wx.showModal({
+      title: '退出登录',
+      content: name ? `确定退出当前账号（${name}）吗？` : '确定退出当前账号吗？',
+      confirmText: '确认退出',
+      success: ({ confirm }) => {
+        if (!confirm || !current()) return;
+        clearAgentSession();
+        resetAssistant();
+        this.clear();
+        void this.revoke(token);
+      },
+      fail,
+    });
   },
 
-  performLogout(): Promise<void> | undefined {
-    if (this.data.busy) return;
-    this.retiredToken = agentSession.token || this.retiredToken;
-    clearAgentSession();
-    this.clear();
+  retryLogout() {
+    const token = this.pendingRevocations[0];
+    if (token && token !== agentSession.token && !this.data.busy) return this.revoke(token);
+  },
+
+  revoke(token: string) {
+    const generation = this.generation;
+    if (!this.pendingRevocations.includes(token)) this.pendingRevocations.push(token);
     return this.run(async () => {
-      const generation = this.generation;
-      try { await revokeSession(this.retiredToken); }
-      catch { throw new Error('本机已退出登录，但服务端会话撤销失败，请点击「重试退出」再试一次。'); }
-      if (generation !== this.generation) return;
-      this.retiredToken = '';
-      this.setData({ revokeFailed: false });
+      try {
+        await revokeSession(token);
+        this.pendingRevocations = this.pendingRevocations.filter(item => item !== token);
+      } catch {
+        if (generation !== this.generation || this.session !== agentSession.token) return;
+        if (this.session) wx.showToast?.({ title: '上次退出仍未完成，请重试', icon: 'none' });
+        else throw new Error('服务端会话撤销失败，请点击「重试退出」再试一次。');
+      } finally {
+        this.setData({ revokeFailed: this.pendingRevocations.length > 0 });
+      }
     });
   },
 

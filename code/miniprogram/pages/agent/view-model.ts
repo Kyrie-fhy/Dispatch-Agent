@@ -1,3 +1,4 @@
+import { retryState } from './retry';
 import type { AgentEvent, AgentTurn, DeliveryCardState, DeliveryProgress, DeliveryProposal, PlanStep, Question,
   RoundReceiptSummary, StepState } from '../../core/agent';
 import type { AgentMemoryResponse, CatalogCandidateItem, CatalogPriceItem } from '../../core/api-types';
@@ -285,8 +286,8 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
   }
   const blocked = !!preview && !skipped && latestPreview && !confirmed && (!queue || !!queue.blockerCount);
   if (blocked) summaryText = '还有待处理事项，请先核对再出单';
-  const partial = turn.status === 'failed' && !!end && end.revision > turn.revision &&
-    ['done', 'needs_input'].includes(progress.get('merge')?.state || '');
+  const { partial, canRetry, textOnly, hint } = retryState(turn);
+  if (hint) summaryText = hint;
   const roundReceipt = !undone && turn.status !== 'running' ? roundReceiptView(end?.roundReceipt) : null;
   const materialIds = Array.isArray(turn.materialIds) ? turn.materialIds : [];
   const pictureItems: PictureView[] = materialIds.map((id, index) =>
@@ -298,7 +299,7 @@ export function view(turn: AgentTurn, revision: number, confirmed: boolean, last
     reply: changes.length && isGenericUpdateReply(reply) ? '' : reply,
     elapsed: end?.elapsedMs === undefined ? '' : `用时 ${Math.max(1, Math.round(end.elapsedMs / 1000))} 秒`,
     canAnswer, showNameCard,
-    canRetry: last && (turn.status === 'failed' || turn.status === 'interrupted'),
+    canRetry: last && canRetry, textOnly,
     canUndo,
     preview: preview ? { ...agentTripView(preview), id: preview.previewId,
       totalLabel: previewTotals(preview.customers, preview.totalCents).totalLabel,
@@ -333,8 +334,7 @@ function latestRecord(turns: readonly AgentTurn[], revision: number) {
     if (events.some(e => e.kind === 'undo' || e.kind === 'preview' ||
       e.kind === 'delivery_proposal' || e.kind === 'delivery_applied')) return false;
     const end = events.find(e => e.kind === 'end')?.payload;
-    if (turn.status !== 'completed' && !(turn.status === 'failed' && end && end.revision > turn.revision &&
-      events.some(e => e.kind === 'step' && e.payload.id === 'merge' && ['done', 'needs_input'].includes(e.payload.state)))) return false;
+    if (turn.status !== 'completed' && !retryState(turn).partial) return false;
     return end && Number.isSafeInteger(end.revision) && end.revision <= revision && (roundReceiptView(end.roundReceipt) ||
       events.some(e => e.kind === 'change' && Array.isArray(e.payload.lines) && e.payload.lines.length));
   });
@@ -486,7 +486,8 @@ export function draftSummary(draft: TripDraft, turns: readonly AgentTurn[], memo
     unnamedCount: unnamedCustomers.length, pendingCount, discontinuedCount, knownTotalCents, knownTotalLabel, hasKnownAmount,
     hasTodo, todoText: stageText,
     alertText, unnamedCustomers, unnamedLineCounts, pendingConflicts: queue.conflicts,
-    reportTurnId: reportId, reportAmount, stageText, missingOrders, partial: record?.status === 'failed',
+    reportTurnId: reportId, reportAmount, stageText, missingOrders, partial: !!record && record.status !== 'completed',
+    failureHint: record ? retryState(record).hint : '',
     currentItem: pendingItems.find(i => i.key === queue.blockers[0]?.key) || null,
     pendingItems, pendingTabCount, hasMeasure, hasMissingUnit,
     label: `当前整单 · ${customerCount} 家 ${lineCount} 样` };

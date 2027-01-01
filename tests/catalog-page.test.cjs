@@ -389,7 +389,11 @@ test('catalog page handles 409 revision conflict, 403 account_disabled, and keep
 });
 
 test('agent order sheet marks external items in-place without navigating and distinguishes customer_price vs manual_price', async t => {
-  const { navigation, toasts } = setupEnv(t, req => req.ok({}));
+  const { navigation, toasts } = setupEnv(t, req => {
+    if (req.path === '/agent/conversation') req.ok({ draft, turns: [], draftConfirmed: false });
+    else if (req.path === '/agent/memory') req.ok({ draftId: draft.id, revision: draft.revision, customers: [], mentions: [], prices: [] });
+    else assert.fail('意外请求 ' + req.path);
+  });
   const agent = loadPage('agent');
   let idSeq = 0;
   const draft = emptyTrip(() => `id-${++idSeq}`);
@@ -410,7 +414,9 @@ test('agent order sheet marks external items in-place without navigating and dis
       quantity: '2', unit: '袋', price: null, catalogVariantId: null,
     },
   ];
-  agent.draft = draft;
+  await agent.onShow();
+  t.after(() => agent.onHide());
+  assert.equal(agent.draft.id, draft.id);
 
   // 库外新货打开改单价弹层：默认勾选记住熟客价 -> 标记后记录为 customer_price 且不跳转、不关弹层
   agent.openPriceEditSheet(tap({ line: 'ext-line' }));

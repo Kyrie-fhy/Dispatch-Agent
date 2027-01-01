@@ -1,25 +1,15 @@
 import type {
-  AliasListItem, CustomerAliasItem, CustomerSummary,
+  AliasListItem, CustomerAliasItem, CustomerRef,
 } from '../../core/api-types';
 import { normalizeMemoryText, type CustomerAlias } from '../../core/memory';
 import { agentSession, clearAgentSession } from '../../services/agent-session';
 import { newId } from '../../services/ids';
 import { WorkspaceError, workspaceRequest } from '../../services/workspace';
 import { errorMessage } from '../order-view';
-import { priceData, priceEditor, priceRow, historyRow, shortDate } from './prices';
-
-type CustomerRow = CustomerSummary & { matchedAlias?: string; meta: string; deliveredText: string };
+import { priceData, priceEditor, priceRow, historyRow } from './prices';
 
 function authError(error: unknown) {
   return error instanceof WorkspaceError && (error.status === 401 || error.status === 403 && error.code === 'account_disabled');
-}
-
-function customerRow(customer: CustomerSummary): CustomerRow {
-  return {
-    ...customer,
-    meta: `已记 ${customer.aliasCount} 条叫法 · ${customer.regularPriceCount} 项商品价格`,
-    deliveredText: customer.lastDeliveredAt ? `${shortDate(customer.lastDeliveredAt)} 送过` : '',
-  };
 }
 
 function initialData() {
@@ -29,8 +19,8 @@ function initialData() {
     error: '',
     authGate: '' as '' | 'disabled',
     disabledMessage: '',
-    customers: [] as CustomerRow[],
-    filteredCustomers: [] as CustomerRow[],
+    customers: [] as CustomerRef[],
+    filteredCustomers: [] as CustomerRef[],
     search: '',
     customersLoaded: false,
     listError: '', aliasError: '',
@@ -38,7 +28,7 @@ function initialData() {
     createName: '',
     createAliases: '',
     createError: '',
-    selectedCustomer: null as { id: string; name: string } | null,
+    selectedCustomer: null as CustomerRef | null,
     detailAliases: [] as CustomerAliasItem[],
     ...priceData,
     detailLoaded: false,
@@ -115,18 +105,14 @@ Page({
     this.setData({ error: errorMessage(error) });
   },
 
-  applyFilter(customers: CustomerRow[], search: string): CustomerRow[] {
+  applyFilter(customers: CustomerRef[], search: string): CustomerRef[] {
     const term = normalizeMemoryText(search);
     if (!term) return customers;
-    const matches = new Map<string, string>();
+    const matches = new Set<string>();
     for (const { customerId, alias } of this.aliases) {
-      if (!matches.has(customerId) && normalizeMemoryText(alias).includes(term)) matches.set(customerId, alias);
+      if (normalizeMemoryText(alias).includes(term)) matches.add(customerId);
     }
-    return customers.flatMap(customer => {
-      const matchedAlias = matches.get(customer.id);
-      if (matchedAlias) return [{ ...customer, matchedAlias }];
-      return normalizeMemoryText(customer.name).includes(term) ? [customer] : [];
-    });
+    return customers.filter(({ id, name }) => matches.has(id) || normalizeMemoryText(name).includes(term));
   },
 
   async loadList(only?: 'customers' | 'aliases'): Promise<void> {
@@ -141,7 +127,7 @@ Page({
       if (result && 'error' in result && authError(result.error)) throw result.error;
     }
     if (aliases && 'aliases' in aliases) this.aliases = aliases.aliases;
-    const customers = list && 'customers' in list ? list.customers.map(customerRow) : this.data.customers;
+    const customers = list && 'customers' in list ? list.customers.map(({ id, name }) => ({ id, name })) : this.data.customers;
     this.setData({ customers, filteredCustomers: this.applyFilter(customers, this.data.search),
       customersLoaded: this.data.customersLoaded || !!list && 'customers' in list,
       listError: !list ? this.data.listError : 'error' in list ? errorMessage(list.error) : '',
@@ -276,8 +262,7 @@ Page({
     this.generation++;
     this.searchRun++;
     this.setData({ selectedCustomer: null, detailLoaded: false, failedDetailId: '', detailError: '', newAlias: '', aliasInputError: '',
-      detailAliases: [], detailPrices: [], detailHistory: [], priceModalOpen: false, priceError: '',
-      priceValueFocus: false });
+      detailAliases: [], ...priceData });
   },
 
   goAssistant(): void {
@@ -408,7 +393,7 @@ Page({
       try {
         await action();
         if (!current()) return;
-        if (editing) this.setData({ priceModalOpen: false, priceError: '', priceValueFocus: false });
+        if (editing) this.resetPriceEditor();
         await this.refreshCustomer(current, title);
       } catch (error) {
         if (!current()) return;

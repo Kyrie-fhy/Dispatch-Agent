@@ -17,7 +17,7 @@ type CatalogRow = CatalogVariant & { label: string; metaLabel: string; priceLabe
 type SelectedVariant = { variantId: string; product: string; brand: string; specification: string;
   unit: string | null; label: string };
 
-export function shortDate(value: string): string {
+function shortDate(value: string): string {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return '';
   return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -54,9 +54,7 @@ function catalogRow(variant: CatalogVariant): CatalogRow {
   };
 }
 
-export const priceData = {
-  detailPrices: [] as PriceRow[],
-  detailHistory: [] as HistoryRow[],
+const editorData = {
   priceModalOpen: false,
   priceMode: 'catalog' as 'catalog' | 'external',
   editingPriceId: '',
@@ -73,6 +71,12 @@ export const priceData = {
   priceValueFocus: false,
 };
 
+export const priceData = {
+  detailPrices: [] as PriceRow[],
+  detailHistory: [] as HistoryRow[],
+  ...editorData,
+};
+
 type Host = {
   data: typeof priceData & { selectedCustomer: { id: string } | null; busy: boolean };
   setData(patch: Partial<typeof priceData> & { detailError?: string }): void;
@@ -85,11 +89,14 @@ type Host = {
 function editor<T>(methods: T & ThisType<T & Host>) { return methods; }
 
 export const priceEditor = editor({
+  resetPriceEditor(patch: Partial<typeof editorData> = {}): void {
+    this.searchRun++;
+    this.setData({ ...editorData, ...patch });
+  },
+
   openAddPrice(): Promise<void> | undefined {
     if (!this.data.selectedCustomer || this.data.busy) return;
-    this.setData({ priceModalOpen: true, priceMode: 'catalog', editingPriceId: '', priceSearch: '',
-      priceResults: [], selectedVariant: null, priceProduct: '', priceBrand: '', priceSpecification: '',
-      priceUnit: '', priceValue: '', priceError: '', priceValueFocus: false });
+    this.resetPriceEditor({ priceModalOpen: true });
     return this.searchCatalog('');
   },
 
@@ -98,9 +105,8 @@ export const priceEditor = editor({
     const price = this.data.detailPrices.find(entry => entry.id === id);
     if (!price || this.data.busy) return;
     const catalogMode = Boolean(price.catalogVariantId);
-    this.setData({
+    this.resetPriceEditor({
       priceModalOpen: true, priceMode: catalogMode ? 'catalog' : 'external', editingPriceId: price.id,
-      priceSearch: '', priceResults: [], priceError: '', priceValueFocus: false,
       selectedVariant: catalogMode ? {
         variantId: price.catalogVariantId as string, product: price.product, brand: price.brand,
         specification: price.specification, unit: price.unit,
@@ -113,7 +119,7 @@ export const priceEditor = editor({
 
   closePriceModal(): void {
     if (this.data.busy) return;
-    this.setData({ priceModalOpen: false, priceError: '', priceValueFocus: false });
+    this.resetPriceEditor();
   },
 
   switchPriceMode(event: WechatMiniprogram.TouchEvent): Promise<void> | undefined {

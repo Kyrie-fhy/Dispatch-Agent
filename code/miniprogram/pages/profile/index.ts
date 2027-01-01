@@ -96,7 +96,7 @@ Page({
   },
 
   authenticate(activate: boolean) {
-    if (agentSession.token || this.pendingRevocations.length) return;
+    if (agentSession.token) return;
     const activationCode = this.data.activationCode.trim();
     if (activate && !activationCode) {
       this.setData({ error: '请输入开通码' });

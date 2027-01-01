@@ -80,7 +80,7 @@
 - `code/miniprogram/pages/trip-delivery` 用辅助字号提示「点我改数/价」，在门店详情核对实收、改价，最后确认锁账。（Agent 推断）
 - `code/miniprogram/pages/history` 为「我的」二级页。保留原生返回、骨架、空态和原位重试，趟次内送货、取货和对话三栏只读。（用户确认）
 - `code/miniprogram/pages/profile` 登录成功后只留一组「客户档案、货品库、历史订单」，各行仅功能名与右箭头。下方单列退出登录，确认框带当前备注名。（用户确认）
-- `code/miniprogram/pages/customers` 原生标题为「客户档案」，按店名或叫法搜索并提示命中的叫法。详情维护叫法与商品价格。（用户确认）
+- `code/miniprogram/pages/customers` 原生标题为「客户档案」，支持按店名或叫法搜索。白底分组列表每行只显示客户名称与右箭头，详情维护叫法与商品价格。（用户确认）
 - `code/miniprogram/pages/catalog` 用原生标题，保留在售筛选、变更预览和新增入口，列表重试与客户档案共用布局。（Agent 推断）
 - `code/miniprogram/pages/workspace` 的配送 MVP 手动表单使用通用按钮和可清空输入框，数量与金额等宽，预览和确认分开。S5 工作区单独保留。（Agent 推断）
 

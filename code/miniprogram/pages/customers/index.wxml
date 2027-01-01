@@ -50,17 +50,11 @@ cursor-spacing="28" confirm-type="search" bindinput="onSearchInput" disabled="{{
 <view wx:elif="{{customersLoaded && customers.length && !filteredCustomers.length && !listError}}" class="empty-note">
 没有匹配「{{search}}」的客户
 </view>
-<view wx:if="{{filteredCustomers.length}}" class="customer-list">
-<view wx:for="{{filteredCustomers}}" wx:key="id" class="customer-card" data-id="{{item.id}}"
-bindtap="openCustomer">
-<view class="customer-main">
-<view class="customer-name">{{item.name}}</view>
-<view wx:if="{{item.matchedAlias}}" class="customer-delivered">叫法「{{item.matchedAlias}}」</view>
-<view class="customer-meta num">{{item.meta}}</view>
-<view wx:if="{{item.deliveredText}}" class="customer-delivered num">{{item.deliveredText}}</view>
-</view>
-<view class="customer-arrow">›</view>
-</view>
+<view wx:if="{{filteredCustomers.length}}" class="card customer-list">
+  <button wx:for="{{filteredCustomers}}" wx:key="id" class="customer-row" hover-class="customer-pressed"
+    data-id="{{item.id}}" bindtap="openCustomer" disabled="{{busy}}">
+    <text class="customer-main">{{item.name}}</text><text class="customer-arrow" aria-hidden="true">›</text>
+  </button>
 </view>
 <view wx:if="{{customers.length}}" class="bottom-action-bar">
 <button class="btn-primary bottom-create" bindtap="openCreate" disabled="{{busy}}">+ 新建客户</button>

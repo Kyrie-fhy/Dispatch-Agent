@@ -1096,8 +1096,8 @@ test('客户档案按店名和叫法搜索，换绑后按 ID 重新定位，解�
   };
   assert.deepEqual(search('王记'), ['p0', 'p1']);
   assert.deepEqual(search(' vip '), ['p1']);
-  assert.equal(page.data.filteredCustomers[0].matchedAlias, '老王 VIP 群');
-  if (fs.existsSync(wcc)) assert.match(compilePageTemplate('customers')(page.data).text, /叫法「老王 VIP 群」/);
+  assert.deepEqual(page.data.filteredCustomers, [{ id: 'p1', name: '王记餐饮' }]);
+  if (fs.existsSync(wcc)) assert.doesNotMatch(compilePageTemplate('customers')(page.data).text, /老王 VIP 群/);
   assert.equal(requests.length, 2, '搜索不重复请求');
   fail = true;
   await page.retryLoad();
@@ -4706,8 +4706,7 @@ test('7.1-fix-4B opens a self-service customers page from profile and covers the
   await customersPage.onShow();
   assert.equal(customersPage.data.customersLoaded, true);
   assert.equal(customersPage.data.filteredCustomers.length, 2);
-  assert.equal(customersPage.data.customers[0].meta, '已记 1 条叫法 · 1 项商品价格');
-  assert.equal(customersPage.data.customers[0].deliveredText, '11-20 送过');
+  assert.deepEqual(customersPage.data.customers[0], { id: 'c1', name: '王记餐饮' });
 
   customersPage.onSearchInput({ detail: { value: '王' } });
   assert.deepEqual(customersPage.data.filteredCustomers.map(customer => customer.name), ['王记餐饮']);
@@ -12610,12 +12609,54 @@ test('原图全部失败保留每张重试，换趟、清空、离开、退出�
   }
 });
 
+// 复现运行时的终态事件顺序，编辑出错后仍会结束所有未执行的计划步骤。
+function failedEditTurn(event, materialIds, text) {
+  const images = materialIds.map((_, i) => 'image-' + i);
+  const steps = ['intent', 'read', ...images, ...(images.length ? ['merge'] : []), 'edit', 'check', 'summary'];
+  const step = (id, state) => event('step', { id, state });
+  const events = [event('plan', { steps: steps.map(id => ({ id, text: id })) }),
+    step('intent', 'running'), step('intent', 'done'), step('read', 'running'), step('read', 'done')];
+  if (images.length) {
+    events.push(...images.map(id => step(id, 'running')), step('image-0', 'done'));
+    if (images.length === 2) events.push(step('image-1', 'failed'));
+    events.push(step('merge', 'running'), event('change', { lines: ['已保存水饺'] }),
+      step('merge', images.length === 2 ? 'needs_input' : 'done'));
+  }
+  events.push(step('edit', 'running'), step('edit', 'failed'), step('check', 'skipped'), step('summary', 'skipped'),
+    event('end', { status: 'failed', revision: images.length ? 1 : 0, text: '文字整理失败。' }));
+  return { id: 'failed-edit', status: 'failed', text, materialIds, revision: 0, events };
+}
+
+test('R2 真实编辑失败终态含跳过检查和汇报，合图、带漏图、纯文字均只回填文字且不发送', async t => {
+  const render = fs.existsSync(wcc) && compileAgentTemplate();
+  for (const ids of [['ok'], ['ok', 'miss'], []]) {
+    const { page, setDraft, setTurns, event, requests } = setup(t, order());
+    if (!ids.length) setDraft(emptyTrip(() => 'empty'));
+    const turn = failedEditTurn(event, ids, '另加豆花两盒');
+    setTurns([turn]);
+    await page.login();
+    assert.equal(page.data.turns[0].canRetry, true);
+    assert.equal(page.data.turns[0].textOnly, !!ids.length);
+    if (render) {
+      const tree = render(page.data);
+      assert.equal(tree.count('retry'), 1);
+      assert.match(tree.text, ids.length ? /把未处理的文字放回输入框/ : /把原消息放回输入框/);
+      assert.equal(tree.count('resendMissing'), Number(ids.length === 2));
+    }
+    page.retry(tap({ id: turn.id }));
+    assert.equal(page.data.text, turn.text);
+    assert.deepEqual(page.data.attachments, []);
+    assert.equal(requests.some(r => r.path === '/agent/turns'), false);
+    if (ids.length === 2) {
+      assert.equal(page.data.draftSummary.queue.failedImageCount, 1);
+      if (render) assert.equal(render(page.data).count('resendMissing'), 1);
+    }
+  }
+});
+
 test('战报只重发仍被阻断的一张图，保留待发消息，混合失败只放回未处理文字', async t => {
   const { page, setTurns, event, handle, requests } = setup(t, order());
-  const turn = { id: 'partial', status: 'failed', text: '再加虾丸', materialIds: ['ok', 'miss'], revision: 0,
-    events: [event('step', { id: 'image-0', state: 'done' }), event('step', { id: 'image-1', state: 'failed' }),
-      event('change', { lines: ['已保存水饺'] }), event('step', { id: 'merge', state: 'needs_input' }),
-      event('step', { id: 'edit', state: 'failed' }), event('end', { status: 'failed', revision: 1 })] };
+  const turn = failedEditTurn(event, ['ok', 'miss'], '再加虾丸');
   setTurns([turn]);
   handle(req => {
     if (req.path !== '/agent/turns') return false;
@@ -12993,6 +13034,63 @@ test('R1 旧会话撤销失败后助手重登，当前退出仍确认，旧会�
   }
 });
 
+test('R2 上次退出撤销失败，助手重登后账号受限，恢复登录和重试旧退出互相独立', async t => {
+  let credential = token, disabled = false;
+  const { page, pageFor, handle, loginCalls, requests } = setup(t, order(), path => path === '/session' ? token : credential);
+  const profile = pageFor('profile');
+  const render = fs.existsSync(wcc) && compilePageTemplate('profile');
+  let deletes = 0;
+  wx.showModal = spec => spec.success({ confirm: true });
+  handle(req => {
+    if (req.path === '/session/wechat') req.ok({ token: credential, remarkName: credential === token ? '甲组' : '乙组' });
+    else if (req.path === '/session') {
+      assert.equal(req.method, 'DELETE');
+      if (++deletes === 1) req.fail();
+      else req.ok(null, 204);
+    } else if (req.path === '/workspace' && disabled) req.ok({ error: 'account_disabled' }, 403);
+    else return false;
+    return true;
+  });
+  await profile.login();
+  profile.logout();
+  await until(() => !profile.data.busy);
+  assert.deepEqual(profile.pendingRevocations, [token]);
+  credential = 'b'.repeat(43);
+  await page.onShow();
+  await page.login();
+  page.onHide();
+  disabled = true;
+  await profile.onShow();
+  assert.equal(profile.data.authGate, 'disabled');
+  assert.equal(agentSession.token, '');
+  assert.equal(agentSession.remarkName, '');
+  assert.deepEqual(profile.pendingRevocations, [token]);
+  if (render) {
+    const card = render(profile.data);
+    assert.equal(card.count('login'), 1);
+    assert.equal(card.count('retryLogout'), 1);
+    assert.match(card.text, /重新登录/);
+    assert.doesNotMatch(card.text, /甲组|乙组/);
+  }
+  disabled = false;
+  credential = 'c'.repeat(43);
+  await Promise.all([profile.login(), profile.login()]);
+  assert.equal(loginCalls(), 3);
+  assert.equal(requests.filter(r => r.path === '/session/wechat').length, 3);
+  assert.equal(profile.data.signedIn, true);
+  assert.equal(profile.data.authGate, '');
+  assert.equal(profile.data.revokeFailed, true);
+  assert.deepEqual(profile.pendingRevocations, [token]);
+  assert.equal(deletes, 1);
+  await profile.retryLogout();
+  assert.equal(deletes, 2);
+  assert.equal(profile.data.revokeFailed, false);
+  assert.deepEqual(profile.pendingRevocations, []);
+  assert.equal(agentSession.token, credential);
+  assert.equal(agentSession.remarkName, '乙组');
+  assert.equal(profile.data.signedIn, true);
+});
+
 function customerFixture(t) {
   let credential = token;
   const ctx = setup(t, order(), () => credential);
@@ -13032,6 +13130,119 @@ function customerFixture(t) {
     },
   };
 }
+
+test('R2 客户列表只显示名称和箭头，叫法仅参与筛选，详情保留原文与商品价格', async t => {
+  const { page, state, search, requests } = customerFixture(t);
+  const render = fs.existsSync(wcc) && compilePageTemplate('customers');
+  const longName = '西街' + 'A'.repeat(55) + '分店';
+  state.customers = ['望江小馆', longName].map((name, i) => ({ name, id: 'c' + i,
+    regularPriceCount: 7, lastDeliveredAt: '2026-12-30T12:00:00Z' }));
+  state.aliases = [{ customerId: 'c0', alias: '江边店' }];
+  state.hold = req => {
+    if (req.path !== '/customers/c0') return false;
+    req.ok({ customer: state.customers[0], aliases: state.aliases, regularPrices: [{ id: 'p', product: '水饺',
+      unit: '袋', priceCents: 1750, catalogPriceCents: null }] });
+    return true;
+  };
+  await page.onShow();
+  const check = names => {
+    assert.deepEqual(page.data.filteredCustomers, names.map((name, i) => ({ id: 'c' + i, name })));
+    if (!render) return;
+    const tree = render(page.data);
+    assert.equal(tree.count('openCreate'), 1);
+    assert.match(tree.text, /2 家客户/);
+    assert.doesNotMatch(tree.text, /江边店|已记|条叫法|商品价格|12-30|送过/);
+    const rows = tree.attr('bindtap', 'openCustomer');
+    assert.deepEqual(rows.map(row => row.attr['data-id']), names.map((_, i) => 'c' + i));
+    assert.deepEqual(rows.map(row => row.children.map(child => child.children.join('')).join('')), names.map(name => name + '›'));
+  };
+  check(['望江小馆', longName]);
+  assert.deepEqual(search('江边'), ['c0']);
+  check(['望江小馆']);
+  assert.equal(requests.length, 2);
+  await page.openCustomer(tap({ id: 'c0' }));
+  assert.equal(page.data.detailAliases[0].alias, '江边店');
+  assert.equal(page.data.detailPrices[0].priceCents, 1750);
+  if (render) {
+    const tree = render(page.data);
+    assert.match(tree.text, /江边店/);
+    assert.equal(tree.count('unbindAlias'), 1);
+    assert.equal(tree.count('openEditPrice'), 1);
+  }
+  page.backToList();
+  check(['望江小馆']);
+  page.clearSearch();
+  check(['望江小馆', longName]);
+});
+
+test('R2 客户改价在关闭、保存、换客户和重进原客户时清掉搜索，旧成功或失败均不覆盖新查询', async t => {
+  const render = fs.existsSync(wcc) && compilePageTemplate('customers');
+  const variant = id => ({ variantId: id, product: id, specification: '1kg', brand: '安井', unit: '箱', priceCents: 19000 });
+  for (const action of ['关闭', '保存', '换客户', '原客户']) {
+    for (const fail of [false, true]) for (const oldFirst of [false, true]) {
+      const { page, state, open, requests } = customerFixture(t);
+      const pending = new Map();
+      state.hold = req => {
+        const customer = state.customers.find(c => req.path === '/customers/' + c.id);
+        if (customer) req.ok({ customer, regularPrices: [{ ...variant(customer.id), id: 'price', catalogVariantId: customer.id,
+          catalogPriceCents: 20000, catalogStatus: 'active' }] });
+        else if (req.path === '/catalog/search') {
+          const term = req.query.get('q');
+          if (term) pending.set(term, req);
+          else req.ok({ variants: [variant('默认货品')] });
+        } else if (req.path === '/customers/c2/prices') req.ok({});
+        else return false;
+        return true;
+      };
+      const clean = () => {
+        assert.equal(page.data.priceSearch, '', action);
+        assert.equal(page.data.priceSearching, false, action);
+        assert.deepEqual(page.data.priceResults, [], action);
+        assert.equal(page.data.priceError, '', action);
+        if (render) assert.doesNotMatch(render(page.data).text, /正在查货品库|旧查询|默认货品/);
+      };
+      await open();
+      await page.openAddPrice();
+      page.selectPriceVariant(tap({ variant: '默认货品' }));
+      const old = page.inputPriceSearch({ detail: { value: '旧查询' } });
+      assert.equal(page.data.priceSearching, true);
+      if (action === '保存') {
+        page.inputPriceValue({ detail: { value: '168' } });
+        await page.savePrice();
+      } else {
+        await page.savePrice();
+        assert.ok(page.data.priceError);
+        if (action === '关闭') page.closePriceModal();
+        else page.backToList();
+      }
+      assert.equal(page.data.priceModalOpen, false);
+      clean();
+      const target = action === '换客户' ? 'c1' : 'c2';
+      if (!page.data.selectedCustomer) await page.openCustomer(tap({ id: target }));
+      page.openEditPrice(tap({ id: 'price' }));
+      assert.equal(page.data.priceModalOpen, true);
+      assert.equal(page.data.selectedVariant.variantId, target);
+      clean();
+      const finishOld = async () => {
+        const snapshot = structuredClone(page.data);
+        if (fail) pending.get('旧查询').fail();
+        else pending.get('旧查询').ok({ variants: [variant('旧查询')] });
+        await old;
+        assert.deepEqual(page.data, snapshot, action);
+      };
+      if (oldFirst) await finishOld();
+      const fresh = page.inputPriceSearch({ detail: { value: '新查询' } });
+      pending.get('新查询').ok({ variants: [variant('新查询')] });
+      await fresh;
+      if (!oldFirst) await finishOld();
+      assert.equal(page.data.priceSearching, false);
+      assert.equal(page.data.priceError, '');
+      assert.deepEqual(page.data.priceResults.map(v => v.variantId), ['新查询']);
+      assert.equal(page.data.selectedVariant.variantId, target);
+      assert.equal(requests.filter(req => req.method === 'POST').length, Number(action === '保存'));
+    }
+  }
+});
 
 test('R1 客户添加叫法挂起后原生返回，同账号与切号均丢弃 409、成功、断网、401、403 及迟到确认', async t => {
   for (const change of [false, true]) for (const status of [409, 200, 0, 401, 403, 'modal']) {
@@ -13128,7 +13339,8 @@ test('R1 叫法搜索归一内部空格和全角，新增、换绑、解绑成�
   page.backToList();
   assert.deepEqual(search(' 东 门 vip '), ['c0', 'c1']);
   assert.deepEqual(search('张 三   vip'), ['c0']);
-  assert.equal(page.data.filteredCustomers[0].matchedAlias, '张  三 ＶＩＰ');
+  assert.equal(page.aliases.find(a => a.customerId === 'c0').alias, '张  三 ＶＩＰ');
+  assert.deepEqual(page.data.filteredCustomers, [{ id: 'c0', name: '东  门 ＶＩＰ' }]);
   assert.deepEqual(search('　  '), ['c0', 'c1', 'c2']);
   assert.deepEqual(search('无结果'), []);
   assert.deepEqual(search('张　三 VIP'), ['c0']);
@@ -13234,17 +13446,23 @@ test('R1 仅编辑明确失败且无文字写入证据的混合回合允许回�
   const step = (id, state) => event('step', { id, state });
   const change = () => event('change', { lines: ['新增 1 行'] });
   const text = '另加豆花两盒';
-  for (const [note, input, events, revision, canRetry] of [
-    ['编辑失败', text, [step('edit', 'failed')], 1, true],
+  for (const [note, input, events, revision, canRetry, missing = true] of [
+    ['编辑失败', text, [step('edit', 'failed'), step('check', 'skipped'), step('summary', 'skipped')], 1, true],
+    ['检查待执行', text, [step('edit', 'failed'), step('check', 'pending')], 1, true],
+    ['无漏图编辑后检查失败', text, [change(), step('edit', 'done'), step('check', 'failed')], 2, false, false],
     ['编辑后检查失败', text, [change(), step('edit', 'done'), step('check', 'failed')], 2, false],
+    ['编辑完成检查跳过', text, [step('edit', 'done'), step('check', 'skipped')], 1, false],
+    ...['running', 'done', 'failed', 'needs_input'].map(state =>
+      ['已进入检查' + state, text, [step('edit', 'failed'), step('check', state)], 1, false]),
     ['纯图检查失败', '', [step('check', 'failed')], 1, false],
     ['编辑状态未知', text, [], 1, false],
     ['编辑中已落单', text, [change(), step('edit', 'failed')], 2, false],
     ['缺少写入事件', text, [step('edit', 'failed')], 2, false],
   ]) {
     setDraft({ ...order(), revision });
-    setTurns([{ id: note, text: input, revision: 0, status: 'failed', materialIds: ['yes', 'miss'],
-      events: [step('image-0', 'done'), step('image-1', 'failed'), change(), step('merge', 'needs_input'),
+    setTurns([{ id: note, text: input, revision: 0, status: 'failed', materialIds: missing ? ['yes', 'miss'] : ['yes'],
+      events: [step('image-0', 'done'), ...(missing ? [step('image-1', 'failed')] : []),
+        change(), step('merge', missing ? 'needs_input' : 'done'),
         ...events, event('end', { status: 'failed', revision, text: note })] }]);
     await page.reload();
     const dialogs = [];
@@ -13255,7 +13473,7 @@ test('R1 仅编辑明确失败且无文字写入证据的混合回合允许回�
     if (render) {
       const tree = render(page.data);
       assert.equal(tree.count('retry'), Number(canRetry), note);
-      assert.equal(tree.count('resendMissing'), 1);
+      assert.equal(tree.count('resendMissing'), Number(missing));
       if (!canRetry) {
         assert.ok(tree.text.includes(note));
         assert.match(tree.text, /请先核对本趟订单本/);

@@ -16,7 +16,9 @@ export function retryState(turn: AgentTurn) {
     const { id, state, result } = event.payload;
     if (id === 'merge' && (state === 'done' || state === 'needs_input')) merged = true;
     if (id === 'edit' && state === 'failed') failedEdit = true;
-    if (id === 'check' || id === 'edit' && (state === 'done' || state === 'needs_input')) edited = true;
+    // 编辑失败时服务端也会补齐未执行的 check=skipped。
+    if (id === 'check' && ['running', 'done', 'failed', 'needs_input'].includes(state)) edited = true;
+    if (id === 'edit' && (state === 'done' || state === 'needs_input')) edited = true;
     if (state === 'failed' && result) reason = result;
   }
   const advanced = end ? end.revision - turn.revision : 0;

@@ -22,6 +22,7 @@ bindinput="onActivationInput" bindconfirm="submitActivation" />
 <view class="gate-desc">{{disabledMessage || '当前账号已暂停使用，请联系管理员'}}</view>
 <view class="gate-note">管理员在后台恢复启用后，可点击下方按钮重新登录</view>
 <button class="btn-primary" loading="{{busy}}" disabled="{{busy}}" bindtap="login">重新登录</button>
+<button wx:if="{{revokeFailed}}" class="btn-danger-ghost account-btn" bindtap="retryLogout" disabled="{{busy}}">重试上次退出</button>
 </view>
 <view wx:else class="card account-card">
 <view class="account-title">我的账号</view>

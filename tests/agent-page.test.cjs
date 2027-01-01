@@ -12701,18 +12701,88 @@ test('战报只重发仍被阻断的一张图，保留待发消息，混合失�
   assert.equal(page.data.draftSummary.queue.failedImageCount, 1);
 });
 
-function assertReportSteps(tree, stage) {
+function assertReportSteps(tree, stage, deferredPrice = false) {
   const rows = tree.nodes.filter(node => node.attr?.class?.startsWith('report-step '));
   assert.equal(rows.length, 3);
   const names = ['核对明细', '填单价', '确认出单'];
   for (const [index, row] of rows.entries()) {
     const n = index + 1;
+    assert.ok([row, ...row.children].every(node => !node.attr.bindtap && !node.attr.catchtap));
+    if (deferredPrice && n === 2) {
+      assert.equal(row.attr.class, 'report-step deferred');
+      assert.deepEqual(Array.from(row.children, child => child.children.join('')), ['2', '填单价', '待补价']);
+      continue;
+    }
     const state = n < stage ? 'done' : n === stage ? 'current' : 'queued';
     assert.equal(row.attr.class, 'report-step ' + state);
     assert.deepEqual(Array.from(row.children, child => child.children.join('')),
       [n < stage ? '✓' : String(n), names[index], n < stage ? '已完成' : n === stage ? '待进行' : '排队中']);
-    assert.ok([row, ...row.children].every(node => !node.attr.bindtap && !node.attr.catchtap));
   }
+}
+
+for (const [scenario, prices, total] of [
+  ['全缺价', [null, null], '待填价'],
+  ['部分缺价', ['82', null], '已算金额 ¥164.00 · 含 1 项待补价'],
+  ['齐价', ['82'], '整趟订单金额 ¥164.00'],
+]) {
+  test('WCC ' + scenario + '聊天预览只高亮确认出单，继续修改和版本失效后恢复草稿步骤', { skip: !fs.existsSync(wcc) }, async t => {
+    const draft = order(), shop = draft.customers[0];
+    shop.items = prices.map((price, i) => ({ ...shop.items[0], id: 'line-' + i, product: i ? '虾丸' : '水饺', price }));
+    const { page, event, handle, requests, setTurns, setDraft, card } = setup(t, draft);
+    const render = compileAgentTemplate();
+    const missingCount = prices.filter(price => price === null).length;
+    const turn = { id: 'chat-preview', text: '生成送货单', materialIds: [], revision: draft.revision, status: 'completed',
+      events: [event('preview', { preview: card }), event('step', { id: 'confirm', state: 'needs_input' }),
+        event('end', { status: 'completed', revision: draft.revision })] };
+    handle(req => {
+      if (req.path === '/agent/turns') {
+        assert.equal(req.data.text, turn.text);
+        req.ok({ turnId: turn.id }, 202);
+      } else if (req.path === '/agent/turns/chat-preview/events') {
+        setTurns([turn]);
+        req.ok({ status: turn.status, events: turn.events });
+      } else if (req.path === '/agent/card-actions' && req.data.action === 'edit') {
+        assert.equal(req.data.turnId, turn.id);
+        setTurns([{ ...turn, events: [...turn.events, event('step', { id: 'confirm', state: 'skipped' })] }]);
+        req.ok({ recorded: true });
+      } else return false;
+      return true;
+    });
+    const checkDraft = () => {
+      const tree = render(page.data);
+      assert.equal(page.data.activePreview, false);
+      assertReportSteps(tree, missingCount ? 2 : 3);
+      assert.equal(tree.count('confirm'), 0);
+      assert.deepEqual(tree.attr('data-action').map(n => n.attr['data-action']), [missingCount ? 'openPrices' : 'previewInSheet']);
+    };
+    await page.onShow();
+    await page.login();
+    checkDraft();
+    page.editText({ detail: { value: turn.text } });
+    await page.send();
+    page.stopPolling();
+    await page.poll();
+    assert.equal(page.blockPreview(), false);
+    assert.equal(page.data.activePreview, true);
+    assert.equal(page.data.draftSummary.queue.priceCount, missingCount);
+    assert.equal(page.data.turns.at(-1).preview.totalLabel, total);
+    const active = render(page.data);
+    assertReportSteps(active, 3, missingCount > 0);
+    assert.equal(active.count('confirm'), 1);
+    assert.equal(active.attr('bindtap', 'confirm')[0].attr.disabled, false);
+    assert.equal(active.attr('data-action').length, 0);
+    const edit = active.attr('bindtap', 'continueEditing')[0];
+    await page.continueEditing(tap({ turn: edit.attr['data-turn'] }));
+    checkDraft();
+    setTurns([turn]);
+    await page.reload();
+    assert.equal(page.data.activePreview, true);
+    setDraft({ ...draft, revision: draft.revision + 1 });
+    await page.reload();
+    checkDraft();
+    await page.confirm(tap({ id: card.previewId }));
+    assert.equal(requests.some(req => req.path === '/trips/confirm'), false);
+  });
 }
 
 test('WCC 战报三步只显示短名称和状态，纯回执、无回合、齐价、预览和失败仍能进入订单本', { skip: !fs.existsSync(wcc) }, async t => {
@@ -12791,6 +12861,8 @@ test('WCC 漏图优先于齐价和旧预览，确认后退出战报，空单不�
   await page.login();
   const blocked = render(page.data);
   assertReportSteps(blocked, 1);
+  assert.equal(page.data.activePreview, false);
+  assert.equal(blocked.attr('class', 'report-step deferred').length, 0);
   assert.equal(blocked.count('resendMissing'), 1);
   assert.equal(blocked.count('previewTurnPictures'), 1);
   assert.match(blocked.text, /1 张未识别/);

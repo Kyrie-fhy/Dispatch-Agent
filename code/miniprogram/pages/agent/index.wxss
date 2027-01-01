@@ -452,6 +452,7 @@ page {height:100%;background:var(--canvas);color:var(--ink);font-size:30rpx}
 .report-step.current {background:var(--primary-weak);color:var(--primary);font-weight:700}
 .current .report-number {background:var(--primary);color:var(--on-primary)}
 .current .report-status {color:var(--primary)}
+.deferred .report-status {color:var(--warning)}
 .done .report-number {background:var(--success-weak);color:var(--success)}
 .done .report-status {color:var(--success)}
 .report-card .delta-foot:first-child {border:0;padding-top:0}
